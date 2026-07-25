@@ -1,0 +1,94 @@
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WorkbenchApp } from "./WorkbenchApp";
+import mainSource from "../main.tsx?raw";
+import apiSource from "../lib/workbench-api.ts?raw";
+import authSource from "./AuthProvider.tsx?raw";
+import appSource from "./WorkbenchApp.tsx?raw";
+
+const session = { kind: "admin", permissions: ["batch", "free", "results"] };
+
+function authenticated(): Response {
+  return new Response(JSON.stringify(session), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("WorkbenchApp", () => {
+  beforeEach(() => {
+    window.history.replaceState({}, "", "/");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(authenticated()));
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("renders the workbench as the single root application", async () => {
+    render(<WorkbenchApp />);
+
+    const nav = await screen.findByRole("navigation", { name: "主导航" });
+    for (const label of ["首页", "创作中心", "任务中心", "结果库", "设置"]) {
+      expect(within(nav).getByRole("button", { name: label })).toBeInTheDocument();
+    }
+    expect(screen.getByRole("button", { name: "首页" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("heading", { name: "工作台总览" })).toBeInTheDocument();
+  });
+
+  it("switches between legal pages and exposes both creation entries", async () => {
+    render(<WorkbenchApp />);
+    await screen.findByRole("navigation", { name: "主导航" });
+
+    fireEvent.click(screen.getByRole("button", { name: "创作中心" }));
+    expect(screen.getByRole("heading", { name: "创作中心" })).toBeInTheDocument();
+    expect(screen.getByText("批量洗图")).toBeInTheDocument();
+    expect(screen.getByText("提示词生图")).toBeInTheDocument();
+    expect(window.location.hash).toBe("#/create");
+
+    fireEvent.click(screen.getByRole("button", { name: "任务中心" }));
+    expect(screen.getByRole("heading", { name: "任务中心" })).toBeInTheDocument();
+    expect(screen.getByText("暂无任务")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "任务中心" })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("restores a legal page from the hash", async () => {
+    window.history.replaceState({}, "", "/#/results");
+
+    render(<WorkbenchApp />);
+
+    expect(await screen.findByRole("heading", { name: "结果库" })).toBeInTheDocument();
+    expect(screen.getByText("暂无结果")).toBeInTheDocument();
+  });
+
+  it("normalizes /live to root and renders the same workbench", async () => {
+    window.history.replaceState({}, "", "/live");
+
+    render(<WorkbenchApp />);
+
+    expect(await screen.findByRole("navigation", { name: "主导航" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/");
+    expect(window.location.hash).toBe("");
+  });
+
+  it("contains no legacy role login, preview, or demo copy", async () => {
+    render(<WorkbenchApp />);
+    await screen.findByRole("navigation", { name: "主导航" });
+
+    for (const text of ["进入图像工作台", "内部员工", "临时用户", "预览版本", "模拟开始", "近景图"]) {
+      expect(screen.queryByText(text)).not.toBeInTheDocument();
+    }
+  });
+
+  it("keeps the main entry exclusive and new sources free of credential persistence", () => {
+    const sources = [apiSource, authSource, appSource].join("\n");
+
+    expect(mainSource).toContain('import { WorkbenchApp } from "./workbench/WorkbenchApp"');
+    expect(mainSource).not.toMatch(/LiveWorkbench|from ["']\.\/App["']|legacy/);
+    expect(sources).not.toMatch(
+      /changyi-preview-session|localStorage\.setItem|sessionStorage\.setItem|indexedDB|模拟开始|预览版本|近景图|close/i,
+    );
+  });
+});

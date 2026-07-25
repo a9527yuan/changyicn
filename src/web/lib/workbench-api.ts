@@ -1,0 +1,124 @@
+import type { Session } from "../workbench/types";
+
+export class WorkbenchApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "WorkbenchApiError";
+  }
+}
+
+type UnsafeMethod = "POST" | "PUT" | "PATCH" | "DELETE";
+type RequestMethod = "GET" | "HEAD" | UnsafeMethod;
+type UnauthorizedSubscriber = () => void;
+
+export class WorkbenchApi {
+  private readonly unauthorizedSubscribers = new Set<UnauthorizedSubscriber>();
+  private unauthorizedNotified = false;
+
+  constructor(private readonly base = "") {}
+
+  onUnauthorized(subscriber: UnauthorizedSubscriber): () => void {
+    this.unauthorizedSubscribers.add(subscriber);
+    return () => this.unauthorizedSubscribers.delete(subscriber);
+  }
+
+  me(): Promise<Session> {
+    return this.getJson<Session>("/auth/me");
+  }
+
+  login(password: string): Promise<Session> {
+    return this.postJson<Session>("/auth/login", { password });
+  }
+
+  async logout(): Promise<void> {
+    await this.request("/auth/logout", { method: "POST" });
+  }
+
+  async getJson<T>(path: string): Promise<T> {
+    const response = await this.request(path, { method: "GET" });
+    return response.json() as Promise<T>;
+  }
+
+  async postJson<T>(path: string, body?: unknown): Promise<T> {
+    const response = await this.request(path, this.jsonInit("POST", body));
+    return response.json() as Promise<T>;
+  }
+
+  async putJson<T>(path: string, body?: unknown): Promise<T> {
+    const response = await this.request(path, this.jsonInit("PUT", body));
+    return response.json() as Promise<T>;
+  }
+
+  async deleteJson<T>(path: string, body?: unknown): Promise<T> {
+    const response = await this.request(path, this.jsonInit("DELETE", body));
+    return response.json() as Promise<T>;
+  }
+
+  async getBlob(path: string): Promise<Blob> {
+    const response = await this.request(path, { method: "GET" });
+    return response.blob();
+  }
+
+  async putBlob(path: string, body: Blob): Promise<void> {
+    await this.request(path, {
+      body,
+      headers: body.type ? { "Content-Type": body.type } : undefined,
+      method: "PUT",
+    });
+  }
+
+  private jsonInit(method: UnsafeMethod, body: unknown): RequestInit & { method: UnsafeMethod } {
+    return {
+      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      method,
+    };
+  }
+
+  private async request(path: string, init: RequestInit & { method: RequestMethod }): Promise<Response> {
+    const isUnsafe = init.method !== "GET" && init.method !== "HEAD";
+    const headers = isUnsafe
+      ? { ...(init.headers as Record<string, string> | undefined), "X-Changyi-Request": "workbench" }
+      : init.headers;
+    const requestInit: RequestInit = {
+      ...init,
+      credentials: "same-origin",
+      ...(headers ? { headers } : {}),
+    };
+    if (!headers) delete requestInit.headers;
+
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+    const response = await fetch(`${this.base}/api${normalizedPath}`, requestInit);
+    if (response.ok) {
+      this.unauthorizedNotified = false;
+      return response;
+    }
+
+    const error = await this.toError(response);
+    if (response.status === 401 && !this.unauthorizedNotified) {
+      this.unauthorizedNotified = true;
+      for (const subscriber of this.unauthorizedSubscribers) subscriber();
+    }
+    throw error;
+  }
+
+  private async toError(response: Response): Promise<WorkbenchApiError> {
+    const contentType = response.headers.get("Content-Type") ?? "";
+    if (contentType.includes("application/json")) {
+      const body = await response.json().catch(() => null) as { code?: unknown; message?: unknown } | null;
+      const code = typeof body?.code === "string" ? body.code : `HTTP_${response.status}`;
+      const message = typeof body?.message === "string" ? body.message : `请求失败（${response.status}）`;
+      return new WorkbenchApiError(response.status, code, message);
+    }
+    const text = await response.text().catch(() => "");
+    return new WorkbenchApiError(
+      response.status,
+      `HTTP_${response.status}`,
+      text.trim() || `请求失败（${response.status}）`,
+    );
+  }
+}
