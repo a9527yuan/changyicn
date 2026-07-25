@@ -367,6 +367,53 @@ export function createApp() {
     await next();
   });
 
+  app.use("/api/tasks", async (c, next) => {
+    const denied = await authenticate(c); if (denied) return denied;
+    await next();
+  });
+
+  app.get("/api/tasks", async (c) => {
+    const status = c.req.query("status") ?? "all";
+    const taskType = c.req.query("type") ?? "all";
+    const rawLimit = c.req.query("limit") ?? "200";
+    const allowedStatuses = ["all", "draft", "queued", "running", "paused", "stopped", "completed", "failed"];
+    const allowedTypes = ["all", "sofa_pipeline", "image_generation", "image_reference_edit"];
+    if (!allowedStatuses.includes(status) || !allowedTypes.includes(taskType)) return c.json({ error: "bad-filter" }, 400);
+    if (!/^\d+$/.test(rawLimit)) return c.json({ error: "bad-limit" }, 400);
+    const limit = Number(rawLimit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) return c.json({ error: "bad-limit" }, 400);
+
+    const rows = await c.env.DB.prepare("SELECT jobs.id,jobs.task_type,jobs.status,jobs.display_name,jobs.prompt,jobs.created_at,jobs.updated_at,jobs.expires_at,(SELECT scenes.source_name FROM scenes WHERE scenes.job_id=jobs.id ORDER BY scenes.position LIMIT 1) AS source_name,COUNT(steps.id) AS total_steps,SUM(CASE WHEN steps.status='succeeded' THEN 1 ELSE 0 END) AS succeeded_steps,SUM(CASE WHEN steps.status='failed' THEN 1 ELSE 0 END) AS failed_steps,SUM(CASE WHEN steps.status='pending' THEN 1 ELSE 0 END) AS pending_steps,SUM(CASE WHEN steps.status='claimed' THEN 1 ELSE 0 END) AS claimed_steps FROM jobs LEFT JOIN steps ON steps.job_id=jobs.id WHERE jobs.owner_id=? GROUP BY jobs.id").bind(c.get("owner")).all<Record<string, unknown>>();
+    const queue = await c.env.DB.prepare("SELECT id,ROW_NUMBER() OVER (ORDER BY priority DESC,COALESCE(last_claimed_at,created_at),created_at) AS queue_position FROM jobs WHERE status='queued'").all<{ id: string; queue_position: number }>();
+    const positions = new Map(queue.results.map((item) => [String(item.id), Number(item.queue_position)]));
+    const text = (...values: unknown[]) => values.find((value) => typeof value === "string" && value.trim()) as string | undefined;
+    const tasks = rows.results.map((row) => {
+      const failed = Number(row.failed_steps ?? 0);
+      const summaryStatus = row.status === "completed" && failed > 0 ? "failed" : String(row.status);
+      return {
+        id: String(row.id),
+        displayName: text(row.display_name, row.prompt, row.source_name, row.id) ?? "",
+        taskType: row.task_type,
+        status: summaryStatus,
+        total: Number(row.total_steps ?? 0),
+        succeeded: Number(row.succeeded_steps ?? 0),
+        failed,
+        pending: Number(row.pending_steps ?? 0),
+        claimed: Number(row.claimed_steps ?? 0),
+        queuePosition: row.status === "queued" ? positions.get(String(row.id)) ?? null : null,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        expiresAt: row.expires_at ?? null,
+      };
+    }).filter((task) => status === "all" || task.status === status)
+      .filter((task) => taskType === "all" || task.taskType === taskType)
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))
+        || String(b.createdAt).localeCompare(String(a.createdAt))
+        || String(b.id).localeCompare(String(a.id)))
+      .slice(0, limit);
+    return c.json({ tasks });
+  });
+
   app.use("/api/image-jobs", async (c, next) => {
     const denied = await authenticate(c); if (denied) return denied;
     await next();
@@ -873,11 +920,3 @@ export function createApp() {
     if((update.meta?.changes??0)!==1)return c.json({error:"stale-or-conflicting-claim"},409);if(!retryable&&current.kind==="replace")await skipBlockedSceneSteps(c.env,current.scene_id,now);await reconcileJob(c.env,current.job_id,retryable);return c.json({accepted:true,retryable});
   });  return app;
 }
-
-
-
-
-
-
-
-

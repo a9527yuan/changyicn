@@ -18,7 +18,7 @@ function authenticated(): Response {
 describe("WorkbenchApp", () => {
   beforeEach(() => {
     window.history.replaceState({}, "", "/");
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(authenticated()));
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => authenticated()));
   });
 
   afterEach(() => {
@@ -35,7 +35,7 @@ describe("WorkbenchApp", () => {
       expect(within(nav).getByRole("button", { name: label })).toBeInTheDocument();
     }
     expect(screen.getByRole("button", { name: "首页" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("heading", { name: "工作台总览" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "工作台总览" })).toBeInTheDocument();
   });
 
   it("switches between legal pages and exposes both creation entries", async () => {
@@ -50,7 +50,7 @@ describe("WorkbenchApp", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "任务中心" }));
     expect(screen.getByRole("heading", { name: "任务中心" })).toBeInTheDocument();
-    expect(screen.getByText("暂无任务")).toBeInTheDocument();
+    expect(await screen.findByText("暂无任务")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "任务中心" })).toHaveAttribute("aria-current", "page");
   });
 

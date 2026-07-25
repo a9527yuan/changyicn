@@ -1,4 +1,4 @@
-import type { Session } from "../workbench/types";
+import type { Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
 
 export class WorkbenchApiError extends Error {
   constructor(
@@ -36,6 +36,45 @@ export class WorkbenchApi {
 
   async logout(): Promise<void> {
     await this.request("/auth/logout", { method: "POST" });
+  }
+
+  async listTasks(filters: TaskListFilters = {}, signal?: AbortSignal): Promise<TaskSummary[]> {
+    const query = new URLSearchParams({
+      status: filters.status ?? "all",
+      type: filters.type ?? "all",
+      limit: String(filters.limit ?? 200),
+    });
+    const response = await this.request(`/tasks?${query.toString()}`, { method: "GET", signal });
+    const body = await response.json() as { tasks: TaskSummary[] };
+    return Array.isArray(body.tasks) ? body.tasks : [];
+  }
+
+  async getTask(id: string, signal?: AbortSignal): Promise<TaskDetail> {
+    const response = await this.request(`/jobs/${encodeURIComponent(id)}`, { method: "GET", signal });
+    const body = await response.json() as { job: Record<string, unknown>; steps?: Array<Record<string, unknown>> };
+    const job = body.job;
+    return {
+      id: String(job.id),
+      displayName: String(job.display_name ?? job.prompt ?? job.id),
+      taskType: job.task_type as TaskType,
+      status: job.status as TaskDetail["status"],
+      steps: (body.steps ?? []).map((step) => ({
+        id: String(step.id),
+        outputName: String(step.output_name ?? step.id),
+        kind: String(step.kind ?? ""),
+        status: step.status as TaskDetail["steps"][number]["status"],
+        error: step.error == null ? null : String(step.error),
+      })),
+    };
+  }
+
+  controlJob(id: string, action: "pause" | "resume" | "stop"): Promise<{ status: string }> {
+    return this.postJson(`/jobs/${encodeURIComponent(id)}/${action}`);
+  }
+
+  retryStep(jobId: string, stepId: string, taskType: TaskType): Promise<{ id: string; status: string }> {
+    const root = taskType === "sofa_pipeline" ? "jobs" : "image-jobs";
+    return this.postJson(`/${root}/${encodeURIComponent(jobId)}/steps/${encodeURIComponent(stepId)}/retry`);
   }
 
   async getJson<T>(path: string): Promise<T> {
