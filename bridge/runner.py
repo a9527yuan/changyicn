@@ -1,7 +1,7 @@
 from __future__ import annotations
 import http.client,json,os,re,threading,time,urllib.error
 from .client import BridgeClient,ImageResultError,MAX_REFERENCE_BYTES,retry_delay
-from .prompts import ANGLE_PROMPTS,REPLACE_PROMPT
+from .prompts import ANGLE_PROMPTS,REPLACE_PROMPT,build_sofa_prompt
 RATIOS={'auto','square','landscape','portrait','source'}
 def required(name):
     value=os.environ.get(name,'').strip()
@@ -25,6 +25,10 @@ def validate_step(step):
         if kind=='replace':_nonempty(step,'source_asset_key')
         elif kind in ANGLE_PROMPTS:_nonempty(step,'replacement_asset_key')
         else:raise ValueError('invalid sofa step kind')
+        if 'supportReferenceAssetKeys' in step:
+            refs=step['supportReferenceAssetKeys']
+            if not isinstance(refs,list) or len(refs)>4 or any(not isinstance(x,str) or not x for x in refs):raise ValueError('supportReferenceAssetKeys must contain 0 to 4 strings')
+        if 'customInstructions' in step and not isinstance(step['customInstructions'],str):raise ValueError('customInstructions must be a string')
     else: raise ValueError(f'unknown task type: {task}')
     return step
 def context_prompt(messages,current):
@@ -61,7 +65,16 @@ def process_step(client,step,sofa_model):
                 references.append(image)
             result=client.edit_images(references,context_prompt(step.get('messages'),step['prompt']),step['model'],step['ratio'])
         else:
-            product=client.download_asset(step['main_asset_key']); ref_key=step['source_asset_key'] if step['kind']=='replace' else step['replacement_asset_key']; reference=client.download_asset(ref_key); prompt=REPLACE_PROMPT if step['kind']=='replace' else ANGLE_PROMPTS[step['kind']]; result=client.edit(product,reference,prompt,sofa_model)
+            product=client.download_asset(step['main_asset_key'])
+            support_keys=step.get('supportReferenceAssetKeys',[])
+            supports=client.download_assets(support_keys) if hasattr(client,'download_assets') else [client.download_asset(key) for key in support_keys]
+            ref_key=step['source_asset_key'] if step['kind']=='replace' else step['replacement_asset_key']
+            reference=client.download_asset(ref_key)
+            prompt=build_sofa_prompt(step['kind'],step.get('customInstructions',''))
+            if 'supportReferenceAssetKeys' in step or 'customInstructions' in step:
+                result=client.edit_images([product,*supports,reference],prompt,sofa_model,'source')
+            else:
+                result=client.edit(product,reference,prompt,sofa_model)
     except Exception as exc:processing_error=exc
     if processing_error is not None:
         status=_service_status(processing_error); error_kind=getattr(processing_error,'error_kind',None)
@@ -109,4 +122,3 @@ def run(*,sleep=time.sleep,process=process_step,client=None,model=None):
             if consecutive>=3:sleep(300);consecutive=0
             else:sleep(retry_delay(0 if consecutive<=1 else 1))
 if __name__=='__main__':run()
-

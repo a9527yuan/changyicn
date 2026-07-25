@@ -178,6 +178,16 @@ class BridgeClient:
             if len(body)>max_bytes:raise ImageResultError('reference assets exceed 60 MiB aggregate limit')
         if status!=200:raise RuntimeError(f'asset download failed: HTTP {status}')
         return body
+    def download_assets(self,keys,max_bytes=MAX_REFERENCE_BYTES):
+        if not isinstance(keys,list) or len(keys)>4 or any(not isinstance(key,str) or not key for key in keys):
+            raise ImageResultError('supportReferenceAssetKeys must contain 0 to 4 strings')
+        remaining=max_bytes; images=[]
+        for key in keys:
+            image=self.download_asset(key,max_bytes=remaining)
+            remaining-=len(image)
+            if remaining<0:raise ImageResultError('support references exceed 60 MiB aggregate limit')
+            images.append(image)
+        return images
     def _report(self,method,url,headers,body,attempts):
         last=0
         for _ in range(attempts):
@@ -196,10 +206,3 @@ class BridgeClient:
         body=json.dumps(payload,ensure_ascii=False).encode();headers={'X-Bridge-Key':self.bridge_key,'Content-Type':'application/json'}
         if claim_token:headers['X-Claim-Token']=claim_token
         self._report('POST',f"{self.worker_url.rstrip('/')}/api/bridge/steps/{step_id}/fail",headers,body,attempts)
-
-
-
-
-
-
-

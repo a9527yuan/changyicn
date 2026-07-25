@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { buildScenePlan, safeGroupName } from "../shared/naming";
-import type { ImageJobInput, ImageJobOutput, ImageRatio, TaskKind } from "../shared/contracts";
+import type { CreateBatchJobInput, ImageJobInput, ImageJobOutput, ImageRatio, TaskKind } from "../shared/contracts";
 import { SESSION_COOKIE, clearSessionCookie, createSession, passwordMatches, readSession, revokeSession, sessionCookie } from "./auth-session";
 
 export type Env = {
@@ -497,44 +497,119 @@ export function createApp() {
     return c.json({ id, status: "queued" });
   });
   app.post("/api/jobs", async (c) => {
-    const input = await c.req.json<{ scenes: string[]; keepReplacement?: boolean; conflictStrategy?: string }>();
-    if (!Array.isArray(input.scenes) || input.scenes.length === 0) return c.json({ error: "scenes-required" }, 400);
+    let rawInput: unknown;
+    try { rawInput = await c.req.json(); } catch { return c.json({ error: "invalid-json" }, 400); }
+    if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return c.json({ error: "invalid-json-object" }, 400);
+    const raw = rawInput as Record<string, unknown>;
+    const scenes = raw.scenes;
+    if (!Array.isArray(scenes) || scenes.length < 1) return c.json({ error: "scenes-required" }, 400);
+    if (scenes.length > 100) return c.json({ error: "too-many-scenes", limit: 100 }, 400);
+    if (scenes.some((name) => typeof name !== "string" || !name.trim() || name.length > 255)) return c.json({ error: "bad-scenes" }, 400);
+
+    const isWorkbench = ["submitKey", "displayName", "customInstructions", "supportReferences"].some((key) => Object.prototype.hasOwnProperty.call(raw, key));
+    let input: CreateBatchJobInput | null = null;
+    if (isWorkbench) {
+      if (raw.keepReplacement !== true) return c.json({ error: "keep-replacement-required" }, 400);
+      if (typeof raw.submitKey !== "string" || !raw.submitKey.trim() || raw.submitKey.trim().length > 128) return c.json({ error: "bad-submit-key" }, 400);
+      if (typeof raw.displayName !== "string" || !raw.displayName.trim() || raw.displayName.trim().length > 120) return c.json({ error: "bad-display-name" }, 400);
+      if (raw.customInstructions !== undefined && (typeof raw.customInstructions !== "string" || raw.customInstructions.length > 1200)) return c.json({ error: "bad-custom-instructions" }, 400);
+      if (!Array.isArray(raw.supportReferences) || raw.supportReferences.length > 4 || raw.supportReferences.some((name) => typeof name !== "string" || !name.trim() || name.length > 255)) return c.json({ error: "bad-support-references" }, 400);
+      if (raw.conflictStrategy !== "resume") return c.json({ error: "bad-conflict-strategy" }, 400);
+      input = {
+        scenes: scenes as string[], keepReplacement: true, submitKey: raw.submitKey.trim(), displayName: raw.displayName.trim(),
+        customInstructions: typeof raw.customInstructions === "string" ? raw.customInstructions.trim() : undefined,
+        supportReferences: (raw.supportReferences as string[]).map((name) => name.trim()), conflictStrategy: "resume",
+      };
+    }
+
+    const owner = c.get("owner");
+    const submitKey = input?.submitKey ?? null;
+    const existingJob = submitKey
+      ? await c.env.DB.prepare("SELECT id,status FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<{ id: string; status: string }>()
+      : null;
+    const existingResponse = async (job: { id: string; status: string }) => {
+      const refs = await c.env.DB.prepare("SELECT id,position,original_name FROM job_support_references WHERE job_id=? ORDER BY position").bind(job.id).all<{ id: string; position: number; original_name: string }>();
+      return c.json({ id: job.id, status: job.status, references: refs.results.map((ref) => ({ id: ref.id, position: Number(ref.position), originalName: ref.original_name })) });
+    };
+    if (existingJob) return existingResponse(existingJob);
+
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const accessCodeId = c.get("accessCodeId");
-    const generationCount = input.scenes.reduce((total, sourceName) => total + buildScenePlan(sourceName, !!input.keepReplacement).length, 0);
+    const generationCount = scenes.length * 5;
     let accessExpiresAt: string | null = null, quotaCycle: number | null = null;
     if (c.get("actorKind") === "customer") {
       const quota = await c.env.DB.prepare("UPDATE access_codes SET quota_used=quota_used+?,updated_at=? WHERE id=? AND status='active' AND expires_at>? AND quota_used+?<=quota_total RETURNING expires_at,cycle_number").bind(generationCount, now, accessCodeId, now, generationCount).first<{ expires_at: string; cycle_number: number }>();
       if (!quota) return c.json({ error: "quota-insufficient-or-code-expired" }, 402);
       accessExpiresAt = quota.expires_at; quotaCycle = quota.cycle_number;
     }
-    const createdScenes: Array<{ id: string; sourceName: string }> = [];
-    const statements: D1PreparedStatement[] = [
-      accessCodeId
-        ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,access_code_id,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", c.get("owner"), input.keepReplacement ? 1 : 0, input.conflictStrategy ?? "resume", accessCodeId, accessExpiresAt, now, now)
-        : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
-          .bind(id, "draft", c.get("owner"), input.keepReplacement ? 1 : 0, input.conflictStrategy ?? "resume", now, now),
-    ];
-    input.scenes.forEach((sourceName, position) => {
-      const sceneId = crypto.randomUUID();
-      createdScenes.push({ id: sceneId, sourceName });
-      statements.push(c.env.DB.prepare("INSERT INTO scenes(id,job_id,position,source_name,group_name) VALUES(?,?,?,?,?)")
-        .bind(sceneId, id, position, sourceName, safeGroupName(sourceName)));
-      buildScenePlan(sourceName, !!input.keepReplacement).forEach((step, stepIndex) => {
-        statements.push(c.env.DB.prepare("INSERT INTO steps(id,job_id,scene_id,step_index,kind,output_name) VALUES(?,?,?,?,?,?)")
-          .bind(crypto.randomUUID(), id, sceneId, stepIndex, step.kind, step.outputName));
-      });
-    });
-    if (accessCodeId) statements.push(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
-    await c.env.DB.batch(statements);
-    return c.json({ id, status: "draft", sceneCount: input.scenes.length, scenes: createdScenes }, 201);
-  });
 
+    const createdScenes: Array<{ id: string; sourceName: string }> = [];
+    const references = (input?.supportReferences ?? []).map((originalName, position) => ({ id: crypto.randomUUID(), position, originalName }));
+    const metadata: D1PreparedStatement[] = [
+      accessCodeId
+        ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,display_name,custom_instructions,access_code_id,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(id, "draft", owner, 1, "resume", submitKey, input?.displayName ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, now, now)
+        : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,display_name,custom_instructions,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+          .bind(id, "draft", owner, 1, "resume", submitKey, input?.displayName ?? null, input?.customInstructions ?? null, now, now),
+      ...references.map((reference) => c.env.DB.prepare("INSERT INTO job_support_references(id,job_id,position,original_name,asset_key) VALUES(?,?,?,?,NULL)").bind(reference.id, id, reference.position, reference.originalName)),
+    ];
+    if (accessCodeId) metadata.push(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
+
+    try {
+      await c.env.DB.batch(metadata);
+      for (let offset = 0; offset < scenes.length; offset += 20) {
+        const statements: D1PreparedStatement[] = [];
+        scenes.slice(offset, offset + 20).forEach((sourceName, chunkIndex) => {
+          const position = offset + chunkIndex;
+          const sceneId = crypto.randomUUID();
+          createdScenes.push({ id: sceneId, sourceName: sourceName as string });
+          statements.push(c.env.DB.prepare("INSERT INTO scenes(id,job_id,position,source_name,group_name) VALUES(?,?,?,?,?)").bind(sceneId, id, position, sourceName, safeGroupName(sourceName as string)));
+          buildScenePlan(sourceName as string, true).forEach((step, stepIndex) => statements.push(c.env.DB.prepare("INSERT INTO steps(id,job_id,scene_id,step_index,kind,output_name) VALUES(?,?,?,?,?,?)").bind(crypto.randomUUID(), id, sceneId, stepIndex, step.kind, step.outputName)));
+        });
+        await c.env.DB.batch(statements);
+      }
+    } catch (error) {
+      const uniqueConflict = error instanceof Error && /unique/i.test(error.message);
+      if (submitKey && uniqueConflict) {
+        const concurrent = await c.env.DB.prepare("SELECT id,status FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<{ id: string; status: string }>();
+        if (concurrent) {
+          if (accessCodeId) await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-?),updated_at=? WHERE id=?").bind(generationCount, now, accessCodeId).run();
+          return existingResponse(concurrent);
+        }
+      }
+      throw error;
+    }
+    return c.json({ id, status: "draft", sceneCount: scenes.length, scenes: createdScenes, references }, 201);
+  });
   app.put("/api/jobs/:id/assets/:scope/:assetId", async (c) => {
     const { id, scope, assetId } = c.req.param();
-    if (!['main', 'scene'].includes(scope)) return c.json({ error: "bad-scope" }, 400);
+    if (scope === "support") {
+      const isAdmin = c.get("isAdmin") ? 1 : 0;
+      const job = await c.env.DB.prepare("SELECT status,owner_id FROM jobs WHERE id=? AND (?=1 OR owner_id=?)").bind(id, isAdmin, c.get("owner")).first<{ status: string; owner_id: string }>();
+      if (!job) return c.json({ error: "not-found" }, 404);
+      if (job.status !== "draft") return c.json({ error: "job-not-draft" }, 409);
+      const reference = await c.env.DB.prepare("SELECT id,asset_key FROM job_support_references WHERE id=? AND job_id=?").bind(assetId, id).first<{ id: string; asset_key: string | null }>();
+      if (!reference) return c.json({ error: "not-found" }, 404);
+      if (reference.asset_key) return c.json({ error: "already-uploaded" }, 409);
+      const contentType = c.req.header("content-type")?.split(";")[0].trim().toLowerCase();
+      if (!contentType || !["image/png", "image/jpeg", "image/jpg", "image/webp"].includes(contentType)) return c.json({ error: "unsupported-image-type" }, 415);
+      const declaredLength = Number(c.req.header("content-length") ?? 0);
+      if (declaredLength > 25 * 1024 * 1024) return c.json({ error: "image-too-large", limit: "25 MiB" }, 413);
+      const bytes = await c.req.arrayBuffer();
+      if (bytes.byteLength > 25 * 1024 * 1024) return c.json({ error: "image-too-large", limit: "25 MiB" }, 413);
+      const key = `jobs/${id}/inputs/support/${assetId}`;
+      const reserved = await c.env.DB.prepare("UPDATE job_support_references SET asset_key=? WHERE id=? AND job_id=? AND asset_key IS NULL AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='draft' AND (?=1 OR owner_id=?))").bind(key, assetId, id, id, isAdmin, c.get("owner")).run();
+      if ((reserved.meta?.changes ?? 0) !== 1) return c.json({ error: "already-uploaded-or-job-not-draft" }, 409);
+      try {
+        await c.env.ASSETS_KV.put(key, bytes, { expirationTtl: 86400, metadata: { contentType: c.req.header("content-type") ?? "application/octet-stream" } });
+      } catch (error) {
+        await c.env.DB.prepare("UPDATE job_support_references SET asset_key=NULL WHERE id=? AND job_id=? AND asset_key=?").bind(assetId, id, key).run();
+        throw error;
+      }
+      return c.json({ uploaded: true, key });
+    }
+    if (!["main", "scene"].includes(scope)) return c.json({ error: "bad-scope" }, 400);
     const ownedJob = await c.env.DB.prepare("SELECT status FROM jobs WHERE id=? AND owner_id=?").bind(id, c.get("owner")).first<{ status: string }>();
     if (!ownedJob) return c.json({ error: "not-found" }, 404);
     if (ownedJob.status !== "draft") return c.json({ error: "job-not-draft" }, 409);
@@ -562,6 +637,25 @@ export function createApp() {
     return c.json({ id, status: "queued" });
   });
 
+  app.post("/api/jobs/:jobId/steps/:stepId/retry", async (c) => {
+    const { jobId, stepId } = c.req.param();
+    const isAdmin = c.get("isAdmin") ? 1 : 0;
+    const job = await c.env.DB.prepare("SELECT id,status,expires_at FROM jobs WHERE id=? AND (?=1 OR owner_id=?)").bind(jobId, isAdmin, c.get("owner")).first<{ id: string; status: string; expires_at: string | null }>();
+    if (!job) return c.json({ error: "not-found" }, 404);
+    if (["stopped", "cancelled"].includes(job.status)) return c.json({ error: "job-not-retryable", status: job.status }, 409);
+    if (job.expires_at && Date.parse(job.expires_at) <= Date.now()) return c.json({ error: "access-code-expired" }, 410);
+    const step = await c.env.DB.prepare("SELECT id,job_id,scene_id,kind,status FROM steps WHERE id=? AND job_id=?").bind(stepId, jobId).first<{ id: string; job_id: string; scene_id: string; kind: string; status: string }>();
+    if (!step) return c.json({ error: "not-found" }, 404);
+    if (!["failed", "skipped"].includes(step.status)) return c.json({ error: "not-retryable", status: step.status }, 409);
+    const now = new Date().toISOString();
+    const update = await c.env.DB.prepare("UPDATE steps SET status='pending',retry_count=0,error=NULL,started_at=NULL,claimed_at=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,result_asset_key=NULL,result_expires_at=NULL WHERE id=? AND job_id=? AND status IN ('failed','skipped') AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status NOT IN ('stopped','cancelled') AND (?=1 OR owner_id=?))").bind(stepId, jobId, jobId, isAdmin, c.get("owner")).run();
+    if ((update.meta?.changes ?? 0) !== 1) return c.json({ error: "not-retryable" }, 409);
+    if (step.kind === "replace") {
+      await c.env.DB.prepare("UPDATE steps SET status='pending',retry_count=0,error=NULL,started_at=NULL,claimed_at=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,result_asset_key=NULL,result_expires_at=NULL WHERE scene_id=? AND kind IN ('front','left45','right45','wide') AND status='skipped' AND error='prerequisite-replace-failed'").bind(step.scene_id).run();
+    }
+    await c.env.DB.prepare("UPDATE jobs SET status='queued',stopped_at=NULL,updated_at=? WHERE id=? AND status NOT IN ('stopped','cancelled')").bind(now, jobId).run();
+    return c.json({ id: stepId, status: "pending" });
+  });
   app.post("/api/jobs/:id/:action", async (c) => {
     const action = c.req.param("action");
     const transitions = { pause: { from: ["queued", "running"], to: "paused" }, resume: { from: ["paused"], to: "queued" }, stop: { from: ["queued", "running", "paused"], to: "stopped" } } as const;
@@ -628,7 +722,7 @@ export function createApp() {
     const now = new Date(); const nowIso = now.toISOString(); const leaseUntil = new Date(now.getTime() + 60_000).toISOString(); const claimToken = crypto.randomUUID();
     const claimed = await c.env.DB.prepare("UPDATE steps SET status='claimed',started_at=COALESCE(started_at,?),claimed_at=?,lease_until=?,claim_token=?,terminal_token=NULL,terminal_outcome=NULL WHERE id=(SELECT steps.id FROM steps JOIN scenes ON scenes.id=steps.scene_id JOIN jobs ON jobs.id=steps.job_id WHERE (steps.status='pending' OR (steps.status='claimed' AND steps.lease_until<?)) AND jobs.status IN ('queued','running') AND (jobs.expires_at IS NULL OR jobs.expires_at>?) AND (jobs.task_type IN ('image_generation','image_reference_edit') OR steps.kind='replace' OR EXISTS(SELECT 1 FROM steps replacement WHERE replacement.scene_id=steps.scene_id AND replacement.kind='replace' AND replacement.status='succeeded')) ORDER BY jobs.priority DESC,COALESCE(jobs.last_claimed_at,jobs.created_at),jobs.created_at,scenes.position,steps.step_index LIMIT 1) AND (status='pending' OR (status='claimed' AND lease_until<?)) RETURNING id,job_id").bind(nowIso,nowIso,leaseUntil,claimToken,nowIso,nowIso,nowIso).first<{ id: string; job_id: string }>();
     if (!claimed) return c.json({ step: null });
-    const step = await c.env.DB.prepare("SELECT steps.*,scenes.position AS output_position,scenes.source_asset_key,jobs.main_asset_key,jobs.task_type,jobs.prompt,jobs.model,jobs.image_ratio,jobs.messages_json,(SELECT result_asset_key FROM steps replacement WHERE replacement.scene_id=steps.scene_id AND replacement.kind='replace' AND replacement.status='succeeded') AS replacement_asset_key FROM steps JOIN scenes ON scenes.id=steps.scene_id JOIN jobs ON jobs.id=steps.job_id WHERE steps.id=?").bind(claimed.id).first<Record<string, unknown>>();
+    const step = await c.env.DB.prepare("SELECT steps.*,scenes.position AS output_position,scenes.source_asset_key,jobs.main_asset_key,jobs.task_type,jobs.prompt,jobs.model,jobs.image_ratio,jobs.messages_json,jobs.custom_instructions,(SELECT result_asset_key FROM steps replacement WHERE replacement.scene_id=steps.scene_id AND replacement.kind='replace' AND replacement.status='succeeded') AS replacement_asset_key FROM steps JOIN scenes ON scenes.id=steps.scene_id JOIN jobs ON jobs.id=steps.job_id WHERE steps.id=?").bind(claimed.id).first<Record<string, unknown>>();
     if (!step) return c.json({ step: null });
     await c.env.DB.prepare("UPDATE jobs SET status='running',last_claimed_at=?,updated_at=? WHERE id=? AND status IN ('queued','running')").bind(nowIso, nowIso, claimed.job_id).run();
     if (step.task_type === "image_generation" || step.task_type === "image_reference_edit") {
@@ -636,7 +730,12 @@ export function createApp() {
       if (step.task_type === "image_reference_edit") { const refs = await c.env.DB.prepare("SELECT asset_key FROM image_references WHERE job_id=? ORDER BY position").bind(step.job_id).all<{ asset_key: string }>(); payload.referenceAssetKeys = refs.results.map((reference) => reference.asset_key); }
       return c.json({ step: payload });
     }
-    return c.json({ step: { ...step, claimToken: step.claim_token, leaseUntil: step.lease_until, taskType: "sofa_pipeline" } });
+    const supportReferences = await c.env.DB.prepare("SELECT asset_key FROM job_support_references WHERE job_id=? AND asset_key IS NOT NULL ORDER BY position").bind(step.job_id).all<{ asset_key: string }>();
+    return c.json({ step: {
+      ...step, claimToken: step.claim_token, leaseUntil: step.lease_until, taskType: "sofa_pipeline",
+      customInstructions: typeof step.custom_instructions === "string" ? step.custom_instructions : "",
+      supportReferenceAssetKeys: supportReferences.results.map((reference) => reference.asset_key).filter((key): key is string => typeof key === "string" && !!key),
+    } });
   });  app.get("/api/bridge/assets/*", async (c) => {
     const key = c.req.path.slice("/api/bridge/assets/".length);
     const object = await c.env.ASSETS_KV.getWithMetadata<{ contentType?: string }>(key, "stream");

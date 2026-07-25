@@ -473,3 +473,178 @@ describe("unified web sessions", () => {
     expect(response.headers.get("set-cookie")).toContain("Max-Age=0");
   });
 });
+
+type TraceRow = Record<string, unknown>;
+class Task3Statement {
+  args: unknown[] = [];
+  constructor(readonly db: Task3Db, readonly sql: string) {}
+  bind(...args: unknown[]) { this.args = args; return this; }
+  run() { return this.db.run(this.sql, this.args); }
+  first<T>() { return this.db.first(this.sql, this.args) as Promise<T | null>; }
+  async all<T>() { return { results: await this.db.all(this.sql, this.args) as T[] }; }
+}
+class Task3Db {
+  jobs = new Map<string, TraceRow>();
+  references = new Map<string, TraceRow>();
+  batches: Task3Statement[][] = [];
+  statements: Array<{ sql: string; args: unknown[] }> = [];
+  retryStep: TraceRow | null = null;
+  retryJob: TraceRow | null = null;
+  claimStep: TraceRow | null = null;
+  staffPrincipal: string | null = null;
+  raceOnInsert = false;
+  prepare(sql: string) { return new Task3Statement(this, sql); }
+  async batch(batch: Task3Statement[]) { this.batches.push(batch); for (const statement of batch) await statement.run(); return []; }
+  async first(sql: string, args: unknown[]) {
+    if (sql.includes('FROM staff_credentials') && this.staffPrincipal) return { principal_id: this.staffPrincipal, principal_status: 'active', credential_status: 'active', trusted_device_hash: null };
+    if (sql.includes('FROM jobs') && sql.includes('submit_key')) return [...this.jobs.values()].find((job) => job.owner_id === args[0] && job.submit_key === args[1]) ?? null;
+    if (sql.startsWith("UPDATE steps SET status='claimed'") && sql.includes('RETURNING')) return this.claimStep ? { id: this.claimStep.id, job_id: this.claimStep.job_id } : null;
+    if (sql.includes('FROM steps JOIN scenes') && sql.includes('WHERE steps.id=?')) return this.claimStep;
+    if (sql.includes('FROM job_support_references') && sql.includes('WHERE id=?')) return this.references.get(String(args[0])) ?? null;
+    if (sql.includes('FROM jobs WHERE id=?')) {
+      const job = this.retryJob ?? this.jobs.get(String(args[0]));
+      if (!job) return null;
+      if (sql.includes('(?=1 OR owner_id=?)')) return Number(args[1]) === 1 || job.owner_id === args[2] ? job : null;
+      return job.owner_id === args[1] ? job : null;
+    }
+    if (sql.includes(' FROM steps WHERE id=?')) return this.retryStep;
+    if (sql.startsWith('SELECT COUNT(*) AS count FROM steps')) return { count: 1 };
+    return null;
+  }
+  async all(sql: string, args: unknown[]) {
+    if (sql.includes('FROM job_support_references')) return [...this.references.values()].filter((ref) => ref.job_id === args[0]).sort((a, b) => Number(a.position) - Number(b.position));
+    if (sql.includes('FROM scenes')) return [];
+    return [];
+  }
+  async run(sql: string, args: unknown[]) {
+    this.statements.push({ sql, args });
+    if (sql.startsWith('INSERT INTO jobs') && !sql.includes('task_type')) {
+      const [id, status, owner_id, keep_replacement, conflict_strategy, submit_key, display_name, custom_instructions] = args;
+      const key = `${owner_id}|${submit_key}`;
+      if (this.raceOnInsert) {
+        this.raceOnInsert = false;
+        const winner = { id: 'concurrent-winner', status: 'draft', owner_id, submit_key };
+        this.jobs.set(key, winner); this.jobs.set('concurrent-winner', winner);
+        throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
+      }
+      if (this.jobs.has(key) && submit_key) throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
+      const job = { id, status, owner_id, keep_replacement, conflict_strategy, submit_key, display_name, custom_instructions };
+      this.jobs.set(key, job);
+      this.jobs.set(String(id), job);
+    }
+    if (sql.startsWith('INSERT INTO job_support_references')) {
+      const [id, job_id, position, original_name] = args;
+      this.references.set(String(id), { id, job_id, position, original_name, asset_key: null });
+    }
+    if (sql.startsWith('UPDATE staff_credentials')) return { meta: { changes: 1 } };
+    if (sql.startsWith('UPDATE job_support_references SET asset_key')) {
+      const [assetKey, referenceId] = args; const ref = this.references.get(String(referenceId));
+      if (!ref || ref.asset_key) return { meta: { changes: 0 } };
+      ref.asset_key = assetKey; return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE steps SET status='pending'") && this.retryStep && args.includes(this.retryStep.id)) {
+      if (!['failed', 'skipped'].includes(String(this.retryStep.status))) return { meta: { changes: 0 } };
+      this.retryStep.status = 'pending'; return { meta: { changes: 1 } };
+    }
+    return { meta: { changes: 1 } };
+  }
+}
+class Task3Kv {
+  puts: string[] = [];
+  deletes: string[] = [];
+  async put(key: string) { this.puts.push(key); }
+  async delete(key: string) { this.deletes.push(key); }
+}
+const task3Input = (overrides: Record<string, unknown> = {}) => ({
+  scenes: ['001.png'], keepReplacement: true, submitKey: 'submit-1', displayName: ' 客厅批次 ',
+  customInstructions: '保持窗帘颜色', supportReferences: ['structure-b.png', 'structure-a.png'], conflictStrategy: 'resume', ...overrides,
+});
+const task3Request = (body: object, headers: Record<string, string> = { Authorization: 'Bearer owner' }) => ({ method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+describe('full workbench batch extensions', () => {
+  it('creates idempotently with fixed five steps and ordered support metadata', async () => {
+    const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const first = await createApp().request('/api/jobs', task3Request(task3Input()), env);
+    const second = await createApp().request('/api/jobs', task3Request(task3Input()), env);
+    const one = await first.json() as any; const two = await second.json() as any;
+    expect(first.status).toBe(201); expect(second.status).toBe(200); expect(two.id).toBe(one.id);
+    expect(DB.statements.filter(({ sql }) => sql.startsWith('INSERT INTO steps'))).toHaveLength(5);
+    expect(one.references).toEqual([
+      { id: expect.any(String), position: 0, originalName: 'structure-b.png' },
+      { id: expect.any(String), position: 1, originalName: 'structure-a.png' },
+    ]);
+    expect([...DB.jobs.values()].some((job) => job.display_name === '客厅批次' && job.custom_instructions === '保持窗帘颜色')).toBe(true);
+  });
+
+  it('recovers a concurrent owner and submit-key unique conflict without duplicate steps', async () => {
+    const DB = new Task3Db(); DB.raceOnInsert = true;
+    const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const response = await createApp().request('/api/jobs', task3Request(task3Input({ supportReferences: [] })), env);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ id: 'concurrent-winner', status: 'draft' });
+    expect(DB.statements.filter(({ sql }) => sql.startsWith('INSERT INTO steps'))).toHaveLength(0);
+  });
+  it('allows another owner to reuse a submit key and chunks one hundred scenes by twenty', async () => {
+    const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    expect((await createApp().request('/api/jobs', task3Request(task3Input()), env)).status).toBe(201);
+    DB.staffPrincipal = 'staff-1';
+    expect((await createApp().request('/api/jobs', task3Request(task3Input(), { 'X-Staff-Code': 'STAFF1', 'X-Device-Id': 'device' }), env)).status).toBe(201);
+    const many = new Task3Db(); const manyEnv = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB: many, ASSETS_KV: new Task3Kv() } as never;
+    const scenes = Array.from({ length: 100 }, (_, index) => `${index}.png`);
+    expect((await createApp().request('/api/jobs', task3Request(task3Input({ scenes, supportReferences: [] })), manyEnv)).status).toBe(201);
+    expect(many.statements.filter(({ sql }) => sql.startsWith('INSERT INTO steps'))).toHaveLength(500);
+    expect(many.batches.length).toBeGreaterThanOrEqual(5);
+    expect(many.batches.every((batch) => batch.filter(({ sql }) => sql.startsWith('INSERT INTO scenes')).length <= 20)).toBe(true);
+  });
+
+  it('keeps legacy creation but validates strict workbench fields', async () => {
+    const request = async (body: object) => { const DB = new Task3Db(); return createApp().request('/api/jobs', task3Request(body), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never); };
+    expect((await request({ scenes: ['old.png'], keepReplacement: false })).status).toBe(201);
+    expect((await request(task3Input({ keepReplacement: false }))).status).toBe(400);
+    expect((await request(task3Input({ submitKey: 'x'.repeat(129) }))).status).toBe(400);
+    expect((await request(task3Input({ displayName: ' ' }))).status).toBe(400);
+    expect((await request(task3Input({ customInstructions: 'x'.repeat(1201) }))).status).toBe(400);
+    expect((await request(task3Input({ supportReferences: Array(5).fill('x.png') }))).status).toBe(400);
+    expect((await request(task3Input({ scenes: Array(101).fill('x.png') }))).status).toBe(400);
+  });
+
+  it('uploads a support reference once to its fixed key and enforces draft ownership', async () => {
+    const DB = new Task3Db(); const KV = new Task3Kv(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: KV } as never;
+    const created = await (await createApp().request('/api/jobs', task3Request(task3Input()), env)).json() as any;
+    const path = `/api/jobs/${created.id}/assets/support/${created.references[0].id}`;
+    const upload = () => createApp().request(path, { method: 'PUT', headers: { Authorization: 'Bearer owner', 'content-type': 'image/jpeg' }, body: 'jpeg' }, env);
+    expect((await upload()).status).toBe(200); expect(KV.puts).toEqual([`jobs/${created.id}/inputs/support/${created.references[0].id}`]);
+    expect((await upload()).status).toBe(409); expect(KV.puts).toHaveLength(1);
+    expect((await createApp().request(`/api/jobs/${created.id}/assets/support/not-a-ref`, { method: 'PUT', headers: { Authorization: 'Bearer owner', 'content-type': 'image/png' }, body: 'x' }, env)).status).toBe(404);
+    DB.staffPrincipal = 'staff-2';
+    const foreign = await createApp().request(`/api/jobs/${created.id}/assets/support/${created.references[1].id}`, { method: 'PUT', headers: { 'X-Staff-Code': 'STAFF2', 'X-Device-Id': 'foreign', 'content-type': 'image/png' }, body: 'x' }, env);
+    expect(foreign.status).toBe(404); expect(KV.puts).toHaveLength(1);
+    DB.jobs.get(created.id)!.status = 'queued';
+    expect((await createApp().request(`/api/jobs/${created.id}/assets/support/${created.references[1].id}`, { method: 'PUT', headers: { Authorization: 'Bearer owner', 'content-type': 'image/png' }, body: 'x' }, env)).status).toBe(409);
+  });
+
+  it('returns new sofa claim fields with safe legacy defaults', async () => {
+    const DB = new Task3Db(); DB.claimStep = { id: 'step', job_id: 'job', scene_id: 'scene', kind: 'replace', status: 'claimed', claim_token: 'token', lease_until: 'later', main_asset_key: 'main', source_asset_key: 'scene', task_type: 'sofa_pipeline', custom_instructions: 'extra' };
+    DB.references.set('b', { id: 'b', job_id: 'job', position: 1, asset_key: 'support-b' }); DB.references.set('a', { id: 'a', job_id: 'job', position: 0, asset_key: 'support-a' });
+    const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const response = await createApp().request('/api/bridge/claim', { method: 'POST', headers: { 'X-Bridge-Key': 'bridge' } }, env);
+    expect((await response.json() as any).step).toMatchObject({ customInstructions: 'extra', supportReferenceAssetKeys: ['support-a', 'support-b'] });
+    DB.claimStep = { ...DB.claimStep, id: 'old', custom_instructions: null }; DB.references.clear();
+    const old = await createApp().request('/api/bridge/claim', { method: 'POST', headers: { 'X-Bridge-Key': 'bridge' } }, env);
+    expect((await old.json() as any).step).toMatchObject({ customInstructions: '', supportReferenceAssetKeys: [] });
+  });
+
+  it('retries failed or skipped sofa steps, rejects success, and restores only dependency skips for replace', async () => {
+    const DB = new Task3Db(); DB.retryJob = { id: 'job', owner_id: 'owner', status: 'completed' }; DB.retryStep = { id: 'replace', job_id: 'job', scene_id: 'scene', kind: 'replace', status: 'failed' };
+    const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const retry = () => createApp().request('/api/jobs/job/steps/replace/retry', { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env);
+    expect((await retry()).status).toBe(200); expect(DB.retryStep.status).toBe('pending');
+    expect(DB.statements.some(({ sql }) => sql.includes("error='prerequisite-replace-failed'") && sql.includes("status='skipped'"))).toBe(true);
+    DB.retryStep = { id: 'skipped', job_id: 'job', scene_id: 'scene', kind: 'wide', status: 'skipped' };
+    expect((await createApp().request('/api/jobs/job/steps/skipped/retry', { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(200);
+    DB.retryStep = { id: 'done', job_id: 'job', scene_id: 'scene', kind: 'front', status: 'succeeded' };
+    expect((await createApp().request('/api/jobs/job/steps/done/retry', { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(409);
+    DB.retryJob.status = 'stopped'; DB.retryStep = { id: 'failed', job_id: 'job', scene_id: 'scene', kind: 'front', status: 'failed' };
+    expect((await createApp().request('/api/jobs/job/steps/failed/retry', { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(409);
+  });
+});

@@ -73,3 +73,13 @@ export type BridgeClaim =
 
 
 
+
+export interface CreateBatchJobInput {
+  scenes: string[];
+  keepReplacement: true;
+  submitKey: string;
+  displayName: string;
+  customInstructions?: string;
+  supportReferences: string[];
+  conflictStrategy: "resume";
+}
