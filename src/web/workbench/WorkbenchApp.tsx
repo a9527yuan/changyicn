@@ -22,7 +22,9 @@ function routeFromHash(): Route {
   const parts = window.location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   const page = parts[0] as NavPage;
   if (!legalPages.has(page)) return { page: "home" };
-  if (page === "tasks" && parts[1]) return { page, taskId: decodeURIComponent(parts[1]) };
+  if (page === "tasks" && parts[1]) {
+    try { return { page, taskId: decodeURIComponent(parts[1]) }; } catch { return { page: "tasks" }; }
+  }
   if (page === "create" && ["sofa", "image", "reference"].includes(parts[1])) return { page, createMode: parts[1] as CreateMode };
   return { page };
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { WorkbenchApiError } from "../lib/workbench-api";
 import { statusLabel, typeLabel } from "./DashboardPage";
 import type { TaskDetail, TaskListFilters, TaskSummary, TaskType } from "./types";
 
@@ -8,6 +9,15 @@ type TaskCenterApi = {
   controlJob(id: string, action: "pause" | "resume" | "stop"): Promise<unknown>;
   retryStep(jobId: string, stepId: string, taskType: TaskType): Promise<unknown>;
 };
+type InFlight = { key: string; controller: AbortController; promise: Promise<void> };
+type InFlightRef = { current: InFlight | null };
+
+function abortInFlight(ref: InFlightRef, key?: string) {
+  const current = ref.current;
+  if (!current || (key !== undefined && current.key !== key)) return;
+  ref.current = null;
+  current.controller.abort();
+}
 
 export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults }: {
   api: TaskCenterApi;
@@ -24,56 +34,94 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults }: 
   const [type, setType] = useState<TaskType | "all">("all");
   const [status, setStatus] = useState<TaskSummary["status"] | "all">("all");
   const [search, setSearch] = useState("");
-  const [busy, setBusy] = useState<string[]>([]);
-  const listInFlight = useRef<Promise<void> | null>(null);
-  const detailInFlight = useRef<Promise<void> | null>(null);
-  const listController = useRef<AbortController | null>(null);
-  const detailController = useRef<AbortController | null>(null);
-  const mounted = useRef(true);
-  const busyKeys = useRef(new Set<string>());
+  const [lockedJobs, setLockedJobs] = useState<string[]>([]);
+  const [actionError, setActionError] = useState<{ jobId: string; message: string } | null>(null);
+  const listInFlight = useRef<InFlight | null>(null);
+  const detailInFlight = useRef<InFlight | null>(null);
+  const mutationLocks = useRef(new Map<string, symbol>());
+  const alive = useRef(true);
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
 
-  useEffect(() => setSelectedId(initialTaskId ?? ""), [initialTaskId]);
+  useEffect(() => {
+    const next = initialTaskId ?? "";
+    if (next === selectedIdRef.current) return;
+    abortInFlight(detailInFlight);
+    selectedIdRef.current = next;
+    setSelectedId(next); setDetail(null); setDetailError(false); setActionError(null);
+  }, [initialTaskId]);
 
   const loadTasks = useCallback((force = false) => {
-    if ((!force && document.hidden) || listInFlight.current) return listInFlight.current ?? Promise.resolve();
-    const controller = new AbortController(); listController.current = controller;
-    let request: Promise<void>;
-    request = api.listTasks({ status: "all", type: "all", limit: 200 }, controller.signal).then((next) => {
-      if (!controller.signal.aborted && mounted.current) { setTasks(next); setListError(false); }
+    const key = "all:all:200";
+    const current = listInFlight.current;
+    if (current) {
+      if (!force && current.key === key && !current.controller.signal.aborted) return current.promise;
+      abortInFlight(listInFlight);
+    }
+    if (!force && document.hidden) return Promise.resolve();
+    const controller = new AbortController();
+    const record: InFlight = { key, controller, promise: Promise.resolve() };
+    const request = api.listTasks({ status: "all", type: "all", limit: 200 }, controller.signal).then((next) => {
+      if (!controller.signal.aborted && alive.current && listInFlight.current === record) {
+        setTasks(next); setListError(false);
+      }
     }).catch(() => {
-      if (!controller.signal.aborted && mounted.current) setListError(true);
+      if (!controller.signal.aborted && alive.current && listInFlight.current === record) setListError(true);
     }).finally(() => {
-      if (listInFlight.current === request) listInFlight.current = null;
-      if (mounted.current) setLoading(false);
+      const isCurrent = listInFlight.current === record;
+      if (isCurrent) listInFlight.current = null;
+      if (isCurrent && alive.current) setLoading(false);
     });
-    listInFlight.current = request;
+    record.promise = request; listInFlight.current = record;
     return request;
   }, [api]);
 
-  const loadDetail = useCallback((force = false) => {
-    if (!selectedId || (!force && document.hidden) || detailInFlight.current) return detailInFlight.current ?? Promise.resolve();
-    const controller = new AbortController(); detailController.current = controller;
-    let request: Promise<void>;
-    request = api.getTask(selectedId, controller.signal).then((next) => {
-      if (!controller.signal.aborted && mounted.current) { setDetail(next); setDetailError(false); }
+  const loadDetailFor = useCallback((jobId: string, force = false) => {
+    if (!jobId) return Promise.resolve();
+    const current = detailInFlight.current;
+    if (current) {
+      if (!force && current.key === jobId && !current.controller.signal.aborted) return current.promise;
+      abortInFlight(detailInFlight);
+    }
+    if (!force && document.hidden) return Promise.resolve();
+    const controller = new AbortController();
+    const record: InFlight = { key: jobId, controller, promise: Promise.resolve() };
+    const request = api.getTask(jobId, controller.signal).then((next) => {
+      if (!controller.signal.aborted && alive.current && detailInFlight.current === record && selectedIdRef.current === jobId) {
+        setDetail(next); setDetailError(false);
+      }
     }).catch(() => {
-      if (!controller.signal.aborted && mounted.current) setDetailError(true);
-    }).finally(() => { if (detailInFlight.current === request) detailInFlight.current = null; });
-    detailInFlight.current = request;
+      if (!controller.signal.aborted && alive.current && detailInFlight.current === record && selectedIdRef.current === jobId) setDetailError(true);
+    }).finally(() => {
+      if (detailInFlight.current === record) detailInFlight.current = null;
+    });
+    record.promise = request; detailInFlight.current = record;
     return request;
-  }, [api, selectedId]);
+  }, [api]);
 
   useEffect(() => {
-    mounted.current = true;
-    void loadTasks(true); void loadDetail(true);
-    const timer = window.setInterval(() => { if (!document.hidden) { void loadTasks(); void loadDetail(); } }, 10_000);
-    const visibility = () => { if (!document.hidden) { void loadTasks(true); void loadDetail(true); } };
-    document.addEventListener("visibilitychange", visibility);
+    alive.current = true;
     return () => {
-      mounted.current = false; window.clearInterval(timer); document.removeEventListener("visibilitychange", visibility);
-      listController.current?.abort(); detailController.current?.abort();
+      alive.current = false; abortInFlight(listInFlight); abortInFlight(detailInFlight);
     };
-  }, [loadTasks, loadDetail]);
+  }, []);
+
+  useEffect(() => {
+    void loadTasks(true);
+    const timer = window.setInterval(() => { if (!document.hidden) void loadTasks(); }, 10_000);
+    const visibility = () => document.hidden ? abortInFlight(listInFlight) : void loadTasks(true);
+    document.addEventListener("visibilitychange", visibility);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", visibility); abortInFlight(listInFlight); };
+  }, [loadTasks]);
+
+  useEffect(() => {
+    if (!selectedId) { abortInFlight(detailInFlight); setDetail(null); return; }
+    void loadDetailFor(selectedId, true);
+    const timer = window.setInterval(() => { if (!document.hidden) void loadDetailFor(selectedId); }, 10_000);
+    const visibility = () => document.hidden ? abortInFlight(detailInFlight, selectedId) : void loadDetailFor(selectedId, true);
+    document.addEventListener("visibilitychange", visibility);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", visibility); abortInFlight(detailInFlight, selectedId); };
+  }, [selectedId, loadDetailFor]);
 
   const visibleTasks = useMemo(() => {
     const term = search.trim().toLocaleLowerCase("zh-CN");
@@ -83,15 +131,42 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults }: 
   }, [tasks, type, status, search]);
   const selectedSummary = tasks.find((task) => task.id === selectedId);
 
-  const select = (id: string) => { setSelectedId(id); setDetail(null); setDetailError(false); onSelectTask(id); };
-  const run = async (key: string, operation: () => Promise<unknown>) => {
-    if (busyKeys.current.has(key)) return;
-    busyKeys.current.add(key); setBusy((current) => [...current, key]);
-    try { await operation(); await Promise.all([loadTasks(true), loadDetail(true)]); }
-    finally { busyKeys.current.delete(key); if (mounted.current) setBusy((current) => current.filter((item) => item !== key)); }
+  const select = (id: string) => {
+    if (id === selectedIdRef.current) return;
+    abortInFlight(detailInFlight);
+    selectedIdRef.current = id;
+    setSelectedId(id); setDetail(null); setDetailError(false); setActionError(null); onSelectTask(id);
   };
-  const control = (action: "pause" | "resume" | "stop") => selectedId && run(`control:${action}`, () => api.controlJob(selectedId, action));
-  const retry = (stepId: string) => detail && run(`retry:${stepId}`, () => api.retryStep(detail.id, stepId, detail.taskType));
+  const runMutation = async (jobId: string, label: string, operation: () => Promise<unknown>) => {
+    if (mutationLocks.current.has(jobId)) return;
+    const token = Symbol(jobId); mutationLocks.current.set(jobId, token);
+    setLockedJobs((current) => current.includes(jobId) ? current : [...current, jobId]); setActionError(null);
+    try {
+      await operation();
+    } catch (error) {
+      if (alive.current) setActionError({ jobId, message: mutationError(label, error) });
+    } finally {
+      if (alive.current) {
+        const refreshes: Array<Promise<void>> = [loadTasks(true)];
+        if (selectedIdRef.current === jobId) refreshes.push(loadDetailFor(jobId, true));
+        await Promise.allSettled(refreshes);
+      }
+      if (mutationLocks.current.get(jobId) === token) {
+        mutationLocks.current.delete(jobId);
+        if (alive.current) setLockedJobs((current) => current.filter((id) => id !== jobId));
+      }
+    }
+  };
+  const control = (action: "pause" | "resume" | "stop") => {
+    if (!selectedId) return;
+    const labels = { pause: "暂停", resume: "继续", stop: "停止" };
+    void runMutation(selectedId, labels[action], () => api.controlJob(selectedId, action));
+  };
+  const retry = (stepId: string) => {
+    if (!detail) return;
+    void runMutation(detail.id, "重试", () => api.retryStep(detail.id, stepId, detail.taskType));
+  };
+  const mutationBusy = !!detail && lockedJobs.includes(detail.id);
 
   return <div className="page-stack task-center">
     <header className="page-heading"><p className="eyebrow">TASKS</p><h1>任务中心</h1><p>查看当前账户所有已提交任务；完成、失败与停止的任务会继续保留。</p></header>
@@ -99,7 +174,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults }: 
       <label>任务类型<select aria-label="任务类型" value={type} onChange={(event) => setType(event.target.value as TaskType | "all")}><option value="all">全部类型</option><option value="sofa_pipeline">批量洗图</option><option value="image_generation">提示词生图</option><option value="image_reference_edit">参考图编辑</option></select></label>
       <label>任务状态<select aria-label="任务状态" value={status} onChange={(event) => setStatus(event.target.value as TaskSummary["status"] | "all")}><option value="all">全部状态</option><option value="queued">排队中</option><option value="running">运行中</option><option value="paused">已暂停</option><option value="completed">已完成</option><option value="failed">失败</option><option value="stopped">已停止</option></select></label>
       <label className="task-search">搜索任务<input aria-label="搜索任务" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="名称或任务 ID" /></label>
-      <button type="button" className="quiet-action" disabled={!!listInFlight.current} onClick={() => void loadTasks(true)}>刷新</button>
+      <button type="button" className="quiet-action" onClick={() => void loadTasks(true)}>刷新</button>
     </section>
     {listError ? <section className="connection-state compact" role="alert"><h2>连接中断</h2><p>任务列表暂时无法更新，已显示最后一次成功读取的内容。</p><button type="button" onClick={() => void loadTasks(true)}>重试</button></section> : null}
     <div className="task-layout">
@@ -109,15 +184,20 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults }: 
         </button>)}
       </section>
       <section className="task-detail-panel" aria-label="任务详情">
-        {!selectedId ? <div className="dashboard-empty"><h2>选择一个任务</h2><p>查看步骤状态并执行可用操作。</p></div> : detailError ? <div className="connection-state compact" role="alert"><h2>详情连接中断</h2><button type="button" onClick={() => void loadDetail(true)}>重试</button></div> : !detail ? <p role="status">正在读取任务详情…</p> : <>
+        {!selectedId ? <div className="dashboard-empty"><h2>选择一个任务</h2><p>查看步骤状态并执行可用操作。</p></div> : detailError ? <div className="connection-state compact" role="alert"><h2>详情连接中断</h2><button type="button" onClick={() => void loadDetailFor(selectedId, true)}>重试</button></div> : !detail ? <p role="status">正在读取任务详情…</p> : <>
           <header><div><small>{typeLabel(detail.taskType)}</small><h2>{selectedSummary?.displayName ?? detail.displayName}</h2><p>{detail.id}</p></div><span className={`status-pill task-${detail.status}`}>{statusLabel(detail.status)}</span></header>
           {selectedSummary ? <dl className="detail-stats"><div><dt>总计</dt><dd>{selectedSummary.total}</dd></div><div><dt>成功</dt><dd>{selectedSummary.succeeded}</dd></div><div><dt>失败</dt><dd>{selectedSummary.failed}</dd></div><div><dt>处理中</dt><dd>{selectedSummary.pending + selectedSummary.claimed}</dd></div></dl> : null}
-          <div className="task-controls">{["queued", "running"].includes(detail.status) ? <button type="button" disabled={busy.includes("control:pause")} onClick={() => void control("pause")}>暂停</button> : null}{detail.status === "paused" ? <button type="button" disabled={busy.includes("control:resume")} onClick={() => void control("resume")}>继续</button> : null}{["queued", "running", "paused"].includes(detail.status) ? <button type="button" className="danger-action" disabled={busy.includes("control:stop")} onClick={() => void control("stop")}>停止</button> : null}{selectedSummary && selectedSummary.succeeded > 0 ? <button type="button" onClick={() => onViewResults(detail.id)}>查看结果</button> : null}</div>
-          <section className="step-list" aria-label="处理步骤"><h3>处理步骤</h3>{detail.steps.length === 0 ? <p>暂无步骤详情</p> : detail.steps.map((step) => <article key={step.id}><span className={`task-dot task-${step.status}`} /><span><b>{step.outputName}</b><small>{step.kind} · {step.status}{step.error ? ` · ${step.error}` : ""}</small></span>{step.status === "failed" ? <button type="button" aria-label={`重试 ${step.outputName}`} disabled={busy.includes(`retry:${step.id}`)} onClick={() => void retry(step.id)}>重试</button> : null}</article>)}</section>
+          {actionError?.jobId === detail.id ? <p className="task-action-error" role="status" aria-live="polite">{actionError.message}</p> : null}
+          <div className="task-controls">{["queued", "running"].includes(detail.status) ? <button type="button" disabled={mutationBusy} onClick={() => control("pause")}>暂停</button> : null}{detail.status === "paused" ? <button type="button" disabled={mutationBusy} onClick={() => control("resume")}>继续</button> : null}{["queued", "running", "paused"].includes(detail.status) ? <button type="button" className="danger-action" disabled={mutationBusy} onClick={() => control("stop")}>停止</button> : null}{selectedSummary && selectedSummary.succeeded > 0 ? <button type="button" onClick={() => onViewResults(detail.id)}>查看结果</button> : null}</div>
+          <section className="step-list" aria-label="处理步骤"><h3>处理步骤</h3>{detail.steps.length === 0 ? <p>暂无步骤详情</p> : detail.steps.map((step) => <article key={step.id}><span className={`task-dot task-${step.status}`} /><span><b>{step.outputName}</b><small>{step.kind} · {step.status}{step.error ? ` · ${step.error}` : ""}</small></span>{step.status === "failed" ? <button type="button" aria-label={`重试 ${step.outputName}`} disabled={mutationBusy} onClick={() => retry(step.id)}>重试</button> : null}</article>)}</section>
         </>}
       </section>
     </div>
   </div>;
 }
 
+function mutationError(label: string, error: unknown) {
+  if (error instanceof WorkbenchApiError) return `${label}失败：${error.message}`;
+  return `${label}失败，请稍后重试`;
+}
 const formatTime = (value: string) => new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(value));

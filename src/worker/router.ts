@@ -383,34 +383,56 @@ export function createApp() {
     const limit = Number(rawLimit);
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) return c.json({ error: "bad-limit" }, 400);
 
-    const rows = await c.env.DB.prepare("SELECT jobs.id,jobs.task_type,jobs.status,jobs.display_name,jobs.prompt,jobs.created_at,jobs.updated_at,jobs.expires_at,(SELECT scenes.source_name FROM scenes WHERE scenes.job_id=jobs.id ORDER BY scenes.position LIMIT 1) AS source_name,COUNT(steps.id) AS total_steps,SUM(CASE WHEN steps.status='succeeded' THEN 1 ELSE 0 END) AS succeeded_steps,SUM(CASE WHEN steps.status='failed' THEN 1 ELSE 0 END) AS failed_steps,SUM(CASE WHEN steps.status='pending' THEN 1 ELSE 0 END) AS pending_steps,SUM(CASE WHEN steps.status='claimed' THEN 1 ELSE 0 END) AS claimed_steps FROM jobs LEFT JOIN steps ON steps.job_id=jobs.id WHERE jobs.owner_id=? GROUP BY jobs.id").bind(c.get("owner")).all<Record<string, unknown>>();
-    const queue = await c.env.DB.prepare("SELECT id,ROW_NUMBER() OVER (ORDER BY priority DESC,COALESCE(last_claimed_at,created_at),created_at) AS queue_position FROM jobs WHERE status='queued'").all<{ id: string; queue_position: number }>();
-    const positions = new Map(queue.results.map((item) => [String(item.id), Number(item.queue_position)]));
-    const text = (...values: unknown[]) => values.find((value) => typeof value === "string" && value.trim()) as string | undefined;
-    const tasks = rows.results.map((row) => {
-      const failed = Number(row.failed_steps ?? 0);
-      const summaryStatus = row.status === "completed" && failed > 0 ? "failed" : String(row.status);
-      return {
-        id: String(row.id),
-        displayName: text(row.display_name, row.prompt, row.source_name, row.id) ?? "",
-        taskType: row.task_type,
-        status: summaryStatus,
-        total: Number(row.total_steps ?? 0),
-        succeeded: Number(row.succeeded_steps ?? 0),
-        failed,
-        pending: Number(row.pending_steps ?? 0),
-        claimed: Number(row.claimed_steps ?? 0),
-        queuePosition: row.status === "queued" ? positions.get(String(row.id)) ?? null : null,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-        expiresAt: row.expires_at ?? null,
-      };
-    }).filter((task) => status === "all" || task.status === status)
-      .filter((task) => taskType === "all" || task.taskType === taskType)
-      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))
-        || String(b.createdAt).localeCompare(String(a.createdAt))
-        || String(b.id).localeCompare(String(a.id)))
-      .slice(0, limit);
+    const rows = await c.env.DB.prepare(`WITH owner_jobs AS (
+      SELECT jobs.id,jobs.task_type,jobs.status,jobs.created_at,jobs.updated_at,jobs.expires_at,
+        COALESCE(NULLIF(TRIM(jobs.display_name),''),NULLIF(TRIM(jobs.prompt),''),(SELECT scenes.source_name FROM scenes WHERE scenes.job_id=jobs.id ORDER BY scenes.position LIMIT 1),jobs.id) AS display_name
+      FROM jobs
+      WHERE jobs.owner_id=? AND (?='all' OR jobs.task_type=?)
+    ), step_counts AS (
+      SELECT steps.job_id,COUNT(steps.id) AS total_steps,
+        SUM(CASE WHEN steps.status='succeeded' THEN 1 ELSE 0 END) AS succeeded_steps,
+        SUM(CASE WHEN steps.status='failed' THEN 1 ELSE 0 END) AS failed_steps,
+        SUM(CASE WHEN steps.status='pending' THEN 1 ELSE 0 END) AS pending_steps,
+        SUM(CASE WHEN steps.status='claimed' THEN 1 ELSE 0 END) AS claimed_steps
+      FROM steps JOIN owner_jobs ON owner_jobs.id=steps.job_id
+      GROUP BY steps.job_id
+    ), summaries AS (
+      SELECT owner_jobs.*,
+        CASE WHEN owner_jobs.status='completed' AND COALESCE(step_counts.failed_steps,0)>0 THEN 'failed' ELSE owner_jobs.status END AS summary_status,
+        COALESCE(step_counts.total_steps,0) AS total_steps,
+        COALESCE(step_counts.succeeded_steps,0) AS succeeded_steps,
+        COALESCE(step_counts.failed_steps,0) AS failed_steps,
+        COALESCE(step_counts.pending_steps,0) AS pending_steps,
+        COALESCE(step_counts.claimed_steps,0) AS claimed_steps
+      FROM owner_jobs LEFT JOIN step_counts ON step_counts.job_id=owner_jobs.id
+    ), filtered AS (
+      SELECT * FROM summaries WHERE (?='all' OR summary_status=?)
+    ), queue_rank AS (
+      SELECT id,ROW_NUMBER() OVER (ORDER BY priority DESC,COALESCE(last_claimed_at,created_at),created_at) AS queue_position
+      FROM jobs WHERE status='queued'
+    )
+    SELECT filtered.id,filtered.display_name,filtered.task_type,filtered.status,filtered.summary_status,
+      filtered.total_steps,filtered.succeeded_steps,filtered.failed_steps,filtered.pending_steps,filtered.claimed_steps,
+      filtered.created_at,filtered.updated_at,filtered.expires_at,
+      CASE WHEN filtered.status='queued' THEN queue_rank.queue_position ELSE NULL END AS queue_position
+    FROM filtered LEFT JOIN queue_rank ON queue_rank.id=filtered.id
+    ORDER BY filtered.updated_at DESC,filtered.created_at DESC,filtered.id DESC
+    LIMIT ?`).bind(c.get("owner"), taskType, taskType, status, status, limit).all<Record<string, unknown>>();
+    const tasks = rows.results.map((row) => ({
+      id: String(row.id),
+      displayName: String(row.display_name),
+      taskType: row.task_type,
+      status: row.summary_status,
+      total: Number(row.total_steps ?? 0),
+      succeeded: Number(row.succeeded_steps ?? 0),
+      failed: Number(row.failed_steps ?? 0),
+      pending: Number(row.pending_steps ?? 0),
+      claimed: Number(row.claimed_steps ?? 0),
+      queuePosition: row.queue_position == null ? null : Number(row.queue_position),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      expiresAt: row.expires_at ?? null,
+    }));
     return c.json({ tasks });
   });
 

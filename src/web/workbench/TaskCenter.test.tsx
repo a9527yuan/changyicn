@@ -13,7 +13,7 @@ const detail = (status: TaskDetail["status"] = "running"): TaskDetail => ({
   id: "job-1", displayName: "客厅批次", taskType: "sofa_pipeline", status,
   steps: [{ id: "step-failed", outputName: "front.png", kind: "front", status: "failed", error: "生成失败" }],
 });
-const deferred = <T,>() => { let resolve!: (value: T) => void; const promise = new Promise<T>((done) => { resolve = done; }); return { promise, resolve }; };
+const deferred = <T,>() => { let resolve!: (value: T) => void; let reject!: (reason?: unknown) => void; const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; };
 
 beforeEach(() => { Object.defineProperty(document, "hidden", { configurable: true, value: false }); });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
@@ -41,7 +41,8 @@ describe("TaskCenter", () => {
   it("polls every ten seconds without overlap, pauses while hidden, resumes immediately, and aborts on unmount", async () => {
     vi.useFakeTimers();
     const first = deferred<TaskSummary[]>();
-    const api = { listTasks: vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue([]), getTask: vi.fn(), controlJob: vi.fn(), retryStep: vi.fn() };
+    const visible = deferred<TaskSummary[]>();
+    const api = { listTasks: vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce([]).mockReturnValueOnce(visible.promise), getTask: vi.fn(), controlJob: vi.fn(), retryStep: vi.fn() };
     const view = render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
     expect(api.listTasks).toHaveBeenCalledTimes(1);
     await act(async () => { vi.advanceTimersByTime(30_000); });
@@ -95,5 +96,54 @@ describe("TaskCenter", () => {
     fireEvent.click(await screen.findByRole("button", { name: label }));
     await waitFor(() => expect(api.controlJob).toHaveBeenCalledWith("job-1", action));
     cleanup();
+  });
+  it("aborts stale detail work and renders a newly selected task without waiting for the old promise", async () => {
+    const oldDetail = deferred<TaskDetail>();
+    const rows = [summary({ id: "job-a", displayName: "任务 A" }), summary({ id: "job-b", displayName: "任务 B" })];
+    const api = {
+      listTasks: vi.fn().mockResolvedValue(rows),
+      getTask: vi.fn((id: string, _signal?: AbortSignal) => id === "job-a" ? oldDetail.promise : Promise.resolve({ ...detail(), id: "job-b", displayName: "任务 B" })),
+      controlJob: vi.fn(), retryStep: vi.fn(),
+    };
+    const view = render(<TaskCenter api={api} initialTaskId="job-a" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+    await waitFor(() => expect(api.getTask).toHaveBeenCalledWith("job-a", expect.any(AbortSignal)));
+    const oldSignal = api.getTask.mock.calls[0][1] as AbortSignal;
+
+    view.rerender(<TaskCenter api={api} initialTaskId="job-b" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    await waitFor(() => expect(api.getTask).toHaveBeenCalledWith("job-b", expect.any(AbortSignal)));
+    expect(oldSignal.aborted).toBe(true);
+    expect(await screen.findByRole("heading", { name: "任务 B" })).toBeInTheDocument();
+    await act(async () => { oldDetail.resolve({ ...detail(), id: "job-a", displayName: "任务 A" }); await oldDetail.promise; });
+    expect(screen.getByRole("heading", { name: "任务 B" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "任务 A" })).not.toBeInTheDocument();
+  });
+
+  it("serializes every write for one job, reports action errors, refreshes, and unlocks after failure or success", async () => {
+    const pause = deferred<unknown>();
+    const api = {
+      listTasks: vi.fn().mockResolvedValue([summary()]), getTask: vi.fn().mockResolvedValue(detail()),
+      controlJob: vi.fn().mockReturnValueOnce(pause.promise).mockResolvedValue({ status: "running" }),
+      retryStep: vi.fn().mockResolvedValue({ id: "step-failed", status: "pending" }),
+    };
+    render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+    const panel = await screen.findByLabelText("任务详情");
+    const pauseButton = await within(panel).findByRole("button", { name: "暂停" });
+    const stopButton = within(panel).getByRole("button", { name: "停止" });
+    const retryButton = within(panel).getByRole("button", { name: /重试 front.png/ });
+
+    fireEvent.click(pauseButton);
+    expect(pauseButton).toBeDisabled(); expect(stopButton).toBeDisabled(); expect(retryButton).toBeDisabled();
+    fireEvent.click(stopButton); fireEvent.click(retryButton);
+    expect(api.controlJob).toHaveBeenCalledTimes(1); expect(api.retryStep).not.toHaveBeenCalled();
+
+    await act(async () => { pause.reject(new Error("socket closed")); await pause.promise.catch(() => undefined); });
+    expect(await screen.findByText("暂停失败，请稍后重试")).toHaveAttribute("aria-live", "polite");
+    await waitFor(() => expect(within(panel).getByRole("button", { name: "停止" })).toBeEnabled());
+    fireEvent.click(within(panel).getByRole("button", { name: "停止" }));
+    await waitFor(() => expect(api.controlJob).toHaveBeenNthCalledWith(2, "job-1", "stop"));
+    await waitFor(() => expect(within(panel).getByRole("button", { name: "暂停" })).toBeEnabled());
+    fireEvent.click(within(panel).getByRole("button", { name: "暂停" }));
+    await waitFor(() => expect(api.controlJob).toHaveBeenNthCalledWith(3, "job-1", "pause"));
   });
 });

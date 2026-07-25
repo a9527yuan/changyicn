@@ -40,4 +40,19 @@ describe("WorkbenchApp live dashboard and task navigation", () => {
     await waitFor(() => expect(window.location.hash).toBe("#/create/sofa"));
     expect(screen.getByText("当前入口：批量洗图")).toBeInTheDocument();
   });
+  it("treats a malformed encoded task id as the task center without a selection", async () => {
+    window.history.replaceState({}, "", "/#/tasks/%E0%A4%A");
+    render(<WorkbenchApp />);
+    expect(await screen.findByRole("heading", { name: "任务中心" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "选择一个任务" })).toBeInTheDocument();
+  });
+
+  it("survives a malformed task id received through hashchange", async () => {
+    window.history.replaceState({}, "", "/#/tasks/job-1");
+    render(<WorkbenchApp />);
+    expect(await screen.findByRole("heading", { name: "线上批次" })).toBeInTheDocument();
+    window.history.replaceState({}, "", "/#/tasks/%E0%A4%A");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(await screen.findByRole("heading", { name: "选择一个任务" })).toBeInTheDocument();
+  });
 });
