@@ -83,6 +83,19 @@ async function runWithLimit<T>(items: T[], limit: number, task: (item: T) => Pro
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
+function globalHashConflicts(draft: WashDraft): string[] {
+  const byHash = new Map<string, string[]>();
+  const add = (asset: DraftImageAsset, group: string) => {
+    const owners = byHash.get(asset.hash) ?? [];
+    owners.push(`${group}“${asset.name}”`);
+    byHash.set(asset.hash, owners);
+  };
+  if (draft.product) add(draft.product, "主产品");
+  draft.supports.forEach((asset) => add(asset, "结构参考图"));
+  draft.scenes.forEach((asset) => add(asset, "场景图片"));
+  return [...byHash.values()].filter((owners) => owners.length > 1).map((owners) => owners.join(" 与 "));
+}
+
 function FileThumb({ asset }: { asset: DraftImageAsset }) {
   const [source, setSource] = useState("");
   useEffect(() => {
@@ -135,6 +148,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
   };
 
   const edit = (change: (current: WashDraft) => WashDraft) => {
+    if (draftRef.current.jobId) return;
     dirtyRef.current = true;
     setStage("editing");
     const next = { ...change(draftRef.current), updatedAt: Date.now() };
@@ -165,34 +179,43 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
   };
 
   const chooseProduct = async (files: FileList | null) => {
-    if (!files?.length) return;
+    if (!files?.length || draftRef.current.jobId) return;
     setNotices([]);
     try {
       const product = await toAsset(files[0]);
-      edit((current) => ({ ...current, product, jobId: undefined, confirmed: false, submitKey: freshSubmitKey() }));
+      const support = draftRef.current.supports.find((asset) => asset.hash === product.hash);
+      const scene = draftRef.current.scenes.find((asset) => asset.hash === product.hash);
+      if (support || scene) {
+        setNotices([`${product.name}：与已选${support ? "结构参考图" : "场景图片"}重复`]);
+        return;
+      }
+      edit((current) => ({ ...current, product, confirmed: false, submitKey: freshSubmitKey() }));
     } catch (error) { setNotices([messageOf(error)]); }
   };
 
   const chooseMany = async (kind: "supports" | "scenes", files: FileList | null) => {
-    if (!files) return;
+    if (!files || draftRef.current.jobId) return;
     const max = kind === "supports" ? 4 : 100;
     const incoming = Array.from(files).slice(0, max);
     const next: DraftImageAsset[] = [];
     const messages: string[] = files.length > max ? [`${kind === "supports" ? "结构参考图最多 4 张" : "场景图片最多 100 张"}`] : [];
-    const hashes = new Set<string>();
-    const productHash = draftRef.current.product?.hash;
+    const incomingHashes = new Set<string>();
+    const current = draftRef.current;
+    const otherCollection = kind === "supports" ? current.scenes : current.supports;
+    const otherLabel = kind === "supports" ? "场景图片" : "结构参考图";
     for (const file of incoming) {
       try {
         const asset = await toAsset(file, kind === "scenes" ? true : undefined);
-        if (asset.hash === productHash) { messages.push(`${file.name}：主产品不能同时作为场景或结构参考`); continue; }
-        if (hashes.has(asset.hash)) { messages.push(`${file.name}：已跳过重复图片`); continue; }
-        hashes.add(asset.hash);
+        if (asset.hash === current.product?.hash) { messages.push(`${file.name}：主产品不能同时作为场景或结构参考`); continue; }
+        if (otherCollection.some((existing) => existing.hash === asset.hash)) { messages.push(`${file.name}：已与${otherLabel}重复`); continue; }
+        if (incomingHashes.has(asset.hash)) { messages.push(`${file.name}：已跳过重复图片`); continue; }
+        incomingHashes.add(asset.hash);
         next.push(asset);
       } catch (error) { messages.push(messageOf(error)); }
     }
     if (kind === "scenes") next.sort((a, b) => naturalCompare(a.name, b.name));
     setNotices(messages);
-    edit((current) => ({ ...current, [kind]: next, jobId: undefined, confirmed: false, submitKey: freshSubmitKey() }));
+    edit((existing) => ({ ...existing, [kind]: next, confirmed: false, submitKey: freshSubmitKey() }));
   };
 
   const moveScene = (index: number, direction: -1 | 1) => edit((current) => {
@@ -203,6 +226,8 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     return { ...current, scenes: next };
   });
 
+  const contractLocked = !!draft.jobId;
+  const hashConflicts = globalHashConflicts(draft);
   const selectedScenes = draft.scenes.filter((asset) => asset.selected !== false);
   const duplicateNames = new Set<string>();
   const seenNames = new Set<string>();
@@ -212,7 +237,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     seenNames.add(key);
   }
   const customTooLong = draft.customInstructions.length > 1200;
-  const canScan = ready && !!draft.product && selectedScenes.length >= 1 && selectedScenes.length <= 100 && !customTooLong && !!draft.displayName.trim() && duplicateNames.size === 0 && !busy;
+  const canScan = ready && !contractLocked && !!draft.product && selectedScenes.length >= 1 && selectedScenes.length <= 100 && !customTooLong && !!draft.displayName.trim() && duplicateNames.size === 0 && hashConflicts.length === 0 && !busy;
 
   const scan = () => {
     if (!canScan) return;
@@ -241,6 +266,19 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       await patchAsset(kind, asset.localId, { uploadStatus: "failed", uploadError: messageOf(error) });
       throw error;
     }
+  };
+
+  const clearBatch = async () => {
+    if (busy) return;
+    controllerRef.current?.abort();
+    const next = emptyDraft();
+    dirtyRef.current = true;
+    draftRef.current = next;
+    setDraft(next);
+    setStage("editing");
+    setNotices([]);
+    setStatus("已清空本批，可重新选择文件创建新任务");
+    await store.clear();
   };
 
   const execute = async () => {
@@ -306,18 +344,19 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     <header className="page-heading wash-heading"><p className="eyebrow">SCENE BATCH</p><h1>批量洗图</h1><p>文件只从浏览器选择，不复制、不移动、不修改原文件。网页不能指定任意 Windows 输出目录；完成结果仍保存到服务器结果库。</p></header>
     {store.kind === "memory" ? <p className="wash-warning" role="status">当前浏览器无法使用持久草稿，刷新后可能需要重新选择文件。</p> : <p className="wash-local-note">草稿仅保存在本机浏览器，24 小时后自动清理。</p>}
     {notices.length ? <div className="wash-notices" role="alert">{notices.map((notice, index) => <p key={`${notice}-${index}`}>{notice}</p>)}</div> : null}
+    {contractLocked ? <div className="wash-warning wash-lock-notice"><p>任务已创建，继续上传缺失文件；如需修改请清空本批新建任务</p><button type="button" disabled={busy} onClick={() => void clearBatch()}>清空本批新建任务</button></div> : null}
 
     <section className="wash-panel wash-inputs">
       <header><span>01</span><div><h2>产品与规则</h2><p>所有图片支持 PNG/JPG/JPEG/WEBP，单张不超过 25 MiB。</p></div></header>
       <div className="wash-field-grid">
-        <label><span>任务名称</span><input value={draft.displayName} maxLength={120} onChange={(event) => edit((current) => ({ ...current, displayName: event.target.value }))} /></label>
-        <label><span>补充要求 <small>{draft.customInstructions.length}/1200</small></span><textarea aria-label="补充要求" value={draft.customInstructions} onChange={(event) => edit((current) => ({ ...current, customInstructions: event.target.value }))} /></label>
+        <label><span>任务名称</span><input value={draft.displayName} maxLength={120} disabled={contractLocked} onChange={(event) => edit((current) => ({ ...current, displayName: event.target.value }))} /></label>
+        <label><span>补充要求 <small>{draft.customInstructions.length}/1200</small></span><textarea aria-label="补充要求" value={draft.customInstructions} disabled={contractLocked} onChange={(event) => edit((current) => ({ ...current, customInstructions: event.target.value }))} /></label>
       </div>
       {customTooLong ? <p className="field-error">补充要求最多 1200 字</p> : null}
       <div className="wash-pickers">
-        <label className="wash-picker"><b>唯一主产品</b><span>选择 1 张产品原图</span><input aria-label="选择主产品图片" type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseProduct(event.target.files)} /></label>
-        <label className="wash-picker"><b>结构参考</b><span>可选 0–4 张</span><input aria-label="选择结构参考图" type="file" multiple accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseMany("supports", event.target.files)} /></label>
-        <label className="wash-picker"><b>场景图片</b><span>选择 1–100 张</span><input aria-label="选择场景图片" type="file" multiple accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseMany("scenes", event.target.files)} /></label>
+        <label className="wash-picker"><b>唯一主产品</b><span>选择 1 张产品原图</span><input aria-label="选择主产品图片" type="file" disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseProduct(event.target.files)} /></label>
+        <label className="wash-picker"><b>结构参考</b><span>可选 0–4 张</span><input aria-label="选择结构参考图" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseMany("supports", event.target.files)} /></label>
+        <label className="wash-picker"><b>场景图片</b><span>选择 1–100 张</span><input aria-label="选择场景图片" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseMany("scenes", event.target.files)} /></label>
       </div>
       {draft.product ? <AssetCard asset={draft.product} label="主产品" /> : null}
       {draft.supports.length ? <div className="wash-support-grid">{draft.supports.map((asset) => <AssetCard key={asset.localId} asset={asset} label="结构参考" />)}</div> : null}
@@ -325,12 +364,12 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
 
     <section className="wash-panel">
       <header><span>02</span><div><h2>场景清单</h2><p>首次选择按文件名自然排序；调整与删除只改变本地清单，不会操作原文件。</p></div><strong>{selectedScenes.length} / {draft.scenes.length}</strong></header>
-      <div className="wash-list-tools"><button type="button" onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: true })) }))}>全选</button><button type="button" onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: false })) }))}>取消全选</button></div>
+      <div className="wash-list-tools"><button type="button" disabled={contractLocked} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: true })) }))}>全选</button><button type="button" disabled={contractLocked} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: false })) }))}>取消全选</button></div>
       <div className="wash-scene-list" aria-label="场景清单">{draft.scenes.map((asset, index) => <article key={asset.localId} className={asset.selected === false ? "is-muted" : ""}>
-        <input aria-label={`勾选 ${asset.name}`} type="checkbox" checked={asset.selected !== false} onChange={() => edit((current) => ({ ...current, scenes: current.scenes.map((item) => item.localId === asset.localId ? { ...item, selected: item.selected === false } : item) }))} />
+        <input aria-label={`勾选 ${asset.name}`} type="checkbox" checked={asset.selected !== false} disabled={contractLocked} onChange={() => edit((current) => ({ ...current, scenes: current.scenes.map((item) => item.localId === asset.localId ? { ...item, selected: item.selected === false } : item) }))} />
         <FileThumb asset={asset} />
         <div><b data-testid="scene-name">{asset.name}</b><small>{asset.width} × {asset.height} · {(asset.size / 1048576).toFixed(2)} MiB</small><small>{asset.uploadStatus === "uploaded" ? "已上传" : asset.uploadStatus === "failed" ? "上传失败，待重试" : "仅本机"}</small></div>
-        <div className="wash-row-actions"><button type="button" aria-label={`上移 ${asset.name}`} disabled={index === 0} onClick={() => moveScene(index, -1)}>↑</button><button type="button" aria-label={`下移 ${asset.name}`} disabled={index === draft.scenes.length - 1} onClick={() => moveScene(index, 1)}>↓</button><button type="button" aria-label={`删除 ${asset.name}`} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.filter((item) => item.localId !== asset.localId) }))}>删除</button></div>
+        <div className="wash-row-actions"><button type="button" aria-label={`上移 ${asset.name}`} disabled={contractLocked || index === 0} onClick={() => moveScene(index, -1)}>↑</button><button type="button" aria-label={`下移 ${asset.name}`} disabled={contractLocked || index === draft.scenes.length - 1} onClick={() => moveScene(index, 1)}>↓</button><button type="button" aria-label={`删除 ${asset.name}`} disabled={contractLocked} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.filter((item) => item.localId !== asset.localId) }))}>删除</button></div>
       </article>)}</div>
     </section>
 
@@ -338,11 +377,12 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       <header><span>03</span><div><h2>本地预检与提交</h2><p>“扫描并预览”只在本机验证，不会调用 API 或创建输出。</p></div></header>
       <div className="fixed-output-strip" aria-label="固定输出">{OUTPUT_LABELS.map((label, index) => <span key={label}><b>{String(index).padStart(2, "0")}</b>{label}</span>)}</div>
       {duplicateNames.size ? <p className="field-error">场景文件名不能重复：{[...duplicateNames].join("、")}</p> : null}
+      {hashConflicts.length ? <p className="field-error">草稿存在跨集合重复图片：{hashConflicts.join("；")}</p> : null}
       <button className="wash-scan-button" type="button" onClick={scan} disabled={!canScan}>扫描并预览</button>
       {stage === "confirm" ? <section className="wash-confirm" aria-label="执行确认">
         <div><p className="eyebrow">CONFIRM</p><h3>确认正式提交</h3><p>已选 {selectedScenes.length} 个场景，每个场景固定生成 5 张。</p><strong>预计调用 {selectedScenes.length * 5} 次</strong><div className="wash-confirm-outputs">{OUTPUT_LABELS.map((label) => <span key={label}>{label}</span>)}</div></div>
         <div className="wash-preview-list">{selectedScenes.map((scene) => <article key={scene.localId}><b>{scene.name}</b>{buildScenePlan(scene.name, true).map((step) => <small key={step.kind}>{step.outputName}</small>)}</article>)}</div>
-        <button className="primary-action" type="button" disabled={busy} onClick={() => void execute()}>{busy ? "正在上传…" : "确认执行"}</button>
+        {!contractLocked ? <button className="primary-action" type="button" disabled={busy} onClick={() => void execute()}>{busy ? "正在上传…" : "确认执行"}</button> : null}
       </section> : null}
       {draft.jobId && !draft.confirmed ? <button className="primary-action" type="button" disabled={busy} onClick={() => void execute()}>{busy ? "正在上传…" : "继续上传缺失文件"}</button> : null}
       {draft.jobId && draft.confirmed ? <button className="primary-action" type="button" onClick={() => onOpenTask?.(draft.jobId!)}>查看任务中心</button> : null}
