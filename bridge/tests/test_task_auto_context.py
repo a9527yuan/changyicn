@@ -13,8 +13,10 @@ class C:
 class AutoContext(unittest.TestCase):
  def test_generation_auto_omits_size(self):
   t=T(); BridgeClient('w','b','a',t).generate('p','m','auto'); self.assertNotIn('size',json.loads(t.calls[0][3]))
- def test_edits_always_use_auto_and_preserve_order(self):
-  t=T(); BridgeClient('w','b','a',t).edit_images([b'FIRST',b'SECOND'],'p','m','landscape'); body=t.calls[0][3]; self.assertIn(b'name="size"\r\n\r\nauto',body); self.assertLess(body.find(b'FIRST'),body.find(b'SECOND'))
+ def test_edits_honor_explicit_ratio_and_preserve_order(self):
+  t=T(); BridgeClient('w','b','a',t).edit_images([b'FIRST',b'SECOND'],'p','m','landscape'); body=t.calls[0][3]; self.assertIn(b'name="size"\r\n\r\n1536x1024',body); self.assertLess(body.find(b'FIRST'),body.find(b'SECOND'))
+ def test_edits_follow_source_by_default(self):
+  t=T(); BridgeClient('w','b','a',t).edit_images([b'FIRST'],'p','m','source'); self.assertIn(b'name="size"\r\n\r\nauto',t.calls[0][3])
  def test_duplicate_current_user_message_is_emitted_once(self):
   c=C(); process_step(c,{"id":"g","taskType":"image_generation","prompt":"CURRENT","model":"m","ratio":"auto","messages":[{"role":"user","content":"history"},{"role":"user","content":"CURRENT"}]},'fallback'); p=c.calls[0][0]; history_json=p.split('<HISTORY_JSON>\n',1)[1].split('\n</HISTORY_JSON>',1)[0]; self.assertEqual(json.loads(history_json),[{'role':'user','content':'history'}]); self.assertEqual(p.count('\nCURRENT'),1)
  def test_untrusted_history_is_json_bounded_and_cannot_create_structure(self):

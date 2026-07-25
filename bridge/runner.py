@@ -2,7 +2,7 @@ from __future__ import annotations
 import http.client,json,os,re,threading,time,urllib.error
 from .client import BridgeClient,ImageResultError,MAX_REFERENCE_BYTES,retry_delay
 from .prompts import ANGLE_PROMPTS,REPLACE_PROMPT,build_sofa_prompt
-RATIOS={'auto','square','landscape','portrait','source'}
+RATIOS={'auto','square','landscape','wide','portrait','source'}
 def required(name):
     value=os.environ.get(name,'').strip()
     if not value:raise SystemExit(f'missing environment variable: {name}')

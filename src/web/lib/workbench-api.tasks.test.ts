@@ -12,6 +12,13 @@ describe("WorkbenchApi live task operations", () => {
     expect(fetch).toHaveBeenCalledWith("/api/tasks?status=running&type=sofa_pipeline&limit=25", { credentials: "same-origin", method: "GET", signal });
   });
 
+  it("requests enough tasks to restore the full 355-item history by default", async () => {
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ tasks: [] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+
+    await new WorkbenchApi().listTasks();
+
+    expect(fetch).toHaveBeenCalledWith("/api/tasks?status=all&type=all&limit=500", { credentials: "same-origin", method: "GET", signal: undefined });
+  });
   it("normalizes task detail and reuses the real control and retry routes", async () => {
     vi.mocked(fetch)
       .mockResolvedValueOnce(new Response(JSON.stringify({ job: { id: "j1", display_name: "批次", task_type: "sofa_pipeline", status: "running" }, steps: [{ id: "s1", output_name: "front.png", kind: "front", status: "failed", error: "bad" }] }), { status: 200, headers: { "Content-Type": "application/json" } }))

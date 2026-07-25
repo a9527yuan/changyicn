@@ -116,6 +116,14 @@ describe("auth sessions", () => {
     await expect(readSession(DB as never, undefined, start)).resolves.toBeNull();
   });
 
+  it("binds session hashes to the configured credential version", async () => {
+    const DB = new MemorySessionDb();
+    const created = await createSession(DB as never, "owner", start, "credential-v1");
+    const cookie = `${SESSION_COOKIE}=${created.token}`;
+
+    await expect(readSession(DB as never, cookie, start, "credential-v1")).resolves.toMatchObject({ ownerId: "owner" });
+    await expect(readSession(DB as never, cookie, start, "credential-v2")).resolves.toBeNull();
+  });
   it("revokes only the session named by the cookie hash", async () => {
     const DB = new MemorySessionDb();
     const first = await createSession(DB as never, "owner", start);

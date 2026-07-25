@@ -63,7 +63,7 @@ export function createApp() {
   const authenticate = async (c: any) => {
     if (!hasExplicitLegacyCredentials(c)) {
       try {
-        const session = await readSession(c.env.DB, c.req.header("Cookie"));
+        const session = await readSession(c.env.DB, c.req.header("Cookie"), new Date(), c.env.OWNER_KEY);
         if (session) {
           const denied = rejectCrossSiteCookieMutation(c); if (denied) return denied;
           c.set("owner", session.ownerId); c.set("actorKind", "admin"); c.set("accessCodeId", null); c.set("isAdmin", true);
@@ -269,7 +269,7 @@ export function createApp() {
       : "";
     const expected = typeof c.env.OWNER_KEY === "string" ? c.env.OWNER_KEY : "";
     if (!expected || !(await passwordMatches(candidate, expected))) return unauthorized();
-    const session = await createSession(c.env.DB, "owner");
+    const session = await createSession(c.env.DB, "owner", new Date(), expected);
     c.header("Set-Cookie", sessionCookie(session.token));
     return c.json({ kind: "admin", permissions: ["batch", "free", "results"] });
   });
@@ -286,7 +286,7 @@ export function createApp() {
     }
     let revokeFailed = false;
     try {
-      await revokeSession(c.env.DB, cookieHeader);
+      await revokeSession(c.env.DB, cookieHeader, new Date(), c.env.OWNER_KEY);
     } catch {
       revokeFailed = true;
     } finally {
@@ -333,7 +333,7 @@ export function createApp() {
     if ((update.meta?.changes ?? 0) !== 1) return c.json({ error: "stale-or-conflicting-claim" }, 409);
     return c.json({ ok: true });
   });  app.get("/api/bridge/status", async (c) => {
-    if (!requireOwner(c)) return unauthorized();
+    const denied = await authenticate(c); if (denied) return denied;
     const row = await c.env.DB.prepare("SELECT heartbeat_at,models_json FROM bridge_status WHERE singleton=1").first<{ heartbeat_at: string; models_json: string }>();
     const models = row ? JSON.parse(row.models_json) as string[] : [];
     const imageModels = models.filter((id) => id.toLowerCase().includes("image"));
@@ -342,7 +342,7 @@ export function createApp() {
   });
 
   app.get("/api/image-models", async (c) => {
-    if (!requireOwner(c)) return unauthorized();
+    const denied = await authenticate(c); if (denied) return denied;
     const row = await c.env.DB.prepare("SELECT models_json FROM bridge_status WHERE singleton=1").first<{ models_json: string }>();
     const models = row ? (JSON.parse(row.models_json) as string[]).filter((id) => id.toLowerCase().includes("image")) : [];
     return c.json({ models });
@@ -381,7 +381,7 @@ export function createApp() {
     if (!allowedStatuses.includes(status) || !allowedTypes.includes(taskType)) return c.json({ error: "bad-filter" }, 400);
     if (!/^\d+$/.test(rawLimit)) return c.json({ error: "bad-limit" }, 400);
     const limit = Number(rawLimit);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 200) return c.json({ error: "bad-limit" }, 400);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) return c.json({ error: "bad-limit" }, 400);
 
     const candidateStatusPredicates: Record<string, string> = {
       all: "",

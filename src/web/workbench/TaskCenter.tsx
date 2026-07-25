@@ -52,7 +52,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults }: 
   }, [initialTaskId]);
 
   const loadTasks = useCallback((force = false) => {
-    const key = "all:all:200";
+    const key = "all:all:500";
     const current = listInFlight.current;
     if (current) {
       if (!force && current.key === key && !current.controller.signal.aborted) return current.promise;
@@ -61,7 +61,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults }: 
     if (!force && document.hidden) return Promise.resolve();
     const controller = new AbortController();
     const record: InFlight = { key, controller, promise: Promise.resolve() };
-    const request = api.listTasks({ status: "all", type: "all", limit: 200 }, controller.signal).then((next) => {
+    const request = api.listTasks({ status: "all", type: "all", limit: 500 }, controller.signal).then((next) => {
       if (!controller.signal.aborted && alive.current && listInFlight.current === record) {
         setTasks(next); setListError(false);
       }

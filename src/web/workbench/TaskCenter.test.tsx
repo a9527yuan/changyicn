@@ -38,6 +38,12 @@ describe("TaskCenter", () => {
     expect(onSelectTask).toHaveBeenCalledWith("job-1");
   });
 
+  it("loads the complete 355-item task window", async () => {
+    const api = { listTasks: vi.fn().mockResolvedValue([]), getTask: vi.fn(), controlJob: vi.fn(), retryStep: vi.fn() };
+    render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    await waitFor(() => expect(api.listTasks).toHaveBeenCalledWith({ status: "all", type: "all", limit: 500 }, expect.any(AbortSignal)));
+  });
   it("polls every ten seconds without overlap, pauses while hidden, resumes immediately, and aborts on unmount", async () => {
     vi.useFakeTimers();
     const first = deferred<TaskSummary[]>();

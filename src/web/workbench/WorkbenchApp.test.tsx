@@ -107,6 +107,25 @@ describe("WorkbenchApp", () => {
     expect(productionSources).not.toMatch(/localStorage\.setItem\s*\([^)]*(credential|password)/is);
     expect(productionSources).not.toMatch(/管理员登录|>\s*(内部员工|临时用户)\s*<\/button>/);
   });
+  it("opens the real service settings instead of a placeholder", async () => {
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/auth/me")) return authenticated();
+      if (url.includes("/api/tasks")) return new Response(JSON.stringify({ tasks: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.includes("/api/bridge/status")) return new Response(JSON.stringify({ online: false, lastHeartbeat: null, models: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.includes("/api/image-models")) return new Response(JSON.stringify({ models: ["gpt-image-2"] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    render(<WorkbenchApp />);
+    await screen.findByRole("navigation", { name: "主导航" });
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+
+    expect(await screen.findByRole("heading", { name: "服务与本地数据" })).toBeInTheDocument();
+    expect(await screen.findByText("gpt-image-2")).toBeInTheDocument();
+    expect(screen.queryByText("设置正在接入")).not.toBeInTheDocument();
+    expect(window.location.hash).toBe("#/settings");
+  });
   it("routes the dashboard batch shortcut into WashStudio and switches creation subtabs", async () => {
     render(<WorkbenchApp />);
     await screen.findByRole("heading", { name: "工作台总览" });

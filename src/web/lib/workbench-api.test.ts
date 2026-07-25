@@ -179,6 +179,16 @@ describe("WorkbenchApi conversational image generation", () => {
     vi.restoreAllMocks();
   });
 
+  it("loads the real bridge status with the unified cookie request", async () => {
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ online: true, lastHeartbeat: "2026-07-25T10:00:00.000Z", models: ["gpt-image-2"] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    const signal = new AbortController().signal;
+
+    await expect(new WorkbenchApi().getBridgeStatus(signal)).resolves.toEqual({ online: true, lastHeartbeat: "2026-07-25T10:00:00.000Z", models: ["gpt-image-2"] });
+    expect(fetch).toHaveBeenCalledWith("/api/bridge/status", { credentials: "same-origin", method: "GET", signal });
+  });
   it("loads real image models and creates an image draft with cookies, marker, and signal", async () => {
     const created = {
       id: "image job",

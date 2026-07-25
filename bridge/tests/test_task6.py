@@ -37,6 +37,12 @@ class ClientTask6Tests(unittest.TestCase):
         with self.assertRaises(ValueError): c.generate("p", "m", "source")
         self.assertEqual(len(t.calls), 1)
 
+    def test_wide_generation_maps_to_supported_landscape_size(self):
+        encoded = base64.b64encode(PNG + b"wide").decode()
+        t = FakeTransport([(200, json.dumps({"data":[{"b64_json":encoded}]}).encode(), {})])
+        c = BridgeClient("w", "b", "a", t)
+        self.assertEqual(c.generate("p", "m", "wide"), PNG + b"wide")
+        self.assertEqual(json.loads(t.calls[0][3])["size"], "1536x1024")
     def test_edit_images_preserves_exact_reference_order(self):
         encoded = base64.b64encode(PNG + b"image").decode()
         t = FakeTransport([(200, json.dumps({"data":[{"b64_json":encoded}]}).encode(), {})])
@@ -45,7 +51,7 @@ class ClientTask6Tests(unittest.TestCase):
         body = t.calls[0][3]
         self.assertEqual(body.count(b'name="image[]"'), 2)
         self.assertLess(body.find(b"REF-B"), body.find(b"REF-A"))
-        self.assertIn(b'name="size"\r\n\r\nauto', body)
+        self.assertIn(b'name="size"\r\n\r\n1024x1536', body)
 
 
 class FakeClient:

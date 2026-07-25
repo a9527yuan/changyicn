@@ -340,6 +340,28 @@ describe("unified web sessions", () => {
     expect(await response.json()).toMatchObject({ kind: "admin", ownerId: "owner" });
   });
 
+  it("allows cookie sessions to read bridge status and image models", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const bridge = await context.app.request("/api/bridge/status", { headers: { Cookie: cookie } }, context.env);
+    const models = await context.app.request("/api/image-models", { headers: { Cookie: cookie } }, context.env);
+
+    expect(bridge.status).toBe(200);
+    expect(models.status).toBe(200);
+  });
+
+  it("invalidates cookie sessions when the configured password rotates", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+    (context.env as { OWNER_KEY: string }).OWNER_KEY = `${configuredSecret}:rotated`;
+
+    const response = await context.app.request("/api/auth/me", { headers: { Cookie: cookie } }, context.env);
+
+    expect(response.status).toBe(401);
+  });
   it("prefers explicit customer credentials over an administrator cookie", async () => {
     const context = setup();
     context.DB.legacyActor = "customer";

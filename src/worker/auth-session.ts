@@ -12,6 +12,9 @@ const sha256 = async (value: string) => hex(
   await crypto.subtle.digest("SHA-256", encoder.encode(value)),
 );
 
+const sessionHash = (token: string, credential: string) =>
+  sha256(credential ? `credential-v1:${credential}\u0000${token}` : token);
+
 const randomToken = () => {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   let binary = "";
@@ -41,9 +44,9 @@ export const sessionCookie = (token: string) =>
 export const clearSessionCookie = () =>
   `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 
-export async function createSession(db: D1Database, ownerId: string, now = new Date()) {
+export async function createSession(db: D1Database, ownerId: string, now = new Date(), credential = "") {
   const token = randomToken();
-  const tokenHash = await sha256(token);
+  const tokenHash = await sessionHash(token, credential);
   const createdAt = now.toISOString();
   const expiresAt = new Date(now.getTime() + SESSION_TTL_SECONDS * 1000).toISOString();
   await db.prepare(
@@ -52,10 +55,10 @@ export async function createSession(db: D1Database, ownerId: string, now = new D
   return { token, expiresAt };
 }
 
-export async function readSession(db: D1Database, cookieHeader?: string, now = new Date()) {
+export async function readSession(db: D1Database, cookieHeader?: string, now = new Date(), credential = "") {
   const token = tokenFromCookie(cookieHeader);
   if (!token) return null;
-  const tokenHash = await sha256(token);
+  const tokenHash = await sessionHash(token, credential);
   const nowIso = now.toISOString();
   const session = await db.prepare(
     "SELECT owner_id,expires_at FROM auth_sessions WHERE token_hash=? AND revoked_at IS NULL AND expires_at>? LIMIT 1",
@@ -71,10 +74,10 @@ export async function readSession(db: D1Database, cookieHeader?: string, now = n
   return { ownerId: session.owner_id, expiresAt: session.expires_at };
 }
 
-export async function revokeSession(db: D1Database, cookieHeader?: string, now = new Date()) {
+export async function revokeSession(db: D1Database, cookieHeader?: string, now = new Date(), credential = "") {
   const token = tokenFromCookie(cookieHeader);
   if (!token) return false;
-  const tokenHash = await sha256(token);
+  const tokenHash = await sessionHash(token, credential);
   const result = await db.prepare(
     "UPDATE auth_sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
   ).bind(now.toISOString(), tokenHash).run();

@@ -168,7 +168,7 @@ describe("owner task summaries", () => {
 
   it("strictly validates filters and limit, then applies type, status, and limit after stable sorting", async () => {
     const context = setup();
-    for (const query of ["status=unknown&type=all&limit=10", "status=all&type=unknown&limit=10", "status=all&type=all&limit=0", "status=all&type=all&limit=201", "status=all&type=all&limit=1.5", "status=all&type=all&limit=nope"]) {
+    for (const query of ["status=unknown&type=all&limit=10", "status=all&type=unknown&limit=10", "status=all&type=all&limit=0", "status=all&type=all&limit=501", "status=all&type=all&limit=1.5", "status=all&type=all&limit=nope"]) {
       expect((await context.app.request(`/api/tasks?${query}`, { headers: { Authorization: "Bearer owner" } }, context.env)).status).toBe(400);
     }
     const response = await context.app.request("/api/tasks?status=completed&type=image_generation&limit=1", { headers: { Authorization: "Bearer owner" } }, context.env);

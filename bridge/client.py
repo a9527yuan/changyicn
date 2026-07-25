@@ -72,7 +72,7 @@ class UrlTransport:
 
 def retry_delay(index:int)->int: return 30 if index==0 else 60
 def image_size(ratio:str,*,allow_source:bool)->str:
-    sizes={'square':'1024x1024','landscape':'1536x1024','portrait':'1024x1536'}
+    sizes={'square':'1024x1024','landscape':'1536x1024','wide':'1536x1024','portrait':'1024x1536'}
     if ratio=='source' and allow_source:return 'auto'
     if ratio not in sizes:raise ValueError(f'unsupported image ratio: {ratio}')
     return sizes[ratio]
@@ -164,7 +164,8 @@ class BridgeClient:
         if len(images)>10:raise ImageResultError('reference edit accepts at most 10 images')
         if any(not isinstance(x,bytes) for x in images):raise ImageResultError('references must be bytes')
         if sum(map(len,images))>MAX_REFERENCE_BYTES:raise ImageResultError('references exceed 60 MiB aggregate limit')
-        uploads=[('image[]',f'{i:02d}_reference.png',x) for i,x in enumerate(images,1)]; body,ctype=_multipart({'prompt':prompt,'model':model,'size':'auto','response_format':'b64_json'},uploads)
+        size='auto' if ratio in ('auto','source') else image_size(ratio,allow_source=False)
+        uploads=[('image[]',f'{i:02d}_reference.png',x) for i,x in enumerate(images,1)]; body,ctype=_multipart({'prompt':prompt,'model':model,'size':size,'response_format':'b64_json'},uploads)
         status,raw,_=self.transport.request('POST',f"{self.local_api.rstrip('/')}/images/edits",{'Authorization':f'Bearer {self.api_key}','Content-Type':ctype},body)
         if status>=400:raise LocalApiError(status,f'local image API returned HTTP {status}')
         return self._decode_image_result(raw)

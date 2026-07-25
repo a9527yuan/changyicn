@@ -4,8 +4,10 @@ import { AuthProvider, useAuth } from "./AuthProvider";
 import { DashboardPage } from "./DashboardPage";
 import { GenerateStudio } from "./GenerateStudio";
 import { ResultLibrary } from "./ResultLibrary";
+import { SettingsPage } from "./SettingsPage";
 import { TaskCenter } from "./TaskCenter";
 import { WashStudio } from "./WashStudio";
+import { createDraftStore } from "./draft-store";
 import type { CreateMode, NavPage } from "./types";
 
 const navItems: ReadonlyArray<{ page: NavPage; label: string; glyph: string }> = [
@@ -19,6 +21,7 @@ const pageCopy: Record<NavPage, { label: string; note: string }> = {
   settings: { label: "设置", note: "配置工作台偏好与服务选项" },
 };
 const legalPages = new Set<NavPage>(navItems.map(({ page }) => page));
+const localDraftStore = createDraftStore();
 type Route = { page: NavPage; taskId?: string; resultJobId?: string; createMode?: CreateMode };
 
 function routeFromHash(): Route {
@@ -73,7 +76,7 @@ function PageContent({ route, api, goCreate, goTask, goResults }: { route: Route
   if (route.page === "tasks") return <TaskCenter api={api} initialTaskId={route.taskId} onSelectTask={goTask} onViewResults={goResults} />;
   if (route.page === "create") return <CreationCenter mode={route.createMode ?? "batch"} api={api} onSelect={goCreate} onOpenTask={goTask} />;
   if (route.page === "results") return <ResultLibrary api={api} selectedJobId={route.resultJobId} />;
-  return <EmptyPage eyebrow="SETTINGS" title="设置" emptyTitle="设置正在接入" note="工作台配置项将在后续版本开放。" />;
+  return <SettingsPage api={api} draftStore={localDraftStore} />;
 }
 
 function CreationCenter({ mode, api, onSelect, onOpenTask }: { mode: CreateMode; api: WorkbenchApi; onSelect: (mode: CreateMode) => void; onOpenTask: (id: string) => void }) {
