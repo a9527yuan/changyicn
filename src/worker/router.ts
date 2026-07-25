@@ -524,14 +524,74 @@ export function createApp() {
 
     const owner = c.get("owner");
     const submitKey = input?.submitKey ?? null;
-    const existingJob = submitKey
-      ? await c.env.DB.prepare("SELECT id,status FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<{ id: string; status: string }>()
-      : null;
+    type ExistingBatchJob = { id: string; status: string; keep_replacement: number; conflict_strategy: string; display_name: string | null; custom_instructions: string | null };
+    type ExistingScene = { id: string; position: number; source_name: string };
+    type ExistingStep = { scene_id: string; step_index: number; kind: string };
+    const findExistingJob = () => submitKey
+      ? c.env.DB.prepare("SELECT id,status,keep_replacement,conflict_strategy,display_name,custom_instructions FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<ExistingBatchJob>()
+      : Promise.resolve(null);
+    const existingJob = await findExistingJob();
     const existingResponse = async (job: { id: string; status: string }) => {
       const refs = await c.env.DB.prepare("SELECT id,position,original_name FROM job_support_references WHERE job_id=? ORDER BY position").bind(job.id).all<{ id: string; position: number; original_name: string }>();
       return c.json({ id: job.id, status: job.status, references: refs.results.map((ref) => ({ id: ref.id, position: Number(ref.position), originalName: ref.original_name })) });
     };
-    if (existingJob) return existingResponse(existingJob);
+    const ensureExistingJob = async (job: ExistingBatchJob, desired: CreateBatchJobInput): Promise<"complete" | "conflict"> => {
+      const desiredCustom = desired.customInstructions ?? "";
+      if (Number(job.keep_replacement) !== 1 || job.conflict_strategy !== "resume" || (job.display_name ?? "") !== desired.displayName || (job.custom_instructions ?? "") !== desiredCustom) return "conflict";
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const [storedReferences, storedScenes, storedSteps] = await Promise.all([
+          c.env.DB.prepare("SELECT id,position,original_name FROM job_support_references WHERE job_id=? ORDER BY position").bind(job.id).all<{ id: string; position: number; original_name: string }>(),
+          c.env.DB.prepare("SELECT id,position,source_name FROM scenes WHERE job_id=? ORDER BY position").bind(job.id).all<ExistingScene>(),
+          c.env.DB.prepare("SELECT steps.scene_id,steps.step_index,steps.kind FROM steps JOIN scenes ON scenes.id=steps.scene_id WHERE scenes.job_id=? ORDER BY scenes.position,steps.step_index").bind(job.id).all<ExistingStep>(),
+        ]);
+        if (storedReferences.results.length !== desired.supportReferences.length || storedReferences.results.some((reference, position) => Number(reference.position) !== position || reference.original_name !== desired.supportReferences[position])) return "conflict";
+        const scenesByPosition = new Map<number, ExistingScene>();
+        for (const scene of storedScenes.results) {
+          const position = Number(scene.position);
+          if (!Number.isInteger(position) || position < 0 || position >= desired.scenes.length || scenesByPosition.has(position) || scene.source_name !== desired.scenes[position]) return "conflict";
+          scenesByPosition.set(position, scene);
+        }
+        const stepsByScene = new Map<string, Map<number, ExistingStep>>();
+        for (const step of storedSteps.results) {
+          const scene = storedScenes.results.find((candidate) => candidate.id === step.scene_id);
+          const index = Number(step.step_index);
+          if (!scene || !Number.isInteger(index) || index < 0 || index >= 5) return "conflict";
+          const expected = buildScenePlan(scene.source_name, true)[index];
+          if (!expected || expected.kind !== step.kind) return "conflict";
+          const byIndex = stepsByScene.get(step.scene_id) ?? new Map<number, ExistingStep>();
+          if (byIndex.has(index)) return "conflict";
+          byIndex.set(index, step); stepsByScene.set(step.scene_id, byIndex);
+        }
+        const complete = scenesByPosition.size === desired.scenes.length && storedSteps.results.length === desired.scenes.length * 5;
+        if (complete) return "complete";
+        if (job.status !== "draft") return "conflict";
+        try {
+          let wrote = false;
+          for (let offset = 0; offset < desired.scenes.length; offset += 20) {
+            const statements: D1PreparedStatement[] = [];
+            desired.scenes.slice(offset, offset + 20).forEach((sourceName, chunkIndex) => {
+              const position = offset + chunkIndex;
+              const storedScene = scenesByPosition.get(position);
+              const sceneId = storedScene?.id ?? crypto.randomUUID();
+              if (!storedScene) statements.push(c.env.DB.prepare("INSERT INTO scenes(id,job_id,position,source_name,group_name) VALUES(?,?,?,?,?)").bind(sceneId, job.id, position, sourceName, safeGroupName(sourceName)));
+              const existingSteps = storedScene ? stepsByScene.get(storedScene.id) : undefined;
+              buildScenePlan(sourceName, true).forEach((step, stepIndex) => {
+                if (!existingSteps?.has(stepIndex)) statements.push(c.env.DB.prepare("INSERT INTO steps(id,job_id,scene_id,step_index,kind,output_name) VALUES(?,?,?,?,?,?)").bind(crypto.randomUUID(), job.id, sceneId, stepIndex, step.kind, step.outputName));
+              });
+            });
+            if (statements.length) { wrote = true; await c.env.DB.batch(statements); }
+          }
+          if (!wrote) return "conflict";
+        } catch (error) {
+          if (!(error instanceof Error) || !/unique/i.test(error.message) || attempt === 7) throw error;
+        }
+      }
+      return "conflict";
+    };
+    if (existingJob && input) {
+      const outcome = await ensureExistingJob(existingJob, input);
+      return outcome === "conflict" ? c.json({ error: "idempotency-conflict" }, 409) : existingResponse(existingJob);
+    }
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -544,14 +604,15 @@ export function createApp() {
       accessExpiresAt = quota.expires_at; quotaCycle = quota.cycle_number;
     }
 
+    const keepReplacementValue = input ? 1 : raw.keepReplacement === true ? 1 : 0;
     const createdScenes: Array<{ id: string; sourceName: string }> = [];
     const references = (input?.supportReferences ?? []).map((originalName, position) => ({ id: crypto.randomUUID(), position, originalName }));
     const metadata: D1PreparedStatement[] = [
       accessCodeId
         ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,display_name,custom_instructions,access_code_id,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", owner, 1, "resume", submitKey, input?.displayName ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, now, now)
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, input?.displayName ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, now, now)
         : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,display_name,custom_instructions,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", owner, 1, "resume", submitKey, input?.displayName ?? null, input?.customInstructions ?? null, now, now),
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, input?.displayName ?? null, input?.customInstructions ?? null, now, now),
       ...references.map((reference) => c.env.DB.prepare("INSERT INTO job_support_references(id,job_id,position,original_name,asset_key) VALUES(?,?,?,?,NULL)").bind(reference.id, id, reference.position, reference.originalName)),
     ];
     if (accessCodeId) metadata.push(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
@@ -572,10 +633,11 @@ export function createApp() {
     } catch (error) {
       const uniqueConflict = error instanceof Error && /unique/i.test(error.message);
       if (submitKey && uniqueConflict) {
-        const concurrent = await c.env.DB.prepare("SELECT id,status FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<{ id: string; status: string }>();
-        if (concurrent) {
+        const concurrent = await findExistingJob();
+        if (concurrent && input) {
           if (accessCodeId) await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-?),updated_at=? WHERE id=?").bind(generationCount, now, accessCodeId).run();
-          return existingResponse(concurrent);
+          const outcome = await ensureExistingJob(concurrent, input);
+          return outcome === "conflict" ? c.json({ error: "idempotency-conflict" }, 409) : existingResponse(concurrent);
         }
       }
       throw error;

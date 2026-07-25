@@ -486,6 +486,8 @@ class Task3Statement {
 class Task3Db {
   jobs = new Map<string, TraceRow>();
   references = new Map<string, TraceRow>();
+  scenes = new Map<string, TraceRow>();
+  steps = new Map<string, TraceRow>();
   batches: Task3Statement[][] = [];
   statements: Array<{ sql: string; args: unknown[] }> = [];
   retryStep: TraceRow | null = null;
@@ -493,8 +495,37 @@ class Task3Db {
   claimStep: TraceRow | null = null;
   staffPrincipal: string | null = null;
   raceOnInsert = false;
+  concurrentWinner: TraceRow | null = null;
+  failSceneBatchNumber: number | null = null;
+  sceneBatchCount = 0;
   prepare(sql: string) { return new Task3Statement(this, sql); }
-  async batch(batch: Task3Statement[]) { this.batches.push(batch); for (const statement of batch) await statement.run(); return []; }
+  async batch(batch: Task3Statement[]) {
+    this.batches.push(batch);
+    const isSceneBatch = batch.some(({ sql }) => sql.startsWith('INSERT INTO scenes') || sql.startsWith('INSERT INTO steps'));
+    if (isSceneBatch) {
+      this.sceneBatchCount += 1;
+      if (this.failSceneBatchNumber === this.sceneBatchCount) {
+        this.failSceneBatchNumber = null;
+        throw new Error('simulated scene batch failure');
+      }
+    }
+    const snapshots = {
+      jobs: new Map([...this.jobs].map(([key, value]) => [key, { ...value }])),
+      references: new Map([...this.references].map(([key, value]) => [key, { ...value }])),
+      scenes: new Map([...this.scenes].map(([key, value]) => [key, { ...value }])),
+      steps: new Map([...this.steps].map(([key, value]) => [key, { ...value }])),
+    };
+    try { for (const statement of batch) await statement.run(); }
+    catch (error) {
+      this.jobs = snapshots.jobs; this.references = snapshots.references; this.scenes = snapshots.scenes; this.steps = snapshots.steps;
+      if (this.concurrentWinner) {
+        const winner = this.concurrentWinner; this.concurrentWinner = null;
+        this.jobs.set(`${winner.owner_id}|${winner.submit_key}`, winner); this.jobs.set(String(winner.id), winner);
+      }
+      throw error;
+    }
+    return [];
+  }
   async first(sql: string, args: unknown[]) {
     if (sql.includes('FROM staff_credentials') && this.staffPrincipal) return { principal_id: this.staffPrincipal, principal_status: 'active', credential_status: 'active', trusted_device_hash: null };
     if (sql.includes('FROM jobs') && sql.includes('submit_key')) return [...this.jobs.values()].find((job) => job.owner_id === args[0] && job.submit_key === args[1]) ?? null;
@@ -513,7 +544,10 @@ class Task3Db {
   }
   async all(sql: string, args: unknown[]) {
     if (sql.includes('FROM job_support_references')) return [...this.references.values()].filter((ref) => ref.job_id === args[0]).sort((a, b) => Number(a.position) - Number(b.position));
-    if (sql.includes('FROM scenes')) return [];
+    if (sql.includes('FROM steps JOIN scenes') && sql.includes('scenes.job_id=?')) {
+      return [...this.steps.values()].filter((step) => this.scenes.get(String(step.scene_id))?.job_id === args[0]).sort((a, b) => Number(a.step_index) - Number(b.step_index));
+    }
+    if (sql.includes('FROM scenes') && sql.includes('job_id=?')) return [...this.scenes.values()].filter((scene) => scene.job_id === args[0]).sort((a, b) => Number(a.position) - Number(b.position));
     return [];
   }
   async run(sql: string, args: unknown[]) {
@@ -523,26 +557,30 @@ class Task3Db {
       const key = `${owner_id}|${submit_key}`;
       if (this.raceOnInsert) {
         this.raceOnInsert = false;
-        const winner = { id: 'concurrent-winner', status: 'draft', owner_id, submit_key };
-        this.jobs.set(key, winner); this.jobs.set('concurrent-winner', winner);
+        this.concurrentWinner = { id: 'concurrent-winner', status: 'draft', owner_id, keep_replacement, conflict_strategy, submit_key, display_name, custom_instructions };
         throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
       }
       if (this.jobs.has(key) && submit_key) throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
       const job = { id, status, owner_id, keep_replacement, conflict_strategy, submit_key, display_name, custom_instructions };
-      this.jobs.set(key, job);
-      this.jobs.set(String(id), job);
-    }
-    if (sql.startsWith('INSERT INTO job_support_references')) {
+      this.jobs.set(key, job); this.jobs.set(String(id), job);
+    } else if (sql.startsWith('INSERT INTO job_support_references')) {
       const [id, job_id, position, original_name] = args;
+      if ([...this.references.values()].some((ref) => ref.job_id === job_id && ref.position === position)) throw new Error('UNIQUE constraint failed: job_support_references.job_id, position');
       this.references.set(String(id), { id, job_id, position, original_name, asset_key: null });
-    }
-    if (sql.startsWith('UPDATE staff_credentials')) return { meta: { changes: 1 } };
-    if (sql.startsWith('UPDATE job_support_references SET asset_key')) {
+    } else if (sql.startsWith('INSERT INTO scenes')) {
+      const [id, job_id, position, source_name, group_name] = args;
+      if ([...this.scenes.values()].some((scene) => scene.job_id === job_id && scene.position === position)) throw new Error('UNIQUE constraint failed: scenes.job_id, position');
+      this.scenes.set(String(id), { id, job_id, position, source_name, group_name, source_asset_key: null });
+    } else if (sql.startsWith('INSERT INTO steps')) {
+      const [id, job_id, scene_id, step_index, kind, output_name] = args;
+      if ([...this.steps.values()].some((step) => step.scene_id === scene_id && step.step_index === step_index)) throw new Error('UNIQUE constraint failed: steps.scene_id, step_index');
+      this.steps.set(String(id), { id, job_id, scene_id, step_index, kind, output_name, status: 'pending' });
+    } else if (sql.startsWith('UPDATE staff_credentials')) return { meta: { changes: 1 } };
+    else if (sql.startsWith('UPDATE job_support_references SET asset_key')) {
       const [assetKey, referenceId] = args; const ref = this.references.get(String(referenceId));
       if (!ref || ref.asset_key) return { meta: { changes: 0 } };
       ref.asset_key = assetKey; return { meta: { changes: 1 } };
-    }
-    if (sql.startsWith("UPDATE steps SET status='pending'") && this.retryStep && args.includes(this.retryStep.id)) {
+    } else if (sql.startsWith("UPDATE steps SET status='pending'") && this.retryStep && args.includes(this.retryStep.id)) {
       if (!['failed', 'skipped'].includes(String(this.retryStep.status))) return { meta: { changes: 0 } };
       this.retryStep.status = 'pending'; return { meta: { changes: 1 } };
     }
@@ -582,7 +620,7 @@ describe('full workbench batch extensions', () => {
     const response = await createApp().request('/api/jobs', task3Request(task3Input({ supportReferences: [] })), env);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ id: 'concurrent-winner', status: 'draft' });
-    expect(DB.statements.filter(({ sql }) => sql.startsWith('INSERT INTO steps'))).toHaveLength(0);
+    expect(DB.steps.size).toBe(5);
   });
   it('allows another owner to reuse a submit key and chunks one hundred scenes by twenty', async () => {
     const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
@@ -597,9 +635,13 @@ describe('full workbench batch extensions', () => {
     expect(many.batches.every((batch) => batch.filter(({ sql }) => sql.startsWith('INSERT INTO scenes')).length <= 20)).toBe(true);
   });
 
-  it('keeps legacy creation but validates strict workbench fields', async () => {
+  it('preserves legacy keepReplacement storage but keeps strict workbench true-only', async () => {
+    const legacyDb = new Task3Db();
+    const legacyEnv = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB: legacyDb, ASSETS_KV: new Task3Kv() } as never;
+    expect((await createApp().request('/api/jobs', task3Request({ scenes: ['old.png'], keepReplacement: false }), legacyEnv)).status).toBe(201);
+    expect([...legacyDb.jobs.values()].some((job) => job.keep_replacement === 0)).toBe(true);
+    expect(legacyDb.steps.size).toBe(5);
     const request = async (body: object) => { const DB = new Task3Db(); return createApp().request('/api/jobs', task3Request(body), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never); };
-    expect((await request({ scenes: ['old.png'], keepReplacement: false })).status).toBe(201);
     expect((await request(task3Input({ keepReplacement: false }))).status).toBe(400);
     expect((await request(task3Input({ submitKey: 'x'.repeat(129) }))).status).toBe(400);
     expect((await request(task3Input({ displayName: ' ' }))).status).toBe(400);
@@ -608,6 +650,45 @@ describe('full workbench batch extensions', () => {
     expect((await request(task3Input({ scenes: Array(101).fill('x.png') }))).status).toBe(400);
   });
 
+  it('resumes a partially created job after repeated scene-batch failures and repairs a missing step', async () => {
+    const DB = new Task3Db(); DB.failSceneBatchNumber = 2;
+    const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const scenes = Array.from({ length: 25 }, (_, index) => `${index}.png`);
+    const request = () => createApp().request('/api/jobs', task3Request(task3Input({ scenes, supportReferences: [] })), env);
+
+    expect((await request()).status).toBe(500);
+    expect(DB.scenes.size).toBe(20); expect(DB.steps.size).toBe(100);
+    DB.failSceneBatchNumber = DB.sceneBatchCount + 1;
+    expect((await request()).status).toBe(500);
+    expect(DB.scenes.size).toBe(20); expect(DB.steps.size).toBe(100);
+
+    const resumed = await request();
+    expect(resumed.status).toBe(200);
+    expect(DB.scenes.size).toBe(25); expect(DB.steps.size).toBe(125);
+    expect(new Set([...DB.scenes.values()].map((scene) => scene.position)).size).toBe(25);
+    const victim = [...DB.steps.entries()].find(([, step]) => step.kind === 'wide');
+    expect(victim).toBeDefined(); DB.steps.delete(victim![0]);
+    expect((await request()).status).toBe(200);
+    expect(DB.steps.size).toBe(125);
+    for (const scene of DB.scenes.values()) {
+      const kinds = [...DB.steps.values()].filter((step) => step.scene_id === scene.id).map((step) => step.kind);
+      expect(new Set(kinds)).toEqual(new Set(['replace', 'front', 'left45', 'right45', 'wide']));
+    }
+    expect(DB.batches.filter((batch) => batch.some(({ sql }) => sql.startsWith('INSERT INTO scenes') || sql.startsWith('INSERT INTO steps'))).every((batch) => new Set(batch.filter(({ sql }) => sql.startsWith('INSERT INTO scenes')).map((statement) => statement.args[2])).size <= 20)).toBe(true);
+  });
+
+  it('rejects a reused submit key when critical workbench payload differs', async () => {
+    const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    expect((await createApp().request('/api/jobs', task3Request(task3Input()), env)).status).toBe(201);
+    for (const overrides of [
+      { displayName: '另一批次' },
+      { customInstructions: '另一要求' },
+      { scenes: ['different.png'] },
+      { supportReferences: ['different-structure.png'] },
+    ]) expect((await createApp().request('/api/jobs', task3Request(task3Input(overrides)), env)).status).toBe(409);
+    for (const job of DB.jobs.values()) if (job.submit_key === 'submit-1') job.keep_replacement = 0;
+    expect((await createApp().request('/api/jobs', task3Request(task3Input()), env)).status).toBe(409);
+  });
   it('uploads a support reference once to its fixed key and enforces draft ownership', async () => {
     const DB = new Task3Db(); const KV = new Task3Kv(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: KV } as never;
     const created = await (await createApp().request('/api/jobs', task3Request(task3Input()), env)).json() as any;
