@@ -7,6 +7,7 @@ class IntersectionObserverMock implements IntersectionObserver {
 
   readonly root: Element | Document | null;
   readonly rootMargin: string;
+  readonly scrollMargin = "0px";
   readonly thresholds: readonly number[];
   readonly observe = vi.fn((_target: Element) => undefined);
   readonly unobserve = vi.fn((_target: Element) => undefined);

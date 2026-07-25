@@ -82,9 +82,9 @@ describe("SofaStudio", () => {
   it("downloads each successful asset from a result group", () => {
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
     render(<SofaStudio resultGroups={[{ sceneName: "客厅.png", steps: [
-      { kind: "front", label: "正面", status: "succeeded", downloadUrl: "/result-01.png" },
-      { kind: "left45", label: "左前45°", status: "failed", downloadUrl: "/failed-02.png" },
-      { kind: "right45", label: "右前45°", status: "succeeded", downloadUrl: "/result-03.png" },
+      { id: "step-front", kind: "front", label: "正面", status: "succeeded", downloadUrl: "/result-01.png" },
+      { id: "step-left45", kind: "left45", label: "左前45°", status: "failed", downloadUrl: "/failed-02.png" },
+      { id: "step-right45", kind: "right45", label: "右前45°", status: "succeeded", downloadUrl: "/result-03.png" },
     ] }]} />);
 
     fireEvent.click(screen.getByRole("button", { name: "整组下载 客厅.png" }));

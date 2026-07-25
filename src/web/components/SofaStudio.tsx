@@ -65,7 +65,7 @@ export function SofaStudio({ apiFactory = DEFAULT_API_FACTORY, resultGroups, res
         const sceneName = step.source_name ?? step.group_name ?? "未命名场景"; if (!groups.has(sceneName)) groups.set(sceneName,{sceneName,steps:[]});
         let downloadUrl = resultUrls.current.get(step.id), stepStatus = step.status;
         if (step.status === "succeeded" && !downloadUrl && api.fetchResult) { try { const blob=await api.fetchResult(jobId,step.id); if (!active()) continue; downloadUrl=URL.createObjectURL(blob); resultUrls.current.set(step.id,downloadUrl); } catch(error) { stepStatus="failed"; expired=error instanceof Error?error.message:"读取结果失败"; } }
-        groups.get(sceneName)!.steps.push({kind:step.kind,label:labels[step.kind],status:stepStatus,downloadUrl,previewUrl:downloadUrl});
+        groups.get(sceneName)!.steps.push({id:step.id,kind:step.kind,label:labels[step.kind],status:stepStatus,downloadUrl,previewUrl:downloadUrl});
         signatureSteps.push([sceneName,step.kind,labels[step.kind],stepStatus,downloadUrl ?? ""]);
       }
       return {status: raw.job?.status ?? "running", groups:[...groups.values()], expired, signature:JSON.stringify(signatureSteps)};
