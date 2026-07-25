@@ -540,6 +540,7 @@ class Task3Db {
     }
     if (sql.includes(' FROM steps WHERE id=?')) return this.retryStep;
     if (sql.startsWith('SELECT COUNT(*) AS count FROM steps')) return { count: 1 };
+    if (sql.startsWith('SELECT (SELECT COUNT(*) FROM jobs')) return { count: 0 };
     return null;
   }
   async all(sql: string, args: unknown[]) {
@@ -580,9 +581,14 @@ class Task3Db {
       if ([...this.steps.values()].some((step) => step.scene_id === scene_id && step.step_index === step_index)) throw new Error('UNIQUE constraint failed: steps.scene_id, step_index');
       this.steps.set(String(id), { id, job_id, scene_id, step_index, kind, output_name, status: 'pending' });
     } else if (sql.startsWith('UPDATE staff_credentials')) return { meta: { changes: 1 } };
-    else if (sql.startsWith('UPDATE job_support_references SET asset_key')) {
-      const [assetKey, referenceId] = args; const ref = this.references.get(String(referenceId));
-      if (!ref || ref.asset_key) return { meta: { changes: 0 } };
+    else if (sql.startsWith('UPDATE job_support_references SET asset_key=NULL')) {
+      const [referenceId, jobId, expected] = args; const ref = this.references.get(String(referenceId));
+      if (!ref || ref.job_id !== jobId || ref.asset_key !== expected) return { meta: { changes: 0 } };
+      ref.asset_key = null; return { meta: { changes: 1 } };
+    } else if (sql.startsWith('UPDATE job_support_references SET asset_key')) {
+      const [assetKey, referenceId, jobId] = args; const ref = this.references.get(String(referenceId));
+      const expected = sql.includes('asset_key IS NULL') ? null : args[3];
+      if (!ref || ref.job_id !== jobId || ref.asset_key !== expected) return { meta: { changes: 0 } };
       ref.asset_key = assetKey; return { meta: { changes: 1 } };
     } else if (sql.startsWith("UPDATE steps SET status='pending'") && this.retryStep && args.includes(this.retryStep.id)) {
       if (!['failed', 'skipped'].includes(String(this.retryStep.status))) return { meta: { changes: 0 } };
@@ -594,8 +600,11 @@ class Task3Db {
 class Task3Kv {
   puts: string[] = [];
   deletes: string[] = [];
-  async put(key: string) { this.puts.push(key); }
-  async delete(key: string) { this.deletes.push(key); }
+  objects = new Set<string>();
+  failPut = false;
+  async put(key: string) { this.puts.push(key); if (this.failPut) throw new Error('kv-put-failed'); this.objects.add(key); }
+  async get(key: string) { return this.objects.has(key) ? new ArrayBuffer(1) : null; }
+  async delete(key: string) { this.deletes.push(key); this.objects.delete(key); }
 }
 const task3Input = (overrides: Record<string, unknown> = {}) => ({
   scenes: ['001.png'], keepReplacement: true, submitKey: 'submit-1', displayName: ' 客厅批次 ',
@@ -753,12 +762,32 @@ describe('full workbench batch extensions', () => {
     expect((await createApp().request(`/api/jobs/${created.id}/assets/support/${created.references[1].id}`, { method: 'PUT', headers: { Authorization: 'Bearer owner', 'content-type': 'image/png' }, body: 'x' }, env)).status).toBe(409);
   });
 
+  it('confirms only fully persisted support uploads and rolls back failed reservations', async () => {
+    const DB = new Task3Db(); const KV = new Task3Kv(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: KV } as never;
+    const created = await (await createApp().request('/api/jobs', task3Request(task3Input({ supportReferences: ['a.png', 'b.png', 'c.png', 'd.png'] })), env)).json() as any;
+    const refs = created.references as Array<{ id: string }>;
+    DB.references.get(refs[0].id)!.asset_key = '__uploading__:held';
+    expect((await createApp().request(`/api/jobs/${created.id}/confirm`, { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(409);
+    DB.references.get(refs[0].id)!.asset_key = null;
+    const upload = (id: string) => createApp().request(`/api/jobs/${created.id}/assets/support/${id}`, { method: 'PUT', headers: { Authorization: 'Bearer owner', 'content-type': 'image/png' }, body: 'x' }, env);
+    KV.failPut = true;
+    expect((await upload(refs[0].id)).status).toBe(503);
+    expect(DB.references.get(refs[0].id)!.asset_key).toBeNull();
+    KV.failPut = false;
+    for (const ref of refs) expect((await upload(ref.id)).status).toBe(200);
+    const missingKey = `jobs/${created.id}/inputs/support/${refs[3].id}`;
+    KV.objects.delete(missingKey);
+    expect((await createApp().request(`/api/jobs/${created.id}/confirm`, { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(409);
+    KV.objects.add(missingKey);
+    expect((await createApp().request(`/api/jobs/${created.id}/confirm`, { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(200);
+  });
+
   it('returns new sofa claim fields with safe legacy defaults', async () => {
     const DB = new Task3Db(); DB.claimStep = { id: 'step', job_id: 'job', scene_id: 'scene', kind: 'replace', status: 'claimed', claim_token: 'token', lease_until: 'later', main_asset_key: 'main', source_asset_key: 'scene', task_type: 'sofa_pipeline', custom_instructions: 'extra' };
-    DB.references.set('b', { id: 'b', job_id: 'job', position: 1, asset_key: 'support-b' }); DB.references.set('a', { id: 'a', job_id: 'job', position: 0, asset_key: 'support-a' });
+    DB.references.set('b', { id: 'b', job_id: 'job', position: 1, asset_key: 'jobs/job/inputs/support/b' }); DB.references.set('a', { id: 'a', job_id: 'job', position: 0, asset_key: 'jobs/job/inputs/support/a' }); DB.references.set('held', { id: 'held', job_id: 'job', position: 2, asset_key: '__uploading__:held' });
     const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
     const response = await createApp().request('/api/bridge/claim', { method: 'POST', headers: { 'X-Bridge-Key': 'bridge' } }, env);
-    expect((await response.json() as any).step).toMatchObject({ customInstructions: 'extra', supportReferenceAssetKeys: ['support-a', 'support-b'] });
+    expect((await response.json() as any).step).toMatchObject({ customInstructions: 'extra', supportReferenceAssetKeys: ['jobs/job/inputs/support/a', 'jobs/job/inputs/support/b'] });
     DB.claimStep = { ...DB.claimStep, id: 'old', custom_instructions: null }; DB.references.clear();
     const old = await createApp().request('/api/bridge/claim', { method: 'POST', headers: { 'X-Bridge-Key': 'bridge' } }, env);
     expect((await old.json() as any).step).toMatchObject({ customInstructions: '', supportReferenceAssetKeys: [] });
@@ -770,8 +799,9 @@ describe('full workbench batch extensions', () => {
     const retry = () => createApp().request('/api/jobs/job/steps/replace/retry', { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env);
     expect((await retry()).status).toBe(200); expect(DB.retryStep.status).toBe('pending');
     expect(DB.statements.some(({ sql }) => sql.includes("error='prerequisite-replace-failed'") && sql.includes("status='skipped'"))).toBe(true);
-    DB.retryStep = { id: 'skipped', job_id: 'job', scene_id: 'scene', kind: 'wide', status: 'skipped' };
-    expect((await createApp().request('/api/jobs/job/steps/skipped/retry', { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(200);
+    DB.retryJob.status = 'completed'; DB.retryStep = { id: 'skipped', job_id: 'job', scene_id: 'scene', kind: 'wide', status: 'skipped', error: 'prerequisite-replace-failed' };
+    expect((await createApp().request('/api/jobs/job/steps/skipped/retry', { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(409);
+    expect(DB.retryStep.status).toBe('skipped'); expect(DB.retryJob.status).toBe('completed');
     DB.retryStep = { id: 'done', job_id: 'job', scene_id: 'scene', kind: 'front', status: 'succeeded' };
     expect((await createApp().request('/api/jobs/job/steps/done/retry', { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(409);
     DB.retryJob.status = 'stopped'; DB.retryStep = { id: 'failed', job_id: 'job', scene_id: 'scene', kind: 'front', status: 'failed' };

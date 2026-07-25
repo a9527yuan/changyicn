@@ -12,6 +12,15 @@ class PromptTests(unittest.TestCase):
         self.assertTrue(result.endswith("保持窗帘颜色"))
         self.assertLess(result.index(prompts.REPLACE_PROMPT), result.index("保持窗帘颜色"))
 
+    def test_assigns_first_middle_and_last_image_roles(self):
+        for kind in ('replace', 'front', 'left45', 'right45', 'wide'):
+            result = prompts.build_sofa_prompt(kind)
+            self.assertIn('第一张图片是唯一主产品', result)
+            self.assertIn('最后一张图片', result)
+            self.assertIn('仅作为产品结构和细节的辅助参考', result)
+            self.assertIn('绝不能作为目标场景或主产品', result)
+            self.assertNotIn('图片二', result)
+
     def test_uses_kind_fixed_rule_and_safely_bounds_whitespace(self):
         self.assertEqual(prompts.build_sofa_prompt("front", "   "), prompts.ANGLE_PROMPTS["front"])
         result = prompts.build_sofa_prompt("wide", " x " * 2000)

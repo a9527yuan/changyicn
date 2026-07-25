@@ -671,13 +671,19 @@ export function createApp() {
       const bytes = await c.req.arrayBuffer();
       if (bytes.byteLength > 25 * 1024 * 1024) return c.json({ error: "image-too-large", limit: "25 MiB" }, 413);
       const key = `jobs/${id}/inputs/support/${assetId}`;
-      const reserved = await c.env.DB.prepare("UPDATE job_support_references SET asset_key=? WHERE id=? AND job_id=? AND asset_key IS NULL AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='draft' AND (?=1 OR owner_id=?))").bind(key, assetId, id, id, isAdmin, c.get("owner")).run();
+      const reservation = `__uploading__:${crypto.randomUUID()}`;
+      const reserved = await c.env.DB.prepare("UPDATE job_support_references SET asset_key=? WHERE id=? AND job_id=? AND asset_key IS NULL AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='draft' AND (?=1 OR owner_id=?))").bind(reservation, assetId, id, id, isAdmin, c.get("owner")).run();
       if ((reserved.meta?.changes ?? 0) !== 1) return c.json({ error: "already-uploaded-or-job-not-draft" }, 409);
       try {
         await c.env.ASSETS_KV.put(key, bytes, { expirationTtl: 86400, metadata: { contentType: c.req.header("content-type") ?? "application/octet-stream" } });
-      } catch (error) {
-        await c.env.DB.prepare("UPDATE job_support_references SET asset_key=NULL WHERE id=? AND job_id=? AND asset_key=?").bind(assetId, id, key).run();
-        throw error;
+      } catch {
+        await c.env.DB.prepare("UPDATE job_support_references SET asset_key=NULL WHERE id=? AND job_id=? AND asset_key=?").bind(assetId, id, reservation).run();
+        return c.json({ error: "asset-store-unavailable" }, 503);
+      }
+      const finalized = await c.env.DB.prepare("UPDATE job_support_references SET asset_key=? WHERE id=? AND job_id=? AND asset_key=? AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='draft' AND (?=1 OR owner_id=?))").bind(key, assetId, id, reservation, id, isAdmin, c.get("owner")).run();
+      if ((finalized.meta?.changes ?? 0) !== 1) {
+        await c.env.ASSETS_KV.delete(key);
+        return c.json({ error: "already-uploaded-or-job-not-draft" }, 409);
       }
       return c.json({ uploaded: true, key });
     }
@@ -705,6 +711,16 @@ export function createApp() {
     if (job.status !== "draft") return c.json({ error: "not-draft" }, 409);
     const missing = await c.env.DB.prepare("SELECT (SELECT COUNT(*) FROM jobs WHERE id=? AND owner_id=? AND main_asset_key IS NULL) + (SELECT COUNT(*) FROM scenes WHERE job_id=? AND source_asset_key IS NULL) AS count").bind(id, c.get("owner"), id).first<{ count: number }>();
     if (!missing || missing.count > 0) return c.json({ error: "assets-not-ready", missing: missing?.count }, 409);
+    const supportReferences = await c.env.DB.prepare("SELECT id,asset_key FROM job_support_references WHERE job_id=? ORDER BY position").bind(id).all<{ id: string; asset_key: string | null }>();
+    const supportKeys: string[] = [];
+    for (const reference of supportReferences.results) {
+      const expected = `jobs/${id}/inputs/support/${reference.id}`;
+      if (reference.asset_key !== expected) return c.json({ error: "assets-not-ready" }, 409);
+      supportKeys.push(expected);
+    }
+    for (const key of supportKeys) {
+      if (await c.env.ASSETS_KV.get(key, "arrayBuffer") === null) return c.json({ error: "assets-not-ready" }, 409);
+    }
     await c.env.DB.prepare("UPDATE jobs SET status='queued',confirmed_at=?,updated_at=? WHERE id=? AND owner_id=? AND status='draft'").bind(new Date().toISOString(), new Date().toISOString(), id, c.get("owner")).run();
     return c.json({ id, status: "queued" });
   });
@@ -716,9 +732,11 @@ export function createApp() {
     if (!job) return c.json({ error: "not-found" }, 404);
     if (["stopped", "cancelled"].includes(job.status)) return c.json({ error: "job-not-retryable", status: job.status }, 409);
     if (job.expires_at && Date.parse(job.expires_at) <= Date.now()) return c.json({ error: "access-code-expired" }, 410);
-    const step = await c.env.DB.prepare("SELECT id,job_id,scene_id,kind,status FROM steps WHERE id=? AND job_id=?").bind(stepId, jobId).first<{ id: string; job_id: string; scene_id: string; kind: string; status: string }>();
+    const step = await c.env.DB.prepare("SELECT id,job_id,scene_id,kind,status,error FROM steps WHERE id=? AND job_id=?").bind(stepId, jobId).first<{ id: string; job_id: string; scene_id: string; kind: string; status: string; error: string | null }>();
     if (!step) return c.json({ error: "not-found" }, 404);
     if (!["failed", "skipped"].includes(step.status)) return c.json({ error: "not-retryable", status: step.status }, 409);
+    if (step.status === "skipped" && step.kind !== "replace" && step.error === "prerequisite-replace-failed") return c.json({ error: "retry-replace-first" }, 409);
+    if (step.status === "skipped" && ["job-stopped", "job-cancelled", "access-code-expired", "access-code-disabled", "staff-disabled"].includes(step.error ?? "")) return c.json({ error: "job-not-retryable", status: step.error }, 409);
     const now = new Date().toISOString();
     const update = await c.env.DB.prepare("UPDATE steps SET status='pending',retry_count=0,error=NULL,started_at=NULL,claimed_at=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,result_asset_key=NULL,result_expires_at=NULL WHERE id=? AND job_id=? AND status IN ('failed','skipped') AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status NOT IN ('stopped','cancelled') AND (?=1 OR owner_id=?))").bind(stepId, jobId, jobId, isAdmin, c.get("owner")).run();
     if ((update.meta?.changes ?? 0) !== 1) return c.json({ error: "not-retryable" }, 409);
@@ -802,11 +820,11 @@ export function createApp() {
       if (step.task_type === "image_reference_edit") { const refs = await c.env.DB.prepare("SELECT asset_key FROM image_references WHERE job_id=? ORDER BY position").bind(step.job_id).all<{ asset_key: string }>(); payload.referenceAssetKeys = refs.results.map((reference) => reference.asset_key); }
       return c.json({ step: payload });
     }
-    const supportReferences = await c.env.DB.prepare("SELECT asset_key FROM job_support_references WHERE job_id=? AND asset_key IS NOT NULL ORDER BY position").bind(step.job_id).all<{ asset_key: string }>();
+    const supportReferences = await c.env.DB.prepare("SELECT id,asset_key FROM job_support_references WHERE job_id=? AND asset_key IS NOT NULL ORDER BY position").bind(step.job_id).all<{ id: string; asset_key: string }>();
     return c.json({ step: {
       ...step, claimToken: step.claim_token, leaseUntil: step.lease_until, taskType: "sofa_pipeline",
       customInstructions: typeof step.custom_instructions === "string" ? step.custom_instructions : "",
-      supportReferenceAssetKeys: supportReferences.results.map((reference) => reference.asset_key).filter((key): key is string => typeof key === "string" && !!key),
+      supportReferenceAssetKeys: supportReferences.results.filter((reference) => reference.asset_key === `jobs/${step.job_id}/inputs/support/${reference.id}`).map((reference) => reference.asset_key),
     } });
   });  app.get("/api/bridge/assets/*", async (c) => {
     const key = c.req.path.slice("/api/bridge/assets/".length);
