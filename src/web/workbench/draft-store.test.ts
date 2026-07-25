@@ -38,12 +38,13 @@ const makeDraft = (updatedAt: number): WashDraft => ({
 function fakeIndexedDb() {
   let persisted: WashDraft | undefined;
   let failTransactions = false;
+  let failDeleteDatabase = false;
   const database = {
     objectStoreNames: { contains: () => true },
     createObjectStore: vi.fn(),
     close: vi.fn(),
-    transaction: vi.fn(() => {
-      if (failTransactions) throw new Error("temporary transaction failure");
+    transaction: vi.fn((_storeNames?: string | string[], mode?: IDBTransactionMode) => {
+      if (failTransactions && mode === "readwrite") throw new Error("temporary transaction failure");
       const transaction = {
         error: null,
         oncomplete: null as (() => void) | null,
@@ -70,17 +71,25 @@ function fakeIndexedDb() {
       return request as unknown as IDBOpenDBRequest;
     }),
     deleteDatabase: vi.fn(() => {
-      persisted = undefined;
-      const request = { result: undefined, error: null, onsuccess: null as (() => void) | null, onerror: null as (() => void) | null, onblocked: null as (() => void) | null };
-      queueMicrotask(() => request.onsuccess?.());
+      const request = { result: undefined, error: failDeleteDatabase ? new Error("temporary database delete failure") : null, onsuccess: null as (() => void) | null, onerror: null as (() => void) | null, onblocked: null as (() => void) | null };
+      queueMicrotask(() => {
+        if (failDeleteDatabase) request.onerror?.();
+        else { persisted = undefined; request.onsuccess?.(); }
+      });
       return request as unknown as IDBOpenDBRequest;
     }),
   } as unknown as IDBFactory;
-  return { factory, database, setFailTransactions: (next: boolean) => { failTransactions = next; } };
+  return {
+    factory,
+    database,
+    setFailTransactions: (next: boolean) => { failTransactions = next; },
+    setFailDeleteDatabase: (next: boolean) => { failDeleteDatabase = next; },
+  };
 }
 describe("wash draft store", () => {
   beforeEach(() => {
     delete (globalThis as { indexedDB?: IDBFactory }).indexedDB;
+    localStorage.clear();
   });
 
   it("computes a stable SHA-256 digest for local duplicate detection", async () => {
@@ -143,4 +152,32 @@ describe("wash draft store", () => {
     const reloaded = createDraftStore({ indexedDB: fake.factory, now: () => now });
     expect(await reloaded.load()).toBeNull();
     expect(fake.database.close).toHaveBeenCalled();
+  });  it("persists a clear tombstone across module reloads until IndexedDB deletion succeeds", async () => {
+    const tombstoneKey = "changyi-wash-studio:drafts:active:clear-tombstone:v1";
+    const fake = fakeIndexedDb();
+    const now = Date.UTC(2026, 6, 25);
+    const stale = makeDraft(now);
+    stale.jobId = "stale-job";
+    const store = createDraftStore({ indexedDB: fake.factory, now: () => now });
+    await store.save(stale);
+
+    fake.setFailTransactions(true);
+    fake.setFailDeleteDatabase(true);
+    await store.clear();
+    expect(localStorage.getItem(tombstoneKey)).toBe("1");
+
+    vi.resetModules();
+    const freshModule = await import("./draft-store");
+    const reloaded = freshModule.createDraftStore({ indexedDB: fake.factory, now: () => now });
+    expect(await reloaded.load()).toBeNull();
+    expect(localStorage.getItem(tombstoneKey)).toBe("1");
+
+    fake.setFailTransactions(false);
+    fake.setFailDeleteDatabase(false);
+    expect(await reloaded.load()).toBeNull();
+    expect(localStorage.getItem(tombstoneKey)).toBeNull();
+
+    vi.resetModules();
+    const finalModule = await import("./draft-store");
+    expect(await finalModule.createDraftStore({ indexedDB: fake.factory, now: () => now }).load()).toBeNull();
   });});

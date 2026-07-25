@@ -2,6 +2,7 @@ export const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 const DATABASE_NAME = "changyi-wash-studio";
 const STORE_NAME = "drafts";
 const ACTIVE_DRAFT_ID = "active";
+const CLEAR_TOMBSTONE_KEY = `${DATABASE_NAME}:${STORE_NAME}:${ACTIVE_DRAFT_ID}:clear-tombstone:v1`;
 
 export type UploadStatus = "pending" | "uploading" | "uploaded" | "failed";
 
@@ -48,7 +49,28 @@ type StoreOptions = {
 };
 
 let memoryDraft: WashDraft | null = null;
-let persistentClearTombstone = false;
+let memoryClearTombstone = false;
+
+function hasClearTombstone(): boolean {
+  if (memoryClearTombstone) return true;
+  try {
+    if (globalThis.localStorage?.getItem(CLEAR_TOMBSTONE_KEY) === "1") {
+      memoryClearTombstone = true;
+      return true;
+    }
+  } catch { /* localStorage may be unavailable; keep the in-memory fallback */ }
+  return false;
+}
+
+function markClearTombstone(): void {
+  memoryClearTombstone = true;
+  try { globalThis.localStorage?.setItem(CLEAR_TOMBSTONE_KEY, "1"); } catch { /* in-memory fallback remains set */ }
+}
+
+function removeClearTombstone(): void {
+  memoryClearTombstone = false;
+  try { globalThis.localStorage?.removeItem(CLEAR_TOMBSTONE_KEY); } catch { /* persistent delete already succeeded */ }
+}
 
 function cloneAsset(asset: DraftImageAsset): DraftImageAsset {
   return { ...asset };
@@ -135,10 +157,10 @@ export function createDraftStore(options: StoreOptions = {}): DraftStore {
   const store: DraftStore = {
     get kind() { return useMemory ? "memory" : "indexeddb"; },
     async load() {
-      if (persistentClearTombstone) {
-        if (!memoryDraft) return null;
-        if (now() - memoryDraft.updatedAt > DRAFT_TTL_MS) { memoryDraft = null; return null; }
-        return cloneDraft(memoryDraft);
+      if (hasClearTombstone()) {
+        memoryDraft = null;
+        await store.clear();
+        return null;
       }
       return withDatabase(async (database) => {
         const transaction = database.transaction(STORE_NAME, "readonly");
@@ -164,12 +186,11 @@ export function createDraftStore(options: StoreOptions = {}): DraftStore {
         const transaction = database.transaction(STORE_NAME, "readwrite");
         transaction.objectStore(STORE_NAME).put(draft);
         await transactionDone(transaction);
-        persistentClearTombstone = false;
       }, () => { memoryDraft = cloneDraft(draft); });
     },
     async clear() {
       memoryDraft = null;
-      persistentClearTombstone = true;
+      markClearTombstone();
       if (!factory) return;
       await closeAndResetDatabase();
       try {
@@ -178,7 +199,7 @@ export function createDraftStore(options: StoreOptions = {}): DraftStore {
         const transaction = database.transaction(STORE_NAME, "readwrite");
         transaction.objectStore(STORE_NAME).delete(ACTIVE_DRAFT_ID);
         await transactionDone(transaction);
-        persistentClearTombstone = false;
+        removeClearTombstone();
         useMemory = false;
       } catch {
         useMemory = true;
@@ -186,10 +207,10 @@ export function createDraftStore(options: StoreOptions = {}): DraftStore {
         await closeAndResetDatabase();
         try {
           await deleteDatabase(factory);
-          persistentClearTombstone = false;
+          removeClearTombstone();
           useMemory = false;
         } catch {
-          persistentClearTombstone = true;
+          markClearTombstone();
         }
       }
     },
