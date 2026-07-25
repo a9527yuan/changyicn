@@ -282,6 +282,11 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
   };
 
   const execute = async () => {
+    if (hashConflicts.length > 0) {
+      setNotices(["草稿存在重复图片，必须清空本批后重新创建任务"]);
+      setStatus("已阻止冲突草稿继续提交");
+      return;
+    }
     if (busy || !draftRef.current.product) return;
     setBusy(true);
     setNotices([]);
@@ -382,9 +387,9 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       {stage === "confirm" ? <section className="wash-confirm" aria-label="执行确认">
         <div><p className="eyebrow">CONFIRM</p><h3>确认正式提交</h3><p>已选 {selectedScenes.length} 个场景，每个场景固定生成 5 张。</p><strong>预计调用 {selectedScenes.length * 5} 次</strong><div className="wash-confirm-outputs">{OUTPUT_LABELS.map((label) => <span key={label}>{label}</span>)}</div></div>
         <div className="wash-preview-list">{selectedScenes.map((scene) => <article key={scene.localId}><b>{scene.name}</b>{buildScenePlan(scene.name, true).map((step) => <small key={step.kind}>{step.outputName}</small>)}</article>)}</div>
-        {!contractLocked ? <button className="primary-action" type="button" disabled={busy} onClick={() => void execute()}>{busy ? "正在上传…" : "确认执行"}</button> : null}
+        {!contractLocked ? <button className="primary-action" type="button" disabled={busy || hashConflicts.length > 0} onClick={() => void execute()}>{busy ? "正在上传…" : "确认执行"}</button> : null}
       </section> : null}
-      {draft.jobId && !draft.confirmed ? <button className="primary-action" type="button" disabled={busy} onClick={() => void execute()}>{busy ? "正在上传…" : "继续上传缺失文件"}</button> : null}
+      {draft.jobId && !draft.confirmed ? <button className="primary-action" type="button" disabled={busy || hashConflicts.length > 0} onClick={() => void execute()}>{busy ? "正在上传…" : "继续上传缺失文件"}</button> : null}
       {draft.jobId && draft.confirmed ? <button className="primary-action" type="button" onClick={() => onOpenTask?.(draft.jobId!)}>查看任务中心</button> : null}
       {status ? <p className="wash-status" aria-live="polite">{status}</p> : null}
     </section>

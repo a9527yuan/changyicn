@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DraftStore, WashDraft } from "./draft-store";
 import type { CreateBatchJobInput } from "./types";
@@ -243,7 +243,7 @@ describe("WashStudio", () => {
       width: 800, height: 800, hash: "same-global-hash", selected: true, uploadStatus: "pending" as const,
     });
     const restored: WashDraft = {
-      id: "active", displayName: "旧草稿", customInstructions: "", submitKey: "wash-old", confirmed: false, updatedAt: now,
+      id: "active", displayName: "旧草稿", customInstructions: "", submitKey: "wash-old", jobId: "job-conflicted", confirmed: false, updatedAt: now,
       product: duplicate("sofa.png"), supports: [duplicate("support.png")], scenes: [duplicate("scene.jpg")],
     };
     const api = apiMock();
@@ -251,7 +251,17 @@ describe("WashStudio", () => {
 
     expect(await screen.findByText(/草稿存在跨集合重复图片/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "扫描并预览" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
-    expect(screen.queryByLabelText("执行确认")).not.toBeInTheDocument();
+    const continueButton = screen.getByRole("button", { name: "继续上传缺失文件" });
+    expect(continueButton).toBeDisabled();
+
+    const reactPropsKey = Object.keys(continueButton).find((key) => key.startsWith("__reactProps$"));
+    expect(reactPropsKey).toBeDefined();
+    const reactProps = (continueButton as unknown as Record<string, { onClick?: () => void }>)[reactPropsKey!];
+    await act(async () => reactProps.onClick?.());
+    expect(await screen.findByText("草稿存在重复图片，必须清空本批后重新创建任务")).toBeInTheDocument();
     expect(api.createBatchJob).not.toHaveBeenCalled();
+    expect(api.uploadBatchMain).not.toHaveBeenCalled();
+    expect(api.uploadBatchSupport).not.toHaveBeenCalled();
+    expect(api.uploadBatchScene).not.toHaveBeenCalled();
+    expect(api.confirmBatchJob).not.toHaveBeenCalled();
   });});
