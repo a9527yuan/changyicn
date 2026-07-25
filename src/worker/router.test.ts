@@ -497,6 +497,8 @@ class Task3Db {
   raceOnInsert = false;
   concurrentWinner: TraceRow | null = null;
   failSceneBatchNumber: number | null = null;
+  failSupportFinalize = false;
+  failSupportRollback = false;
   sceneBatchCount = 0;
   prepare(sql: string) { return new Task3Statement(this, sql); }
   async batch(batch: Task3Statement[]) {
@@ -583,11 +585,14 @@ class Task3Db {
     } else if (sql.startsWith('UPDATE staff_credentials')) return { meta: { changes: 1 } };
     else if (sql.startsWith('UPDATE job_support_references SET asset_key=NULL')) {
       const [referenceId, jobId, expected] = args; const ref = this.references.get(String(referenceId));
+      if (this.failSupportRollback) throw new Error('support-rollback-failed-sensitive');
       if (!ref || ref.job_id !== jobId || ref.asset_key !== expected) return { meta: { changes: 0 } };
       ref.asset_key = null; return { meta: { changes: 1 } };
     } else if (sql.startsWith('UPDATE job_support_references SET asset_key')) {
       const [assetKey, referenceId, jobId] = args; const ref = this.references.get(String(referenceId));
-      const expected = sql.includes('asset_key IS NULL') ? null : args[3];
+      const reserving = sql.includes('asset_key IS NULL');
+      const expected = reserving ? null : args[3];
+      if (!reserving && this.failSupportFinalize) throw new Error('support-finalize-failed-sensitive');
       if (!ref || ref.job_id !== jobId || ref.asset_key !== expected) return { meta: { changes: 0 } };
       ref.asset_key = assetKey; return { meta: { changes: 1 } };
     } else if (sql.startsWith("UPDATE steps SET status='pending'") && this.retryStep && args.includes(this.retryStep.id)) {
@@ -602,9 +607,10 @@ class Task3Kv {
   deletes: string[] = [];
   objects = new Set<string>();
   failPut = false;
+  failDelete = false;
   async put(key: string) { this.puts.push(key); if (this.failPut) throw new Error('kv-put-failed'); this.objects.add(key); }
   async get(key: string) { return this.objects.has(key) ? new ArrayBuffer(1) : null; }
-  async delete(key: string) { this.deletes.push(key); this.objects.delete(key); }
+  async delete(key: string) { this.deletes.push(key); if (this.failDelete) throw new Error('kv-delete-failed-sensitive'); this.objects.delete(key); }
 }
 const task3Input = (overrides: Record<string, unknown> = {}) => ({
   scenes: ['001.png'], keepReplacement: true, submitKey: 'submit-1', displayName: ' 客厅批次 ',
@@ -780,6 +786,30 @@ describe('full workbench batch extensions', () => {
     expect((await createApp().request(`/api/jobs/${created.id}/confirm`, { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(409);
     KV.objects.add(missingKey);
     expect((await createApp().request(`/api/jobs/${created.id}/confirm`, { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(200);
+  });
+
+  it('recovers a support reservation when D1 finalization throws after KV persistence', async () => {
+    const DB = new Task3Db(); const KV = new Task3Kv(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: KV } as never;
+    const created = await (await createApp().request('/api/jobs', task3Request(task3Input({ supportReferences: ['a.png'] })), env)).json() as any;
+    const refId = created.references[0].id as string; const key = `jobs/${created.id}/inputs/support/${refId}`;
+    const upload = () => createApp().request(`/api/jobs/${created.id}/assets/support/${refId}`, { method: 'PUT', headers: { Authorization: 'Bearer owner', 'content-type': 'image/png' }, body: 'x' }, env);
+    DB.failSupportFinalize = true;
+    expect((await upload()).status).toBe(500);
+    expect(KV.deletes).toEqual([key]);
+    expect(DB.references.get(refId)!.asset_key).toBeNull();
+    const rollback = DB.statements.find(({ sql }) => sql.startsWith('UPDATE job_support_references SET asset_key=NULL'));
+    expect(rollback?.args[2]).toMatch(/^__uploading__:/);
+    DB.failSupportFinalize = false;
+    expect((await upload()).status).toBe(200);
+
+    const cleanupDb = new Task3Db(); const cleanupKv = new Task3Kv(); const cleanupEnv = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB: cleanupDb, ASSETS_KV: cleanupKv } as never;
+    const cleanupCreated = await (await createApp().request('/api/jobs', task3Request(task3Input({ submitKey: 'cleanup', supportReferences: ['b.png'] })), cleanupEnv)).json() as any;
+    const cleanupRef = cleanupCreated.references[0].id as string; const cleanupKey = `jobs/${cleanupCreated.id}/inputs/support/${cleanupRef}`;
+    cleanupDb.failSupportFinalize = true; cleanupDb.failSupportRollback = true; cleanupKv.failDelete = true;
+    const response = await createApp().request(`/api/jobs/${cleanupCreated.id}/assets/support/${cleanupRef}`, { method: 'PUT', headers: { Authorization: 'Bearer owner', 'content-type': 'image/png' }, body: 'x' }, cleanupEnv);
+    expect(response.status).toBe(500); expect(await response.text()).not.toContain('sensitive');
+    expect(cleanupKv.deletes).toEqual([cleanupKey]);
+    expect(cleanupDb.statements.some(({ sql }) => sql.startsWith('UPDATE job_support_references SET asset_key=NULL'))).toBe(true);
   });
 
   it('returns new sofa claim fields with safe legacy defaults', async () => {

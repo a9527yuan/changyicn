@@ -680,7 +680,16 @@ export function createApp() {
         await c.env.DB.prepare("UPDATE job_support_references SET asset_key=NULL WHERE id=? AND job_id=? AND asset_key=?").bind(assetId, id, reservation).run();
         return c.json({ error: "asset-store-unavailable" }, 503);
       }
-      const finalized = await c.env.DB.prepare("UPDATE job_support_references SET asset_key=? WHERE id=? AND job_id=? AND asset_key=? AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='draft' AND (?=1 OR owner_id=?))").bind(key, assetId, id, reservation, id, isAdmin, c.get("owner")).run();
+      let finalized: D1Result;
+      try {
+        finalized = await c.env.DB.prepare("UPDATE job_support_references SET asset_key=? WHERE id=? AND job_id=? AND asset_key=? AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='draft' AND (?=1 OR owner_id=?))").bind(key, assetId, id, reservation, id, isAdmin, c.get("owner")).run();
+      } catch (error) {
+        await Promise.allSettled([
+          c.env.DB.prepare("UPDATE job_support_references SET asset_key=NULL WHERE id=? AND job_id=? AND asset_key=?").bind(assetId, id, reservation).run(),
+          c.env.ASSETS_KV.delete(key),
+        ]);
+        throw error;
+      }
       if ((finalized.meta?.changes ?? 0) !== 1) {
         await c.env.ASSETS_KV.delete(key);
         return c.json({ error: "already-uploaded-or-job-not-draft" }, 409);
