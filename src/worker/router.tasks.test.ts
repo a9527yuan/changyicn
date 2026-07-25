@@ -21,6 +21,7 @@ type JobFixture = {
 class Task5Db {
   sessionOwner: string | null = null;
   queries: Array<{ sql: string; args: unknown[] }> = [];
+  aggregatedJobIds: string[] = [];
   rowsReturned = 0;
   constructor(readonly jobs: JobFixture[]) {}
 
@@ -36,14 +37,30 @@ class Task5Db {
       },
       all: async () => {
         this.queries.push({ sql, args: [...statement.args] });
-        if (sql.includes("WITH owner_jobs AS")) {
-          const [owner, taskType, , status, , rawLimit] = statement.args;
+        if (sql.includes("WITH owner_jobs AS") || sql.includes("WITH candidate_jobs AS")) {
+          const hasBoundedCandidates = sql.includes("WITH candidate_jobs AS");
+          const [owner, taskType] = statement.args;
+          const status = String(statement.args[hasBoundedCandidates ? 4 : 3]);
+          const rawLimit = Number(statement.args[hasBoundedCandidates ? 3 : 5]);
+          const ownerJobs = this.jobs.filter((job) => job.owner_id === owner && (taskType === "all" || job.task_type === taskType));
+          const safeCandidate = (job: JobFixture) => {
+            const failed = job.steps.includes("failed");
+            if (status === "all") return true;
+            if (status === "failed") return job.status === "failed" || (job.status === "completed" && failed);
+            if (status === "completed") return job.status === "completed" && !failed;
+            return job.status === status;
+          };
+          const candidateJobs = (hasBoundedCandidates ? ownerJobs.filter(safeCandidate) : ownerJobs)
+            .sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+            .slice(0, hasBoundedCandidates ? rawLimit : undefined);
+          this.aggregatedJobIds.push(...candidateJobs.map((job) => job.id));
           const queue = this.jobs.filter((job) => job.status === "queued")
             .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0)
               || String(a.last_claimed_at ?? a.created_at).localeCompare(String(b.last_claimed_at ?? b.created_at))
-              || a.created_at.localeCompare(b.created_at));
+              || a.created_at.localeCompare(b.created_at)
+              || a.id.localeCompare(b.id));
           const positions = new Map(queue.map((job, index) => [job.id, index + 1]));
-          const results = this.jobs.filter((job) => job.owner_id === owner && (taskType === "all" || job.task_type === taskType))
+          const results = candidateJobs
             .map((job) => {
               const failed = job.steps.filter((stepStatus) => stepStatus === "failed").length;
               return {
@@ -59,10 +76,11 @@ class Task5Db {
               };
             }).filter((job) => status === "all" || job.summary_status === status)
             .sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
-            .slice(0, Number(rawLimit));
+            .slice(0, rawLimit);
           this.rowsReturned += results.length;
           return { results };
-        }        if (sql.includes("COUNT(steps.id) AS total_steps") && sql.includes("WHERE jobs.owner_id=?")) {
+        }
+        if (sql.includes("COUNT(steps.id) AS total_steps") && sql.includes("WHERE jobs.owner_id=?")) {
           const results = this.jobs.filter((job) => job.owner_id === statement.args[0]).map((job) => ({
             ...job,
             total_steps: job.steps.length,
@@ -157,31 +175,75 @@ describe("owner task summaries", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ tasks: [{ id: "image-new", taskType: "image_generation", status: "completed" }] });
   });
-  it("pushes owner, type, derived status, global queue rank, ordering, and limit into one bounded SQL query", async () => {
+  it("limits candidate jobs before step aggregation and uses a correlated global queue rank", async () => {
     const context = setup();
     for (let index = 0; index < 300; index += 1) context.DB.jobs.push({
-      id: `unrelated-${index}`, owner_id: "owner", task_type: "image_reference_edit", status: "completed",
-      created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z", steps: steps(20, "succeeded"),
+      id: `history-${String(index).padStart(3, "0")}`, owner_id: "owner", task_type: "image_reference_edit", status: "completed",
+      created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z", steps: steps(355, "succeeded"),
     });
 
-    const response = await context.app.request("/api/tasks?status=completed&type=image_generation&limit=1", { headers: { Authorization: "Bearer owner" } }, context.env);
+    const response = await context.app.request("/api/tasks?status=all&type=image_reference_edit&limit=200", { headers: { Authorization: "Bearer owner" } }, context.env);
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ tasks: [{ id: "image-new" }] });
+    expect((await response.json() as { tasks: unknown[] }).tasks).toHaveLength(200);
     expect(context.DB.queries).toHaveLength(1);
-    expect(context.DB.rowsReturned).toBe(1);
+    expect(new Set(context.DB.aggregatedJobIds).size).toBeLessThanOrEqual(200);
+
     const query = context.DB.queries[0];
-    expect(query.sql).toMatch(/WITH\s+owner_jobs/i);
-    expect(query.sql).toMatch(/owner_id\s*=\s*\?/i);
-    expect(query.sql).toMatch(/task_type\s*=\s*\?/i);
-    expect(query.sql).toMatch(/summary_status\s*=\s*\?/i);
-    expect(query.sql).toMatch(/ROW_NUMBER\(\)\s+OVER/i);
-    expect(query.sql).toMatch(/ORDER BY[\s\S]*updated_at[\s\S]*created_at[\s\S]*id/i);
-    expect(query.sql).toMatch(/LIMIT\s+\?/i);
-    expect(query.args).toEqual(["owner", "image_generation", "image_generation", "completed", "completed", 1]);
+    const candidateStart = query.sql.search(/candidate_jobs\s+AS/i);
+    const candidateLimit = query.sql.indexOf("LIMIT ?", candidateStart);
+    const stepCountsStart = query.sql.search(/step_counts\s+AS/i);
+    expect(candidateStart).toBeGreaterThanOrEqual(0);
+    expect(candidateLimit).toBeGreaterThan(candidateStart);
+    expect(candidateLimit).toBeLessThan(stepCountsStart);
+    expect(query.sql).toMatch(/FROM\s+steps\s+JOIN\s+candidate_jobs\s+ON/i);
+    expect(query.sql).not.toMatch(/ROW_NUMBER\s*\(/i);
+    expect(query.sql).toMatch(/SELECT\s+COUNT\(\*\)\s*\+\s*1[\s\S]*FROM\s+jobs\s+AS\s+queue_peer/i);
+    expect(query.sql).toMatch(/ORDER BY\s+j\.updated_at\s+DESC\s*,\s*j\.created_at\s+DESC\s*,\s*j\.id\s+DESC\s+LIMIT\s+\?/i);
+    expect(query.args).toEqual(["owner", "image_reference_edit", "image_reference_edit", 200, "all", "all"]);
   });
 
-  it("adds only the two bounded task-list indexes with idempotent migration syntax", () => {
-    expect(migration0008).toMatch(/CREATE INDEX IF NOT EXISTS jobs_owner_type_updated_idx ON jobs\(owner_id, task_type, updated_at DESC\)/);
-    expect(migration0008).toMatch(/CREATE INDEX IF NOT EXISTS jobs_status_priority_created_idx ON jobs\(status, priority DESC, created_at ASC\)/);
+  it("pre-filters raw and derived statuses without dropping valid older jobs", async () => {
+    const context = setup();
+    context.DB.jobs.push(
+      { id: "running-failed-step", owner_id: "owner", task_type: "image_generation", status: "running", created_at: "2026-07-25T12:00:00.000Z", updated_at: "2026-07-25T12:00:00.000Z", steps: ["failed"] },
+      { id: "derived-failed", owner_id: "owner", task_type: "image_generation", status: "completed", created_at: "2026-07-25T08:00:00.000Z", updated_at: "2026-07-25T08:00:00.000Z", steps: ["failed"] },
+    );
+
+    const failed = await context.app.request("/api/tasks?status=failed&type=image_generation&limit=1", { headers: { Authorization: "Bearer owner" } }, context.env);
+    expect(await failed.json()).toMatchObject({ tasks: [{ id: "derived-failed", status: "failed" }] });
+    const failedSql = context.DB.queries.at(-1)?.sql ?? "";
+    expect(failedSql).toMatch(/j\.status='failed'\s+OR\s+\(j\.status='completed'\s+AND\s+EXISTS\s*\([\s\S]*steps[\s\S]*status='failed'/i);
+
+    const completed = await context.app.request("/api/tasks?status=completed&type=image_generation&limit=1", { headers: { Authorization: "Bearer owner" } }, context.env);
+    expect(await completed.json()).toMatchObject({ tasks: [{ id: "image-new", status: "completed" }] });
+    expect(context.DB.queries.at(-1)?.sql).toMatch(/j\.status='completed'\s+AND\s+NOT\s+EXISTS\s*\([\s\S]*steps[\s\S]*status='failed'/i);
+
+    const queued = await context.app.request("/api/tasks?status=queued&type=image_reference_edit&limit=1", { headers: { Authorization: "Bearer owner" } }, context.env);
+    expect(await queued.json()).toMatchObject({ tasks: [{ id: "edit-queued", status: "queued" }] });
+    expect(context.DB.queries.at(-1)?.sql).toMatch(/AND\s+j\.status='queued'/i);
+  });
+
+  it("computes exact global queue rank by priority, claim time, created time, and id", async () => {
+    const context = setup();
+    context.DB.jobs.push(
+      { id: "tie-b", owner_id: "other-owner", task_type: "sofa_pipeline", status: "queued", priority: 0, last_claimed_at: "2026-07-25T08:00:00.000Z", created_at: "2026-07-25T08:00:00.000Z", updated_at: "2026-07-25T08:00:00.000Z", steps: [] },
+      { id: "tie-a", owner_id: "other-owner", task_type: "sofa_pipeline", status: "queued", priority: 0, last_claimed_at: "2026-07-25T08:00:00.000Z", created_at: "2026-07-25T08:00:00.000Z", updated_at: "2026-07-25T08:00:00.000Z", steps: [] },
+      { id: "older-claim", owner_id: "other-owner", task_type: "sofa_pipeline", status: "queued", priority: 0, last_claimed_at: "2026-07-25T07:30:00.000Z", created_at: "2026-07-25T09:00:00.000Z", updated_at: "2026-07-25T09:00:00.000Z", steps: [] },
+    );
+
+    const response = await context.app.request("/api/tasks?status=queued&type=image_reference_edit&limit=1", { headers: { Authorization: "Bearer owner" } }, context.env);
+    expect(await response.json()).toMatchObject({ tasks: [{ id: "edit-queued", queuePosition: 5 }] });
+    const sql = context.DB.queries[0].sql;
+    expect(sql).toMatch(/queue_peer\.priority\s*>\s*filtered\.priority/i);
+    expect(sql).toMatch(/COALESCE\(queue_peer\.last_claimed_at,queue_peer\.created_at\)\s*<\s*COALESCE\(filtered\.last_claimed_at,filtered\.created_at\)/i);
+    expect(sql).toMatch(/queue_peer\.created_at\s*<\s*filtered\.created_at/i);
+    expect(sql).toMatch(/queue_peer\.id\s*<\s*filtered\.id/i);
+  });
+
+  it("adds idempotent candidate, step-status, and expression queue indexes", () => {
+    expect(migration0008).toMatch(/CREATE INDEX IF NOT EXISTS jobs_owner_type_updated_idx ON jobs\(owner_id, task_type, updated_at DESC, created_at DESC, id DESC\)/);
+    expect(migration0008).toMatch(/CREATE INDEX IF NOT EXISTS steps_job_status_idx ON steps\(job_id, status\)/);
+    expect(migration0008).toMatch(/CREATE INDEX IF NOT EXISTS jobs_queue_rank_idx ON jobs\(status, priority DESC, COALESCE\(last_claimed_at, created_at\) ASC, created_at ASC, id ASC\)/);
+    expect(migration0008).not.toContain("jobs_status_priority_created_idx");
   });
 });

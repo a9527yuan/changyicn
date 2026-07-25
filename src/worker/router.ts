@@ -383,41 +383,62 @@ export function createApp() {
     const limit = Number(rawLimit);
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) return c.json({ error: "bad-limit" }, 400);
 
-    const rows = await c.env.DB.prepare(`WITH owner_jobs AS (
-      SELECT jobs.id,jobs.task_type,jobs.status,jobs.created_at,jobs.updated_at,jobs.expires_at,
-        COALESCE(NULLIF(TRIM(jobs.display_name),''),NULLIF(TRIM(jobs.prompt),''),(SELECT scenes.source_name FROM scenes WHERE scenes.job_id=jobs.id ORDER BY scenes.position LIMIT 1),jobs.id) AS display_name
-      FROM jobs
-      WHERE jobs.owner_id=? AND (?='all' OR jobs.task_type=?)
+    const candidateStatusPredicates: Record<string, string> = {
+      all: "",
+      draft: " AND j.status='draft'",
+      queued: " AND j.status='queued'",
+      running: " AND j.status='running'",
+      paused: " AND j.status='paused'",
+      stopped: " AND j.status='stopped'",
+      failed: " AND (j.status='failed' OR (j.status='completed' AND EXISTS (SELECT 1 FROM steps AS failed_candidate_steps WHERE failed_candidate_steps.job_id=j.id AND failed_candidate_steps.status='failed')))",
+      completed: " AND j.status='completed' AND NOT EXISTS (SELECT 1 FROM steps AS failed_candidate_steps WHERE failed_candidate_steps.job_id=j.id AND failed_candidate_steps.status='failed')",
+    };
+    const candidateStatusPredicate = candidateStatusPredicates[status];
+    const rows = await c.env.DB.prepare(`WITH candidate_jobs AS (
+      SELECT j.id,j.task_type,j.status,j.created_at,j.updated_at,j.expires_at,j.priority,j.last_claimed_at,
+        COALESCE(NULLIF(TRIM(j.display_name),''),NULLIF(TRIM(j.prompt),''),(SELECT scenes.source_name FROM scenes WHERE scenes.job_id=j.id ORDER BY scenes.position LIMIT 1),j.id) AS display_name
+      FROM jobs AS j
+      WHERE j.owner_id=? AND (?='all' OR j.task_type=?)${candidateStatusPredicate}
+      ORDER BY j.updated_at DESC,j.created_at DESC,j.id DESC
+      LIMIT ?
     ), step_counts AS (
       SELECT steps.job_id,COUNT(steps.id) AS total_steps,
         SUM(CASE WHEN steps.status='succeeded' THEN 1 ELSE 0 END) AS succeeded_steps,
         SUM(CASE WHEN steps.status='failed' THEN 1 ELSE 0 END) AS failed_steps,
         SUM(CASE WHEN steps.status='pending' THEN 1 ELSE 0 END) AS pending_steps,
         SUM(CASE WHEN steps.status='claimed' THEN 1 ELSE 0 END) AS claimed_steps
-      FROM steps JOIN owner_jobs ON owner_jobs.id=steps.job_id
+      FROM steps JOIN candidate_jobs ON candidate_jobs.id=steps.job_id
       GROUP BY steps.job_id
     ), summaries AS (
-      SELECT owner_jobs.*,
-        CASE WHEN owner_jobs.status='completed' AND COALESCE(step_counts.failed_steps,0)>0 THEN 'failed' ELSE owner_jobs.status END AS summary_status,
+      SELECT candidate_jobs.*,
+        CASE WHEN candidate_jobs.status='completed' AND COALESCE(step_counts.failed_steps,0)>0 THEN 'failed' ELSE candidate_jobs.status END AS summary_status,
         COALESCE(step_counts.total_steps,0) AS total_steps,
         COALESCE(step_counts.succeeded_steps,0) AS succeeded_steps,
         COALESCE(step_counts.failed_steps,0) AS failed_steps,
         COALESCE(step_counts.pending_steps,0) AS pending_steps,
         COALESCE(step_counts.claimed_steps,0) AS claimed_steps
-      FROM owner_jobs LEFT JOIN step_counts ON step_counts.job_id=owner_jobs.id
+      FROM candidate_jobs LEFT JOIN step_counts ON step_counts.job_id=candidate_jobs.id
     ), filtered AS (
       SELECT * FROM summaries WHERE (?='all' OR summary_status=?)
-    ), queue_rank AS (
-      SELECT id,ROW_NUMBER() OVER (ORDER BY priority DESC,COALESCE(last_claimed_at,created_at),created_at) AS queue_position
-      FROM jobs WHERE status='queued'
     )
     SELECT filtered.id,filtered.display_name,filtered.task_type,filtered.status,filtered.summary_status,
       filtered.total_steps,filtered.succeeded_steps,filtered.failed_steps,filtered.pending_steps,filtered.claimed_steps,
       filtered.created_at,filtered.updated_at,filtered.expires_at,
-      CASE WHEN filtered.status='queued' THEN queue_rank.queue_position ELSE NULL END AS queue_position
-    FROM filtered LEFT JOIN queue_rank ON queue_rank.id=filtered.id
-    ORDER BY filtered.updated_at DESC,filtered.created_at DESC,filtered.id DESC
-    LIMIT ?`).bind(c.get("owner"), taskType, taskType, status, status, limit).all<Record<string, unknown>>();
+      CASE WHEN filtered.status='queued' THEN (
+        SELECT COUNT(*) + 1 FROM jobs AS queue_peer
+        WHERE queue_peer.status='queued' AND (
+          queue_peer.priority > filtered.priority OR
+          (queue_peer.priority=filtered.priority AND (
+            COALESCE(queue_peer.last_claimed_at,queue_peer.created_at) < COALESCE(filtered.last_claimed_at,filtered.created_at) OR
+            (COALESCE(queue_peer.last_claimed_at,queue_peer.created_at)=COALESCE(filtered.last_claimed_at,filtered.created_at) AND (
+              queue_peer.created_at < filtered.created_at OR
+              (queue_peer.created_at=filtered.created_at AND queue_peer.id < filtered.id)
+            ))
+          ))
+        )
+      ) ELSE NULL END AS queue_position
+    FROM filtered
+    ORDER BY filtered.updated_at DESC,filtered.created_at DESC,filtered.id DESC`).bind(c.get("owner"), taskType, taskType, limit, status, status).all<Record<string, unknown>>();
     const tasks = rows.results.map((row) => ({
       id: String(row.id),
       displayName: String(row.display_name),

@@ -26,5 +26,6 @@ CREATE TABLE IF NOT EXISTS job_support_references (
   FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE,
   UNIQUE(job_id, position)
 );
-CREATE INDEX IF NOT EXISTS jobs_owner_type_updated_idx ON jobs(owner_id, task_type, updated_at DESC);
-CREATE INDEX IF NOT EXISTS jobs_status_priority_created_idx ON jobs(status, priority DESC, created_at ASC);
+CREATE INDEX IF NOT EXISTS jobs_owner_type_updated_idx ON jobs(owner_id, task_type, updated_at DESC, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS steps_job_status_idx ON steps(job_id, status);
+CREATE INDEX IF NOT EXISTS jobs_queue_rank_idx ON jobs(status, priority DESC, COALESCE(last_claimed_at, created_at) ASC, created_at ASC, id ASC);
