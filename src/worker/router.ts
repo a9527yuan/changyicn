@@ -522,13 +522,21 @@ export function createApp() {
       };
     }
 
+    const submitPayloadHash = input ? await sha256(JSON.stringify({
+      displayName: input.displayName,
+      customInstructions: input.customInstructions ?? "",
+      keepReplacement: true,
+      conflictStrategy: "resume",
+      scenes: input.scenes,
+      supportReferences: input.supportReferences,
+    })) : null;
     const owner = c.get("owner");
     const submitKey = input?.submitKey ?? null;
-    type ExistingBatchJob = { id: string; status: string; keep_replacement: number; conflict_strategy: string; display_name: string | null; custom_instructions: string | null };
+    type ExistingBatchJob = { id: string; status: string; keep_replacement: number; submit_payload_hash: string | null; conflict_strategy: string; display_name: string | null; custom_instructions: string | null };
     type ExistingScene = { id: string; position: number; source_name: string };
     type ExistingStep = { scene_id: string; step_index: number; kind: string };
     const findExistingJob = () => submitKey
-      ? c.env.DB.prepare("SELECT id,status,keep_replacement,conflict_strategy,display_name,custom_instructions FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<ExistingBatchJob>()
+      ? c.env.DB.prepare("SELECT id,status,keep_replacement,submit_payload_hash,conflict_strategy,display_name,custom_instructions FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<ExistingBatchJob>()
       : Promise.resolve(null);
     const existingJob = await findExistingJob();
     const existingResponse = async (job: { id: string; status: string }) => {
@@ -537,6 +545,7 @@ export function createApp() {
     };
     const ensureExistingJob = async (job: ExistingBatchJob, desired: CreateBatchJobInput): Promise<"complete" | "conflict"> => {
       const desiredCustom = desired.customInstructions ?? "";
+      if (job.submit_payload_hash && job.submit_payload_hash !== submitPayloadHash) return "conflict";
       if (Number(job.keep_replacement) !== 1 || job.conflict_strategy !== "resume" || (job.display_name ?? "") !== desired.displayName || (job.custom_instructions ?? "") !== desiredCustom) return "conflict";
       for (let attempt = 0; attempt < 8; attempt += 1) {
         const [storedReferences, storedScenes, storedSteps] = await Promise.all([
@@ -563,6 +572,7 @@ export function createApp() {
           byIndex.set(index, step); stepsByScene.set(step.scene_id, byIndex);
         }
         const complete = scenesByPosition.size === desired.scenes.length && storedSteps.results.length === desired.scenes.length * 5;
+        if (!job.submit_payload_hash) return complete ? "complete" : "conflict";
         if (complete) return "complete";
         if (job.status !== "draft") return "conflict";
         try {
@@ -609,10 +619,10 @@ export function createApp() {
     const references = (input?.supportReferences ?? []).map((originalName, position) => ({ id: crypto.randomUUID(), position, originalName }));
     const metadata: D1PreparedStatement[] = [
       accessCodeId
-        ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,display_name,custom_instructions,access_code_id,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, input?.displayName ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, now, now)
-        : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,display_name,custom_instructions,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, input?.displayName ?? null, input?.customInstructions ?? null, now, now),
+        ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,custom_instructions,access_code_id,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, now, now)
+        : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,custom_instructions,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.customInstructions ?? null, now, now),
       ...references.map((reference) => c.env.DB.prepare("INSERT INTO job_support_references(id,job_id,position,original_name,asset_key) VALUES(?,?,?,?,NULL)").bind(reference.id, id, reference.position, reference.originalName)),
     ];
     if (accessCodeId) metadata.push(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));

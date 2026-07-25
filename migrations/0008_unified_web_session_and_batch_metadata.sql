@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 CREATE INDEX IF NOT EXISTS auth_sessions_active_idx ON auth_sessions(token_hash, expires_at, revoked_at);
 
 ALTER TABLE jobs ADD COLUMN submit_key TEXT;
+ALTER TABLE jobs ADD COLUMN submit_payload_hash TEXT;
 ALTER TABLE jobs ADD COLUMN display_name TEXT;
 ALTER TABLE jobs ADD COLUMN custom_instructions TEXT;
 

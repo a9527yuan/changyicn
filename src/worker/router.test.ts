@@ -553,15 +553,19 @@ class Task3Db {
   async run(sql: string, args: unknown[]) {
     this.statements.push({ sql, args });
     if (sql.startsWith('INSERT INTO jobs') && !sql.includes('task_type')) {
-      const [id, status, owner_id, keep_replacement, conflict_strategy, submit_key, display_name, custom_instructions] = args;
+      const [id, status, owner_id, keep_replacement, conflict_strategy, submit_key] = args;
+      const hasPayloadHash = sql.includes('submit_payload_hash');
+      const submit_payload_hash = hasPayloadHash ? args[6] : null;
+      const display_name = hasPayloadHash ? args[7] : args[6];
+      const custom_instructions = hasPayloadHash ? args[8] : args[7];
       const key = `${owner_id}|${submit_key}`;
       if (this.raceOnInsert) {
         this.raceOnInsert = false;
-        this.concurrentWinner = { id: 'concurrent-winner', status: 'draft', owner_id, keep_replacement, conflict_strategy, submit_key, display_name, custom_instructions };
+        this.concurrentWinner = { id: 'concurrent-winner', status: 'draft', owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, custom_instructions };
         throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
       }
       if (this.jobs.has(key) && submit_key) throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
-      const job = { id, status, owner_id, keep_replacement, conflict_strategy, submit_key, display_name, custom_instructions };
+      const job = { id, status, owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, custom_instructions };
       this.jobs.set(key, job); this.jobs.set(String(id), job);
     } else if (sql.startsWith('INSERT INTO job_support_references')) {
       const [id, job_id, position, original_name] = args;
@@ -650,6 +654,51 @@ describe('full workbench batch extensions', () => {
     expect((await request(task3Input({ scenes: Array(101).fill('x.png') }))).status).toBe(400);
   });
 
+  it('stores a stable payload hash that excludes submitKey but binds ordered scenes and supports', async () => {
+    const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const create = async (submitKey: string, scenes: string[], supportReferences: string[]) => {
+      const response = await createApp().request('/api/jobs', task3Request(task3Input({ submitKey, scenes, supportReferences, customInstructions: '  保持颜色  ' })), env);
+      const body = await response.json() as any;
+      expect(response.status).toBe(201);
+      return DB.jobs.get(body.id)?.submit_payload_hash;
+    };
+    const original = await create('hash-1', ['a.png', 'b.png'], ['one.png', 'two.png']);
+    const samePayload = await create('hash-2', ['a.png', 'b.png'], ['one.png', 'two.png']);
+    const sceneOrderChanged = await create('hash-3', ['b.png', 'a.png'], ['one.png', 'two.png']);
+    const supportOrderChanged = await create('hash-4', ['a.png', 'b.png'], ['two.png', 'one.png']);
+    expect(original).toMatch(/^[a-f0-9]{64}$/);
+    expect(samePayload).toBe(original);
+    expect(sceneOrderChanged).not.toBe(original);
+    expect(supportOrderChanged).not.toBe(original);
+  });
+
+  it.each([
+    ['first scene', { scenes: ['changed.png', 'middle.png', 'tail.png'] }],
+    ['tail scene', { scenes: ['first.png', 'middle.png', 'changed.png'] }],
+    ['support order', { supportReferences: ['two.png', 'one.png'] }],
+    ['display name', { displayName: '不同批次' }],
+    ['custom instructions', { customInstructions: '不同要求' }],
+  ])('rejects %s changes after metadata exists but the first scene batch failed', async (_name, overrides) => {
+    const DB = new Task3Db(); DB.failSceneBatchNumber = 1;
+    const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const original = task3Input({ scenes: ['first.png', 'middle.png', 'tail.png'], supportReferences: ['one.png', 'two.png'] });
+    expect((await createApp().request('/api/jobs', task3Request(original), env)).status).toBe(500);
+    expect(DB.scenes.size).toBe(0);
+    expect((await createApp().request('/api/jobs', task3Request({ ...original, ...overrides }), env)).status).toBe(409);
+    expect(DB.scenes.size).toBe(0);
+    expect((await createApp().request('/api/jobs', task3Request(original), env)).status).toBe(200);
+    expect(DB.scenes.size).toBe(3); expect(DB.steps.size).toBe(15);
+  });
+  it('accepts a complete legacy null-hash row but never repairs an unprovable partial manifest', async () => {
+    const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const original = task3Input({ scenes: ['first.png', 'tail.png'], supportReferences: [] });
+    expect((await createApp().request('/api/jobs', task3Request(original), env)).status).toBe(201);
+    for (const job of DB.jobs.values()) if (job.submit_key === 'submit-1') job.submit_payload_hash = null;
+    expect((await createApp().request('/api/jobs', task3Request(original), env)).status).toBe(200);
+    const victim = [...DB.steps.keys()][0]; DB.steps.delete(victim);
+    expect((await createApp().request('/api/jobs', task3Request(original), env)).status).toBe(409);
+    expect(DB.steps.size).toBe(9);
+  });
   it('resumes a partially created job after repeated scene-batch failures and repairs a missing step', async () => {
     const DB = new Task3Db(); DB.failSceneBatchNumber = 2;
     const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
