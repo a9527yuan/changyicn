@@ -137,6 +137,8 @@ const digest = async (value: string) => [...new Uint8Array(
 
 class AuthSessionDb {
   sessions = new Map<string, StoredAuthSession>();
+  legacyActor: "staff" | "customer" | null = null;
+  failRevoke = false;
 
   prepare(sql: string) {
     const statement = {
@@ -146,11 +148,34 @@ class AuthSessionDb {
         return this;
       },
       first: async () => {
-        if (!sql.includes("FROM auth_sessions")) return null;
-        const [tokenHash, now] = statement.args.map(String);
-        const session = this.sessions.get(tokenHash);
-        if (!session || session.revoked_at || session.expires_at <= now) return null;
-        return { owner_id: session.owner_id, expires_at: session.expires_at };
+        if (sql.includes("FROM auth_sessions")) {
+          const [tokenHash, now] = statement.args.map(String);
+          const session = this.sessions.get(tokenHash);
+          if (!session || session.revoked_at || session.expires_at <= now) return null;
+          return { owner_id: session.owner_id, expires_at: session.expires_at };
+        }
+        if (this.legacyActor === "staff" && sql.includes("FROM staff_credentials")) {
+          return {
+            principal_id: "staff-1",
+            principal_status: "active",
+            credential_status: "active",
+            trusted_device_hash: null,
+          };
+        }
+        if (this.legacyActor === "customer" && sql.includes("FROM access_codes JOIN principals")) {
+          return {
+            id: "code-1",
+            principal_id: "customer-1",
+            principal_status: "active",
+            status: "active",
+            expires_at: "2099-01-01T00:00:00.000Z",
+            active_device_hash: null,
+          };
+        }
+        if (this.legacyActor === "customer" && sql.startsWith("SELECT quota_total")) {
+          return { quota_total: 20, quota_used: 3, expires_at: "2099-01-01T00:00:00.000Z" };
+        }
+        return null;
       },
       run: async () => {
         if (sql.startsWith("INSERT INTO auth_sessions")) {
@@ -167,6 +192,7 @@ class AuthSessionDb {
           return { meta: { changes: 1 } };
         }
         if (sql.startsWith("UPDATE auth_sessions SET revoked_at")) {
+          if (this.failRevoke) throw new Error("simulated revoke failure");
           const [revokedAt, tokenHash] = statement.args.map(String);
           const session = this.sessions.get(tokenHash);
           if (session) session.revoked_at = revokedAt;
@@ -178,6 +204,10 @@ class AuthSessionDb {
           if (session) session.last_seen_at = lastSeenAt;
           return { meta: { changes: session ? 1 : 0 } };
         }
+        if (sql.startsWith("UPDATE staff_credentials") || sql.startsWith("UPDATE access_codes SET active_device_hash")) {
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("UPDATE jobs SET status")) return { meta: { changes: 1 } };
         return { meta: { changes: 0 } };
       },
     };
@@ -308,5 +338,138 @@ describe("unified web sessions", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ kind: "admin", ownerId: "owner" });
+  });
+
+  it("prefers explicit customer credentials over an administrator cookie", async () => {
+    const context = setup();
+    context.DB.legacyActor = "customer";
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/session", {
+      headers: {
+        Cookie: cookie,
+        "X-Access-Code": "CUSTOMER1",
+        "X-Device-Id": "customer-browser",
+      },
+    }, context.env);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      kind: "customer",
+      ownerId: "customer-1",
+      accessCodeId: "code-1",
+    });
+  });
+
+  it("prefers explicit staff credentials over an administrator cookie", async () => {
+    const context = setup();
+    context.DB.legacyActor = "staff";
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/session", {
+      headers: {
+        Cookie: cookie,
+        "X-Staff-Code": "STAFF1",
+        "X-Device-Id": "staff-browser",
+      },
+    }, context.env);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ kind: "staff", ownerId: "staff-1" });
+  });
+
+  it("prefers an explicit administrator credential over an administrator cookie", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+    const stored = [...context.DB.sessions.values()][0];
+    if (stored) stored.owner_id = "cookie-owner";
+
+    const response = await context.app.request("/api/session", {
+      headers: { Cookie: cookie, Authorization: `Bearer ${configuredSecret}` },
+    }, context.env);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ kind: "admin", ownerId: "owner" });
+  });
+
+  it("rejects foreign origins and allows same-origin cookie mutations", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const foreign = await context.app.request("/api/jobs/job-1/pause", {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: "https://attacker.invalid" },
+    }, context.env);
+    const sameOrigin = await context.app.request("/api/jobs/job-1/pause", {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: "http://localhost", "Sec-Fetch-Site": "same-origin" },
+    }, context.env);
+
+    expect(foreign.status).toBe(403);
+    expect(sameOrigin.status).toBe(200);
+  });
+
+  it("rejects cross-site fetch metadata on cookie mutations", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/jobs/job-1/pause", {
+      method: "POST",
+      headers: { Cookie: cookie, "Sec-Fetch-Site": "cross-site" },
+    }, context.env);
+
+    expect(response.status).toBe(403);
+  });
+
+  it("keeps explicit legacy authentication exempt from cookie CSRF checks", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/jobs/job-1/pause", {
+      method: "POST",
+      headers: {
+        Cookie: cookie,
+        Authorization: `Bearer ${configuredSecret}`,
+        Origin: "https://attacker.invalid",
+        "Sec-Fetch-Site": "cross-site",
+      },
+    }, context.env);
+
+    expect(response.status).toBe(200);
+  });
+
+  it("applies the cookie CSRF check to logout", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/auth/logout", {
+      method: "POST",
+      headers: { Cookie: cookie, Origin: "https://attacker.invalid" },
+    }, context.env);
+
+    expect(response.status).toBe(403);
+    expect([...context.DB.sessions.values()][0]?.revoked_at).toBeNull();
+  });
+
+  it("clears the cookie when database revocation fails", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+    context.DB.failRevoke = true;
+
+    const response = await context.app.request("/api/auth/logout", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    }, context.env);
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get("set-cookie")).toContain("Max-Age=0");
   });
 });

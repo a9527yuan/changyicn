@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { buildScenePlan, safeGroupName } from "../shared/naming";
 import type { ImageJobInput, ImageJobOutput, ImageRatio, TaskKind } from "../shared/contracts";
-import { clearSessionCookie, createSession, passwordMatches, readSession, revokeSession, sessionCookie } from "./auth-session";
+import { SESSION_COOKIE, clearSessionCookie, createSession, passwordMatches, readSession, revokeSession, sessionCookie } from "./auth-session";
 
 export type Env = {
   DB: D1Database;
@@ -42,15 +42,36 @@ export function createApp() {
   app.get("/api/health", (c) => c.json({ ok: true, service: "changyicn-sofa-pipeline" }));
 
   const requireOwner = (c: { req: { header(name: string): string | undefined }; env: Env }) => c.req.header("Authorization") === `Bearer ${c.env.OWNER_KEY}`;
+  const hasExplicitLegacyCredentials = (c: any) => ["Authorization", "X-Staff-Code", "X-Access-Code"]
+    .some((name) => c.req.raw.headers.has(name));
+  const hasSessionCookie = (cookieHeader?: string) => !!cookieHeader?.split(";").some((part) => {
+    const separator = part.indexOf("=");
+    return separator >= 0 && part.slice(0, separator).trim() === SESSION_COOKIE;
+  });
+  const rejectCrossSiteCookieMutation = (c: any) => {
+    if (["GET", "HEAD", "OPTIONS"].includes(c.req.method)) return null;
+    const origin = c.req.header("Origin");
+    if (origin && origin !== new URL(c.req.url).origin) {
+      return new Response(JSON.stringify({ error: "cross-site-request" }), { status: 403, headers: { "content-type": "application/json" } });
+    }
+    const fetchSite = c.req.header("Sec-Fetch-Site");
+    if (fetchSite && fetchSite.toLowerCase() !== "same-origin") {
+      return new Response(JSON.stringify({ error: "cross-site-request" }), { status: 403, headers: { "content-type": "application/json" } });
+    }
+    return null;
+  };
   const authenticate = async (c: any) => {
-    try {
-      const session = await readSession(c.env.DB, c.req.header("Cookie"));
-      if (session) {
-        c.set("owner", session.ownerId); c.set("actorKind", "admin"); c.set("accessCodeId", null); c.set("isAdmin", true);
-        return null;
+    if (!hasExplicitLegacyCredentials(c)) {
+      try {
+        const session = await readSession(c.env.DB, c.req.header("Cookie"));
+        if (session) {
+          const denied = rejectCrossSiteCookieMutation(c); if (denied) return denied;
+          c.set("owner", session.ownerId); c.set("actorKind", "admin"); c.set("accessCodeId", null); c.set("isAdmin", true);
+          return null;
+        }
+      } catch {
+        // Session storage failures must not disable the legacy header authentication paths.
       }
-    } catch {
-      // Session storage failures must not disable the legacy header authentication paths.
     }
     if (requireOwner(c)) {
       c.set("owner", "owner"); c.set("actorKind", "admin"); c.set("accessCodeId", null); c.set("isAdmin", true);
@@ -259,9 +280,19 @@ export function createApp() {
   });
 
   app.post("/api/auth/logout", async (c) => {
-    await revokeSession(c.env.DB, c.req.header("Cookie"));
-    c.header("Set-Cookie", clearSessionCookie());
-    return c.json({ ok: true });
+    const cookieHeader = c.req.header("Cookie");
+    if (hasSessionCookie(cookieHeader) && !hasExplicitLegacyCredentials(c)) {
+      const denied = rejectCrossSiteCookieMutation(c); if (denied) return denied;
+    }
+    let revokeFailed = false;
+    try {
+      await revokeSession(c.env.DB, cookieHeader);
+    } catch {
+      revokeFailed = true;
+    } finally {
+      c.header("Set-Cookie", clearSessionCookie());
+    }
+    return revokeFailed ? c.json({ error: "session-storage-unavailable" }, 503) : c.json({ ok: true });
   });
 
   app.get("/api/session", async (c) => {
