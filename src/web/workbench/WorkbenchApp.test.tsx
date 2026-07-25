@@ -91,4 +91,19 @@ describe("WorkbenchApp", () => {
       /changyi-preview-session|localStorage\.setItem|sessionStorage\.setItem|indexedDB|模拟开始|预览版本|近景图|close/i,
     );
   });
-});
+
+  it("keeps all web production sources free of legacy credentials and role login copy", () => {
+    const modules = import.meta.glob("../**/*.{ts,tsx}", {
+      eager: true,
+      import: "default",
+      query: "?raw",
+    }) as Record<string, string>;
+    const productionSources = Object.entries(modules)
+      .filter(([file]) => !file.includes(".test."))
+      .map(([, source]) => source)
+      .join("\n");
+
+    expect(productionSources).not.toContain("changyi-live-credential");
+    expect(productionSources).not.toMatch(/localStorage\.setItem\s*\([^)]*(credential|password)/is);
+    expect(productionSources).not.toMatch(/管理员登录|>\s*(内部员工|临时用户)\s*<\/button>/);
+  });});
