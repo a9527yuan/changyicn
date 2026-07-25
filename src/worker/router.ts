@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { buildScenePlan, safeGroupName } from "../shared/naming";
 import type { ImageJobInput, ImageJobOutput, ImageRatio, TaskKind } from "../shared/contracts";
+import { clearSessionCookie, createSession, passwordMatches, readSession, revokeSession, sessionCookie } from "./auth-session";
 
 export type Env = {
   DB: D1Database;
@@ -42,6 +43,15 @@ export function createApp() {
 
   const requireOwner = (c: { req: { header(name: string): string | undefined }; env: Env }) => c.req.header("Authorization") === `Bearer ${c.env.OWNER_KEY}`;
   const authenticate = async (c: any) => {
+    try {
+      const session = await readSession(c.env.DB, c.req.header("Cookie"));
+      if (session) {
+        c.set("owner", session.ownerId); c.set("actorKind", "admin"); c.set("accessCodeId", null); c.set("isAdmin", true);
+        return null;
+      }
+    } catch {
+      // Session storage failures must not disable the legacy header authentication paths.
+    }
     if (requireOwner(c)) {
       c.set("owner", "owner"); c.set("actorKind", "admin"); c.set("accessCodeId", null); c.set("isAdmin", true);
       return null;
@@ -228,6 +238,30 @@ export function createApp() {
       return c.json({ id, status: "active", quotaUsed: 0, expiresAt });
     }
     return c.json({ error: "unknown-action" }, 404);
+  });
+
+  app.post("/api/auth/login", async (c) => {
+    let body: unknown = null;
+    try { body = await c.req.json(); } catch { /* Invalid input is handled as an authentication failure. */ }
+    const candidate = body && typeof body === "object" && !Array.isArray(body) && typeof (body as { password?: unknown }).password === "string"
+      ? (body as { password: string }).password
+      : "";
+    const expected = typeof c.env.OWNER_KEY === "string" ? c.env.OWNER_KEY : "";
+    if (!expected || !(await passwordMatches(candidate, expected))) return unauthorized();
+    const session = await createSession(c.env.DB, "owner");
+    c.header("Set-Cookie", sessionCookie(session.token));
+    return c.json({ kind: "admin", permissions: ["batch", "free", "results"] });
+  });
+
+  app.get("/api/auth/me", async (c) => {
+    const denied = await authenticate(c); if (denied) return denied;
+    return c.json({ kind: c.get("actorKind"), permissions: ["batch", "free", "results"] });
+  });
+
+  app.post("/api/auth/logout", async (c) => {
+    await revokeSession(c.env.DB, c.req.header("Cookie"));
+    c.header("Set-Cookie", clearSessionCookie());
+    return c.json({ ok: true });
   });
 
   app.get("/api/session", async (c) => {

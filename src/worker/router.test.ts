@@ -118,4 +118,195 @@ describe("worker access boundaries", () => {
     const credentialInsert = statements.find(({ sql }) => sql.startsWith("INSERT INTO staff_credentials"));
     expect(credentialInsert?.args).not.toContain(body.code);
     expect(String(credentialInsert?.args[1])).toMatch(/^[a-f0-9]{64}$/);
-  });});
+  });
+});
+
+type StoredAuthSession = {
+  id: string;
+  token_hash: string;
+  owner_id: string;
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
+  last_seen_at: string;
+};
+
+const digest = async (value: string) => [...new Uint8Array(
+  await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)),
+)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+class AuthSessionDb {
+  sessions = new Map<string, StoredAuthSession>();
+
+  prepare(sql: string) {
+    const statement = {
+      args: [] as unknown[],
+      bind(...args: unknown[]) {
+        this.args = args;
+        return this;
+      },
+      first: async () => {
+        if (!sql.includes("FROM auth_sessions")) return null;
+        const [tokenHash, now] = statement.args.map(String);
+        const session = this.sessions.get(tokenHash);
+        if (!session || session.revoked_at || session.expires_at <= now) return null;
+        return { owner_id: session.owner_id, expires_at: session.expires_at };
+      },
+      run: async () => {
+        if (sql.startsWith("INSERT INTO auth_sessions")) {
+          const [id, tokenHash, ownerId, expiresAt, createdAt, lastSeenAt] = statement.args.map(String);
+          this.sessions.set(tokenHash, {
+            id,
+            token_hash: tokenHash,
+            owner_id: ownerId,
+            expires_at: expiresAt,
+            revoked_at: null,
+            created_at: createdAt,
+            last_seen_at: lastSeenAt,
+          });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("UPDATE auth_sessions SET revoked_at")) {
+          const [revokedAt, tokenHash] = statement.args.map(String);
+          const session = this.sessions.get(tokenHash);
+          if (session) session.revoked_at = revokedAt;
+          return { meta: { changes: session ? 1 : 0 } };
+        }
+        if (sql.startsWith("UPDATE auth_sessions SET last_seen_at")) {
+          const [lastSeenAt, tokenHash] = statement.args.map(String);
+          const session = this.sessions.get(tokenHash);
+          if (session) session.last_seen_at = lastSeenAt;
+          return { meta: { changes: session ? 1 : 0 } };
+        }
+        return { meta: { changes: 0 } };
+      },
+    };
+    return statement;
+  }
+
+  async seed(token: string, values: Partial<StoredAuthSession> = {}) {
+    const tokenHash = await digest(token);
+    this.sessions.set(tokenHash, {
+      id: crypto.randomUUID(),
+      token_hash: tokenHash,
+      owner_id: "owner",
+      expires_at: "2099-01-01T00:00:00.000Z",
+      revoked_at: null,
+      created_at: "2026-01-01T00:00:00.000Z",
+      last_seen_at: "2026-01-01T00:00:00.000Z",
+      ...values,
+    });
+  }
+}
+
+describe("unified web sessions", () => {
+  const configuredSecret = ["fixture", "owner", "secret"].join(":");
+  const setup = () => {
+    const DB = new AuthSessionDb();
+    const sessionEnv = { OWNER_KEY: configuredSecret, BRIDGE_KEY: "bridge", DB } as never;
+    return { app: createApp(), DB, env: sessionEnv };
+  };
+  const login = (context: ReturnType<typeof setup>) => context.app.request("/api/auth/login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ password: configuredSecret }),
+  }, context.env);
+
+  it("sets a secure HttpOnly cookie without returning the password or token", async () => {
+    const context = setup();
+    const response = await login(context);
+
+    expect(response.status).toBe(200);
+    const setCookie = response.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("changyi_session=");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("Secure");
+    expect(setCookie).toContain("SameSite=Lax");
+    const text = await response.text();
+    expect(text).not.toContain(configuredSecret);
+    expect(text.toLowerCase()).not.toContain("token");
+    expect(context.DB.sessions.size).toBe(1);
+  });
+
+  it("reports the authenticated administrator through the session cookie", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/auth/me", { headers: { Cookie: cookie } }, context.env);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      kind: "admin",
+      permissions: ["batch", "free", "results"],
+    });
+  });
+
+  it("rejects incorrect or missing passwords without creating sessions", async () => {
+    const context = setup();
+    const incorrect = await context.app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: `${configuredSecret}:incorrect` }),
+    }, context.env);
+    const missing = await context.app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    }, context.env);
+
+    expect(incorrect.status).toBe(401);
+    expect(missing.status).toBe(401);
+    expect(incorrect.headers.get("set-cookie")).toBeNull();
+    expect(missing.headers.get("set-cookie")).toBeNull();
+    expect(context.DB.sessions.size).toBe(0);
+  });
+
+  it("revokes the database session and clears the cookie on logout", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const loggedOut = await context.app.request("/api/auth/logout", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    }, context.env);
+    const afterLogout = await context.app.request("/api/auth/me", {
+      headers: { Cookie: cookie },
+    }, context.env);
+
+    expect(loggedOut.status).toBe(200);
+    expect(loggedOut.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect([...context.DB.sessions.values()][0]?.revoked_at).not.toBeNull();
+    expect(afterLogout.status).toBe(401);
+  });
+
+  it("rejects expired and revoked session cookies", async () => {
+    const context = setup();
+    const expiredToken = "e".repeat(43);
+    const revokedToken = "r".repeat(43);
+    await context.DB.seed(expiredToken, { expires_at: "2000-01-01T00:00:00.000Z" });
+    await context.DB.seed(revokedToken, { revoked_at: "2026-01-01T00:00:00.000Z" });
+
+    const expired = await context.app.request("/api/auth/me", {
+      headers: { Cookie: `changyi_session=${expiredToken}` },
+    }, context.env);
+    const revoked = await context.app.request("/api/auth/me", {
+      headers: { Cookie: `changyi_session=${revokedToken}` },
+    }, context.env);
+
+    expect(expired.status).toBe(401);
+    expect(revoked.status).toBe(401);
+  });
+
+  it("uses the cookie on an existing protected endpoint", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/session", { headers: { Cookie: cookie } }, context.env);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ kind: "admin", ownerId: "owner" });
+  });
+});
