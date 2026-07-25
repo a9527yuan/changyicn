@@ -96,6 +96,57 @@ function globalHashConflicts(draft: WashDraft): string[] {
   return [...byHash.values()].filter((owners) => owners.length > 1).map((owners) => owners.join(" 与 "));
 }
 
+type InFlightExecution = { generation: number; controller: AbortController };
+
+function invalidContract(detail: string): Error {
+  return new Error(`服务器返回的上传契约无效：${detail}`);
+}
+
+function applyCreatedContract(draft: WashDraft, created: CreatedBatchJob, expectedJobId?: string): WashDraft {
+  if (typeof created.id !== "string" || !created.id.trim()) throw invalidContract("任务 ID 缺失");
+  if (expectedJobId && created.id !== expectedJobId) throw invalidContract("任务 ID 与已恢复草稿不一致");
+
+  const selectedScenes = draft.scenes.filter((asset) => asset.selected !== false);
+  if (!Array.isArray(created.scenes) || !Array.isArray(created.references)) throw invalidContract("资源清单缺失");
+  if (created.sceneCount !== selectedScenes.length || created.scenes.length !== selectedScenes.length) {
+    throw invalidContract("场景数量不完整");
+  }
+  if (created.references.length !== draft.supports.length) throw invalidContract("结构参考数量不完整");
+
+  const sceneIds = new Map<number, string>();
+  for (const scene of created.scenes) {
+    if (typeof scene.id !== "string" || !scene.id.trim()) throw invalidContract("场景 ID 缺失");
+    if (!Number.isInteger(scene.position) || scene.position < 0 || scene.position >= selectedScenes.length || sceneIds.has(scene.position)) {
+      throw invalidContract("场景 position 缺失、重复或越界");
+    }
+    if (scene.sourceName !== selectedScenes[scene.position]?.name) throw invalidContract("场景文件名与 position 不匹配");
+    sceneIds.set(scene.position, scene.id);
+  }
+
+  const supportIds = new Map<number, string>();
+  for (const reference of created.references) {
+    if (typeof reference.id !== "string" || !reference.id.trim()) throw invalidContract("结构参考 ID 缺失");
+    if (!Number.isInteger(reference.position) || reference.position < 0 || reference.position >= draft.supports.length || supportIds.has(reference.position)) {
+      throw invalidContract("结构参考 position 缺失、重复或越界");
+    }
+    if (reference.originalName !== draft.supports[reference.position]?.name) throw invalidContract("结构参考文件名与 position 不匹配");
+    supportIds.set(reference.position, reference.id);
+  }
+
+  let selectedPosition = 0;
+  return {
+    ...draft,
+    jobId: created.id,
+    product: draft.product ? { ...draft.product, remoteId: "main" } : null,
+    supports: draft.supports.map((asset, position) => ({ ...asset, remoteId: supportIds.get(position)! })),
+    scenes: draft.scenes.map((asset) => {
+      if (asset.selected === false) return asset;
+      const remoteId = sceneIds.get(selectedPosition)!;
+      selectedPosition += 1;
+      return { ...asset, remoteId };
+    }),
+  };
+}
 function FileThumb({ asset }: { asset: DraftImageAsset }) {
   const [source, setSource] = useState("");
   useEffect(() => {
@@ -122,9 +173,13 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
   const [notices, setNotices] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
-  const controllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef<InFlightExecution | null>(null);
+  const nextGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
+  const selectionTokensRef = useRef({ product: 0, supports: 0, scenes: 0 });
 
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
     void (async () => {
       await store.cleanup();
@@ -136,10 +191,17 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       }
       if (active) setReady(true);
     })();
-    return () => { active = false; controllerRef.current?.abort(); };
+    return () => {
+      active = false;
+      mountedRef.current = false;
+      inFlightRef.current?.controller.abort();
+    };
   }, [store]);
 
-  const commit = async (next: WashDraft) => {
+  const isCurrentExecution = (execution: InFlightExecution) => mountedRef.current && inFlightRef.current === execution;
+
+  const commit = async (next: WashDraft, execution?: InFlightExecution) => {
+    if (execution && !isCurrentExecution(execution)) return draftRef.current;
     const saved = { ...next, updatedAt: Date.now() };
     draftRef.current = saved;
     setDraft(saved);
@@ -179,45 +241,68 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
   };
 
   const chooseProduct = async (files: FileList | null) => {
+    const token = selectionTokensRef.current.product + 1;
+    selectionTokensRef.current.product = token;
     if (!files?.length || draftRef.current.jobId) return;
     setNotices([]);
     try {
       const product = await toAsset(files[0]);
-      const support = draftRef.current.supports.find((asset) => asset.hash === product.hash);
-      const scene = draftRef.current.scenes.find((asset) => asset.hash === product.hash);
+      if (selectionTokensRef.current.product !== token) return;
+      const latest = draftRef.current;
+      if (latest.jobId) return;
+      const support = latest.supports.find((asset) => asset.hash === product.hash);
+      const scene = latest.scenes.find((asset) => asset.hash === product.hash);
       if (support || scene) {
         setNotices([`${product.name}：与已选${support ? "结构参考图" : "场景图片"}重复`]);
         return;
       }
       edit((current) => ({ ...current, product, confirmed: false, submitKey: freshSubmitKey() }));
-    } catch (error) { setNotices([messageOf(error)]); }
+    } catch (error) {
+      if (selectionTokensRef.current.product === token && !draftRef.current.jobId) setNotices([messageOf(error)]);
+    }
   };
 
   const chooseMany = async (kind: "supports" | "scenes", files: FileList | null) => {
+    const token = selectionTokensRef.current[kind] + 1;
+    selectionTokensRef.current[kind] = token;
     if (!files || draftRef.current.jobId) return;
     const max = kind === "supports" ? 4 : 100;
     const incoming = Array.from(files).slice(0, max);
-    const next: DraftImageAsset[] = [];
+    const candidates: DraftImageAsset[] = [];
     const messages: string[] = files.length > max ? [`${kind === "supports" ? "结构参考图最多 4 张" : "场景图片最多 100 张"}`] : [];
     const incomingHashes = new Set<string>();
-    const current = draftRef.current;
-    const otherCollection = kind === "supports" ? current.scenes : current.supports;
-    const otherLabel = kind === "supports" ? "场景图片" : "结构参考图";
     for (const file of incoming) {
       try {
         const asset = await toAsset(file, kind === "scenes" ? true : undefined);
-        if (asset.hash === current.product?.hash) { messages.push(`${file.name}：主产品不能同时作为场景或结构参考`); continue; }
-        if (otherCollection.some((existing) => existing.hash === asset.hash)) { messages.push(`${file.name}：已与${otherLabel}重复`); continue; }
+        if (selectionTokensRef.current[kind] !== token || draftRef.current.jobId) return;
         if (incomingHashes.has(asset.hash)) { messages.push(`${file.name}：已跳过重复图片`); continue; }
         incomingHashes.add(asset.hash);
-        next.push(asset);
-      } catch (error) { messages.push(messageOf(error)); }
+        candidates.push(asset);
+      } catch (error) {
+        if (selectionTokensRef.current[kind] !== token || draftRef.current.jobId) return;
+        messages.push(messageOf(error));
+      }
     }
+    if (selectionTokensRef.current[kind] !== token) return;
+    const latest = draftRef.current;
+    if (latest.jobId) return;
+    const otherCollection = kind === "supports" ? latest.scenes : latest.supports;
+    const otherLabel = kind === "supports" ? "场景图片" : "结构参考图";
+    const next = candidates.filter((asset) => {
+      if (asset.hash === latest.product?.hash) {
+        messages.push(`${asset.name}：主产品不能同时作为场景或结构参考`);
+        return false;
+      }
+      if (otherCollection.some((existing) => existing.hash === asset.hash)) {
+        messages.push(`${asset.name}：已与${otherLabel}重复`);
+        return false;
+      }
+      return true;
+    });
     if (kind === "scenes") next.sort((a, b) => naturalCompare(a.name, b.name));
     setNotices(messages);
-    edit((existing) => ({ ...existing, [kind]: next, confirmed: false, submitKey: freshSubmitKey() }));
+    edit((current) => ({ ...current, [kind]: next, confirmed: false, submitKey: freshSubmitKey() }));
   };
-
   const moveScene = (index: number, direction: -1 | 1) => edit((current) => {
     const next = [...current.scenes];
     const target = index + direction;
@@ -246,31 +331,36 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     setStatus("本地预检完成，尚未创建服务器任务");
   };
 
-  const patchAsset = async (kind: AssetKind, localId: string, patch: Partial<DraftImageAsset>) => {
+  const patchAsset = async (kind: AssetKind, localId: string, patch: Partial<DraftImageAsset>, execution: InFlightExecution) => {
+    if (!isCurrentExecution(execution)) return;
     const current = draftRef.current;
     const next = kind === "product"
       ? { ...current, product: current.product?.localId === localId ? { ...current.product, ...patch } : current.product }
       : { ...current, [kind]: current[kind].map((asset) => asset.localId === localId ? { ...asset, ...patch } : asset) };
-    await commit(next);
+    await commit(next, execution);
   };
 
-  const uploadAsset = async (kind: AssetKind, asset: DraftImageAsset, jobId: string, signal: AbortSignal) => {
-    if (asset.uploadStatus === "uploaded") return;
-    await patchAsset(kind, asset.localId, { uploadStatus: "uploading", uploadError: undefined });
+  const uploadAsset = async (kind: AssetKind, asset: DraftImageAsset, jobId: string, execution: InFlightExecution) => {
+    if (!isCurrentExecution(execution) || asset.uploadStatus === "uploaded") return;
+    if (kind !== "product" && !asset.remoteId?.trim()) throw invalidContract(`${asset.name} 缺少远程资源 ID`);
+    await patchAsset(kind, asset.localId, { uploadStatus: "uploading", uploadError: undefined }, execution);
+    if (!isCurrentExecution(execution)) return;
     try {
-      if (kind === "product") await api.uploadBatchMain(jobId, asset.blob, signal);
-      else if (kind === "supports") await api.uploadBatchSupport(jobId, asset.remoteId!, asset.blob, signal);
-      else await api.uploadBatchScene(jobId, asset.remoteId!, asset.blob, signal);
-      await patchAsset(kind, asset.localId, { uploadStatus: "uploaded", uploadError: undefined });
+      if (kind === "product") await api.uploadBatchMain(jobId, asset.blob, execution.controller.signal);
+      else if (kind === "supports") await api.uploadBatchSupport(jobId, asset.remoteId!, asset.blob, execution.controller.signal);
+      else await api.uploadBatchScene(jobId, asset.remoteId!, asset.blob, execution.controller.signal);
+      await patchAsset(kind, asset.localId, { uploadStatus: "uploaded", uploadError: undefined }, execution);
     } catch (error) {
-      await patchAsset(kind, asset.localId, { uploadStatus: "failed", uploadError: messageOf(error) });
+      if (isCurrentExecution(execution)) await patchAsset(kind, asset.localId, { uploadStatus: "failed", uploadError: messageOf(error) }, execution);
       throw error;
     }
   };
 
   const clearBatch = async () => {
-    if (busy) return;
-    controllerRef.current?.abort();
+    if (busy || inFlightRef.current) return;
+    selectionTokensRef.current.product += 1;
+    selectionTokensRef.current.supports += 1;
+    selectionTokensRef.current.scenes += 1;
     const next = emptyDraft();
     dirtyRef.current = true;
     draftRef.current = next;
@@ -281,75 +371,89 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     await store.clear();
   };
 
+  const createInput = (current: WashDraft): CreateBatchJobInput => ({
+    scenes: current.scenes.filter((asset) => asset.selected !== false).map((asset) => asset.name),
+    keepReplacement: true,
+    submitKey: current.submitKey,
+    displayName: current.displayName.trim(),
+    customInstructions: current.customInstructions.trim(),
+    supportReferences: current.supports.map((asset) => asset.name),
+    conflictStrategy: "resume",
+  });
+
   const execute = async () => {
-    if (hashConflicts.length > 0) {
+    if (inFlightRef.current) return;
+    const startingDraft = draftRef.current;
+    const currentConflicts = globalHashConflicts(startingDraft);
+    if (currentConflicts.length > 0) {
       setNotices(["草稿存在重复图片，必须清空本批后重新创建任务"]);
       setStatus("已阻止冲突草稿继续提交");
       return;
     }
-    if (busy || !draftRef.current.product) return;
+    if (!startingDraft.product) return;
+
+    const execution: InFlightExecution = {
+      generation: nextGenerationRef.current + 1,
+      controller: new AbortController(),
+    };
+    nextGenerationRef.current = execution.generation;
+    inFlightRef.current = execution;
     setBusy(true);
     setNotices([]);
-    const controller = new AbortController();
-    controllerRef.current?.abort();
-    controllerRef.current = controller;
+    const setCurrentStatus = (next: string) => { if (isCurrentExecution(execution)) setStatus(next); };
     try {
       let current = draftRef.current;
       let jobId = current.jobId;
-      if (!jobId) {
-        setStatus("正在创建任务草稿…");
-        const selected = current.scenes.filter((asset) => asset.selected !== false);
-        const created = await api.createBatchJob({
-          scenes: selected.map((asset) => asset.name),
-          keepReplacement: true,
-          submitKey: current.submitKey,
-          displayName: current.displayName.trim(),
-          customInstructions: current.customInstructions.trim(),
-          supportReferences: current.supports.map((asset) => asset.name),
-          conflictStrategy: "resume",
-        }, controller.signal);
-        const sceneIds = new Map(created.scenes.map((scene) => [scene.sourceName, scene.id]));
-        current = {
-          ...current,
-          jobId: created.id,
-          product: current.product ? { ...current.product, remoteId: "main" } : null,
-          supports: current.supports.map((asset, index) => ({ ...asset, remoteId: created.references[index]?.id })),
-          scenes: current.scenes.map((asset) => asset.selected === false ? asset : { ...asset, remoteId: sceneIds.get(asset.name) }),
-        };
-        await commit(current);
-        jobId = created.id;
+      const selected = current.scenes.filter((asset) => asset.selected !== false);
+      const needsRemoteContract = current.supports.some((asset) => !asset.remoteId?.trim()) || selected.some((asset) => !asset.remoteId?.trim());
+      if (!jobId || needsRemoteContract) {
+        setCurrentStatus(jobId ? "正在恢复上传契约…" : "正在创建任务草稿…");
+        const created = await api.createBatchJob(createInput(current), execution.controller.signal);
+        if (!isCurrentExecution(execution)) return;
+        current = applyCreatedContract(current, created, jobId);
+        await commit(current, execution);
+        if (!isCurrentExecution(execution)) return;
+        jobId = current.jobId;
       }
       if (!jobId) throw new Error("服务器未返回任务 ID");
       current = draftRef.current;
       const product = current.product;
       if (!product) throw new Error("主产品草稿已丢失，请重新选择");
-      if (!product.remoteId) await patchAsset("product", product.localId, { remoteId: "main" });
-      setStatus("正在上传主产品…");
-      await uploadAsset("product", draftRef.current.product!, jobId, controller.signal);
-      setStatus("正在上传结构参考图…");
-      await runWithLimit(draftRef.current.supports.filter((asset) => asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("supports", asset, jobId!, controller.signal));
-      setStatus("正在上传场景图…");
-      await runWithLimit(draftRef.current.scenes.filter((asset) => asset.selected !== false && asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("scenes", asset, jobId!, controller.signal));
-      setStatus("正在确认任务…");
-      await api.confirmBatchJob(jobId, controller.signal);
-      await commit({ ...draftRef.current, confirmed: true });
-      setStatus("任务已提交，正在前往任务中心");
+      if (!product.remoteId) await patchAsset("product", product.localId, { remoteId: "main" }, execution);
+      if (!isCurrentExecution(execution)) return;
+      setCurrentStatus("正在上传主产品…");
+      await uploadAsset("product", draftRef.current.product!, jobId, execution);
+      if (!isCurrentExecution(execution)) return;
+      setCurrentStatus("正在上传结构参考图…");
+      await runWithLimit(draftRef.current.supports.filter((asset) => asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("supports", asset, jobId!, execution));
+      if (!isCurrentExecution(execution)) return;
+      setCurrentStatus("正在上传场景图…");
+      await runWithLimit(draftRef.current.scenes.filter((asset) => asset.selected !== false && asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("scenes", asset, jobId!, execution));
+      if (!isCurrentExecution(execution)) return;
+      setCurrentStatus("正在确认任务…");
+      await api.confirmBatchJob(jobId, execution.controller.signal);
+      if (!isCurrentExecution(execution)) return;
+      await commit({ ...draftRef.current, confirmed: true }, execution);
+      if (!isCurrentExecution(execution)) return;
+      setCurrentStatus("任务已提交，正在前往任务中心");
       onOpenTask?.(jobId);
     } catch (error) {
-      if (!controller.signal.aborted) {
+      if (isCurrentExecution(execution) && !execution.controller.signal.aborted) {
         setNotices([messageOf(error)]);
         setStatus("上传未完成，已保存进度；可仅重试缺失文件");
       }
     } finally {
-      setBusy(false);
+      if (inFlightRef.current === execution) {
+        inFlightRef.current = null;
+        if (mountedRef.current) setBusy(false);
+      }
     }
   };
-
   return <div className="wash-studio page-stack">
     <header className="page-heading wash-heading"><p className="eyebrow">SCENE BATCH</p><h1>批量洗图</h1><p>文件只从浏览器选择，不复制、不移动、不修改原文件。网页不能指定任意 Windows 输出目录；完成结果仍保存到服务器结果库。</p></header>
     {store.kind === "memory" ? <p className="wash-warning" role="status">当前浏览器无法使用持久草稿，刷新后可能需要重新选择文件。</p> : <p className="wash-local-note">草稿仅保存在本机浏览器，24 小时后自动清理。</p>}
     {notices.length ? <div className="wash-notices" role="alert">{notices.map((notice, index) => <p key={`${notice}-${index}`}>{notice}</p>)}</div> : null}
-    {contractLocked ? <div className="wash-warning wash-lock-notice"><p>任务已创建，继续上传缺失文件；如需修改请清空本批新建任务</p><button type="button" disabled={busy} onClick={() => void clearBatch()}>清空本批新建任务</button></div> : null}
+    {contractLocked ? <div className="wash-warning wash-lock-notice"><p>任务已创建，继续上传缺失文件；如需修改请清空本批新建任务</p><button type="button" disabled={busy || !!inFlightRef.current} onClick={() => void clearBatch()}>清空本批新建任务</button></div> : null}
 
     <section className="wash-panel wash-inputs">
       <header><span>01</span><div><h2>产品与规则</h2><p>所有图片支持 PNG/JPG/JPEG/WEBP，单张不超过 25 MiB。</p></div></header>

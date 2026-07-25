@@ -35,6 +35,49 @@ const makeDraft = (updatedAt: number): WashDraft => ({
   }],
 });
 
+function fakeIndexedDb() {
+  let persisted: WashDraft | undefined;
+  let failTransactions = false;
+  const database = {
+    objectStoreNames: { contains: () => true },
+    createObjectStore: vi.fn(),
+    close: vi.fn(),
+    transaction: vi.fn(() => {
+      if (failTransactions) throw new Error("temporary transaction failure");
+      const transaction = {
+        error: null,
+        oncomplete: null as (() => void) | null,
+        onabort: null as (() => void) | null,
+        onerror: null as (() => void) | null,
+        objectStore: () => ({
+          put: (draft: WashDraft) => { persisted = draft; return {} as IDBRequest<IDBValidKey>; },
+          delete: () => { persisted = undefined; return {} as IDBRequest<undefined>; },
+          get: () => {
+            const request = { result: persisted, error: null, onsuccess: null as (() => void) | null, onerror: null as (() => void) | null };
+            queueMicrotask(() => request.onsuccess?.());
+            return request as unknown as IDBRequest<WashDraft | undefined>;
+          },
+        }),
+      };
+      setTimeout(() => transaction.oncomplete?.(), 0);
+      return transaction as unknown as IDBTransaction;
+    }),
+  } as unknown as IDBDatabase;
+  const factory = {
+    open: vi.fn(() => {
+      const request = { result: database, error: null, onsuccess: null as (() => void) | null, onerror: null as (() => void) | null, onblocked: null as (() => void) | null, onupgradeneeded: null as (() => void) | null };
+      queueMicrotask(() => request.onsuccess?.());
+      return request as unknown as IDBOpenDBRequest;
+    }),
+    deleteDatabase: vi.fn(() => {
+      persisted = undefined;
+      const request = { result: undefined, error: null, onsuccess: null as (() => void) | null, onerror: null as (() => void) | null, onblocked: null as (() => void) | null };
+      queueMicrotask(() => request.onsuccess?.());
+      return request as unknown as IDBOpenDBRequest;
+    }),
+  } as unknown as IDBFactory;
+  return { factory, database, setFailTransactions: (next: boolean) => { failTransactions = next; } };
+}
 describe("wash draft store", () => {
   beforeEach(() => {
     delete (globalThis as { indexedDB?: IDBFactory }).indexedDB;
@@ -81,4 +124,23 @@ describe("wash draft store", () => {
     expect(await store.load()).toBeNull();
     expect(DRAFT_TTL_MS).toBe(24 * 60 * 60 * 1000);
   });
-});
+  it("clears persistent IndexedDB after a temporary failure switched the store to memory", async () => {
+    const fake = fakeIndexedDb();
+    const now = Date.UTC(2026, 6, 25);
+    const store = createDraftStore({ indexedDB: fake.factory, now: () => now });
+    const stale = makeDraft(now);
+    stale.jobId = "stale-job";
+    await store.save(stale);
+
+    fake.setFailTransactions(true);
+    const memoryOnly = makeDraft(now);
+    memoryOnly.jobId = "memory-job";
+    await store.save(memoryOnly);
+    expect(store.kind).toBe("memory");
+
+    fake.setFailTransactions(false);
+    await store.clear();
+    const reloaded = createDraftStore({ indexedDB: fake.factory, now: () => now });
+    expect(await reloaded.load()).toBeNull();
+    expect(fake.database.close).toHaveBeenCalled();
+  });});

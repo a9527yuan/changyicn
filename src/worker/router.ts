@@ -630,8 +630,17 @@ export function createApp() {
       : Promise.resolve(null);
     const existingJob = await findExistingJob();
     const existingResponse = async (job: { id: string; status: string }) => {
-      const refs = await c.env.DB.prepare("SELECT id,position,original_name FROM job_support_references WHERE job_id=? ORDER BY position").bind(job.id).all<{ id: string; position: number; original_name: string }>();
-      return c.json({ id: job.id, status: job.status, references: refs.results.map((ref) => ({ id: ref.id, position: Number(ref.position), originalName: ref.original_name })) });
+      const [refs, existingScenes] = await Promise.all([
+        c.env.DB.prepare("SELECT id,position,original_name FROM job_support_references WHERE job_id=? ORDER BY position").bind(job.id).all<{ id: string; position: number; original_name: string }>(),
+        c.env.DB.prepare("SELECT id,position,source_name FROM scenes WHERE job_id=? ORDER BY position").bind(job.id).all<ExistingScene>(),
+      ]);
+      return c.json({
+        id: job.id,
+        status: job.status,
+        sceneCount: existingScenes.results.length,
+        scenes: existingScenes.results.map((scene) => ({ id: scene.id, position: Number(scene.position), sourceName: scene.source_name })),
+        references: refs.results.map((ref) => ({ id: ref.id, position: Number(ref.position), originalName: ref.original_name })),
+      });
     };
     const ensureExistingJob = async (job: ExistingBatchJob, desired: CreateBatchJobInput): Promise<"complete" | "conflict"> => {
       const desiredCustom = desired.customInstructions ?? "";
@@ -705,7 +714,7 @@ export function createApp() {
     }
 
     const keepReplacementValue = input ? 1 : raw.keepReplacement === true ? 1 : 0;
-    const createdScenes: Array<{ id: string; sourceName: string }> = [];
+    const createdScenes: Array<{ id: string; position: number; sourceName: string }> = [];
     const references = (input?.supportReferences ?? []).map((originalName, position) => ({ id: crypto.randomUUID(), position, originalName }));
     const metadata: D1PreparedStatement[] = [
       accessCodeId
@@ -724,7 +733,7 @@ export function createApp() {
         scenes.slice(offset, offset + 20).forEach((sourceName, chunkIndex) => {
           const position = offset + chunkIndex;
           const sceneId = crypto.randomUUID();
-          createdScenes.push({ id: sceneId, sourceName: sourceName as string });
+          createdScenes.push({ id: sceneId, position, sourceName: sourceName as string });
           statements.push(c.env.DB.prepare("INSERT INTO scenes(id,job_id,position,source_name,group_name) VALUES(?,?,?,?,?)").bind(sceneId, id, position, sourceName, safeGroupName(sourceName as string)));
           buildScenePlan(sourceName as string, true).forEach((step, stepIndex) => statements.push(c.env.DB.prepare("INSERT INTO steps(id,job_id,scene_id,step_index,kind,output_name) VALUES(?,?,?,?,?,?)").bind(crypto.randomUUID(), id, sceneId, stepIndex, step.kind, step.outputName)));
         });

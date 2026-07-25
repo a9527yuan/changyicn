@@ -56,6 +56,6 @@ export type CreatedBatchJob = {
   id: string;
   status: "draft";
   sceneCount: number;
-  scenes: Array<{ id: string; sourceName: string }>;
+  scenes: Array<{ id: string; position: number; sourceName: string }>;
   references: Array<{ id: string; position: number; originalName: string }>;
 };

@@ -28,7 +28,7 @@ function apiMock() {
   return {
     createBatchJob: vi.fn(async (_input: CreateBatchJobInput, _signal?: AbortSignal) => ({
       id: "job-1", status: "draft" as const, sceneCount: 2,
-      scenes: [{ id: "remote-2", sourceName: "2.jpg" }, { id: "remote-10", sourceName: "10.jpg" }],
+      scenes: [{ id: "remote-2", position: 0, sourceName: "2.jpg" }, { id: "remote-10", position: 1, sourceName: "10.jpg" }],
       references: [{ id: "support-1", position: 0, originalName: "structure.png" }],
     })),
     uploadBatchMain: vi.fn(async (_jobId: string, _body: Blob, _signal?: AbortSignal): Promise<void> => undefined),
@@ -36,6 +36,19 @@ function apiMock() {
     uploadBatchScene: vi.fn(async (_jobId: string, _sceneId: string, _body: Blob, _signal?: AbortSignal): Promise<void> => undefined),
     confirmBatchJob: vi.fn(async () => ({ id: "job-1", status: "queued" as const })),
   };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((nextResolve, nextReject) => { resolve = nextResolve; reject = nextReject; });
+  return { promise, resolve, reject };
+}
+
+function invokeReactClick(button: HTMLElement): Promise<void> {
+  const key = Object.keys(button).find((candidate) => candidate.startsWith("__reactProps$"));
+  const props = (button as unknown as Record<string, { onClick?: () => void | Promise<void> }>)[key!];
+  return Promise.resolve(props.onClick?.());
 }
 
 async function choose(label: string, files: File[]) {
@@ -109,7 +122,7 @@ describe("WashStudio", () => {
     api.uploadBatchScene = sceneUpload;
     api.createBatchJob.mockResolvedValue({
       id: "job-1", status: "draft", sceneCount: 4,
-      scenes: ["1.jpg", "2.jpg", "3.jpg", "4.jpg"].map((sourceName, index) => ({ id: `scene-${index}`, sourceName })),
+      scenes: ["1.jpg", "2.jpg", "3.jpg", "4.jpg"].map((sourceName, index) => ({ id: `scene-${index}`, position: index, sourceName })),
       references: ["a.png", "b.png", "c.png", "d.png"].map((originalName, position) => ({ id: `support-${position}`, originalName, position })),
     });
     render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} onOpenTask={onOpenTask} />);
@@ -174,7 +187,7 @@ describe("WashStudio", () => {
     const api = apiMock();
     api.createBatchJob.mockResolvedValue({
       id: "job-locked", status: "draft", sceneCount: 1,
-      scenes: [{ id: "scene-locked", sourceName: "1.jpg" }],
+      scenes: [{ id: "scene-locked", position: 0, sourceName: "1.jpg" }],
       references: [{ id: "support-locked", position: 0, originalName: "support.png" }],
     });
     api.uploadBatchMain.mockRejectedValueOnce(new Error("temporary upload failure"));
@@ -264,4 +277,191 @@ describe("WashStudio", () => {
     expect(api.uploadBatchSupport).not.toHaveBeenCalled();
     expect(api.uploadBatchScene).not.toHaveBeenCalled();
     expect(api.confirmBatchJob).not.toHaveBeenCalled();
-  });});
+  });
+  it("takes an atomic execute lock before awaiting and refuses clear while the generation is active", async () => {
+    const api = apiMock();
+    const upload = deferred<void>();
+    api.createBatchJob.mockResolvedValue({
+      id: "job-serial", status: "draft", sceneCount: 1,
+      scenes: [{ id: "scene-serial", position: 0, sourceName: "1.jpg" }], references: [],
+    });
+    api.uploadBatchMain.mockReturnValue(upload.promise);
+    const store = memoryStore();
+    render(<WashStudio api={api} draftStore={store} inspectImage={inspectImage} />);
+    await choose("选择主产品图片", [file("sofa.png", "product")]);
+    await choose("选择场景图片", [file("1.jpg", "scene")]);
+    fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
+    const confirm = screen.getByRole("button", { name: "确认执行" });
+
+    await act(async () => {
+      void invokeReactClick(confirm);
+      void invokeReactClick(confirm);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(api.uploadBatchMain).toHaveBeenCalledTimes(1));
+    expect(api.createBatchJob).toHaveBeenCalledTimes(1);
+    const clear = screen.getByRole("button", { name: "清空本批新建任务" });
+    expect(clear).toBeDisabled();
+    await act(async () => void invokeReactClick(clear));
+    expect(store.clear).not.toHaveBeenCalled();
+
+    upload.resolve();
+    await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledTimes(1));
+    expect(api.createBatchJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps unordered support and scene contracts strictly by explicit position", async () => {
+    const api = apiMock();
+    api.createBatchJob.mockResolvedValue({
+      id: "job-position", status: "draft", sceneCount: 2,
+      scenes: [
+        { id: "scene-second", position: 1, sourceName: "2.jpg" },
+        { id: "scene-first", position: 0, sourceName: "1.jpg" },
+      ],
+      references: [
+        { id: "support-second", position: 1, originalName: "b.png" },
+        { id: "support-first", position: 0, originalName: "a.png" },
+      ],
+    });
+    render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} />);
+    await choose("选择主产品图片", [file("sofa.png", "product")]);
+    await choose("选择结构参考图", [file("a.png", "support-a"), file("b.png", "support-b")]);
+    await choose("选择场景图片", [file("1.jpg", "scene-a"), file("2.jpg", "scene-b")]);
+    fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+    await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledTimes(1));
+
+    expect(api.uploadBatchSupport.mock.calls.map(([, id, blob]) => [id, (blob as File).name])).toEqual([
+      ["support-first", "a.png"], ["support-second", "b.png"],
+    ]);
+    expect(api.uploadBatchScene.mock.calls.map(([, id, blob]) => [id, (blob as File).name])).toEqual([
+      ["scene-first", "1.jpg"], ["scene-second", "2.jpg"],
+    ]);
+  });
+
+  it.each([
+    ["missing position", {
+      id: "job-contract", status: "draft" as const, sceneCount: 1,
+      scenes: [{ id: "scene-1", position: 0, sourceName: "1.jpg" }], references: [],
+    }],
+    ["duplicate position", {
+      id: "job-contract", status: "draft" as const, sceneCount: 1,
+      scenes: [{ id: "scene-1", position: 0, sourceName: "1.jpg" }],
+      references: [{ id: "support-a", position: 0, originalName: "a.png" }, { id: "support-b", position: 0, originalName: "b.png" }],
+    }],
+    ["wrong source name", {
+      id: "job-contract", status: "draft" as const, sceneCount: 1,
+      scenes: [{ id: "scene-1", position: 0, sourceName: "wrong.jpg" }],
+      references: [{ id: "support-a", position: 0, originalName: "a.png" }, { id: "support-b", position: 1, originalName: "b.png" }],
+    }],
+  ])("rejects %s contracts before locking or uploading and can retry the same submit key", async (_label, invalid) => {
+    const api = apiMock();
+    const valid = {
+      id: "job-contract", status: "draft" as const, sceneCount: 1,
+      scenes: [{ id: "scene-1", position: 0, sourceName: "1.jpg" }],
+      references: [{ id: "support-a", position: 0, originalName: "a.png" }, { id: "support-b", position: 1, originalName: "b.png" }],
+    };
+    api.createBatchJob.mockResolvedValueOnce(invalid).mockResolvedValueOnce(valid);
+    const store = memoryStore();
+    render(<WashStudio api={api} draftStore={store} inspectImage={inspectImage} />);
+    await choose("选择主产品图片", [file("sofa.png", "product")]);
+    await choose("选择结构参考图", [file("a.png", "a"), file("b.png", "b")]);
+    await choose("选择场景图片", [file("1.jpg", "scene")]);
+    fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+
+    expect(await screen.findByText(/服务器返回的上传契约无效/)).toBeInTheDocument();
+    expect(api.uploadBatchMain).not.toHaveBeenCalled();
+    expect(api.uploadBatchSupport).not.toHaveBeenCalled();
+    expect(api.uploadBatchScene).not.toHaveBeenCalled();
+    expect(store.save.mock.calls.every(([saved]) => !saved.jobId)).toBe(true);
+    expect(screen.queryByText(/任务已创建，继续上传缺失文件/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+    await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledWith("job-contract", expect.any(AbortSignal)));
+    expect(api.createBatchJob).toHaveBeenCalledTimes(2);
+    expect(api.createBatchJob.mock.calls[0][0].submitKey).toBe(api.createBatchJob.mock.calls[1][0].submitKey);
+  });
+
+  it("refreshes a matching remote contract before resuming a job with missing resource ids", async () => {
+    const asset = (name: string, remoteId?: string) => ({
+      localId: name, blob: file(name), name, type: file(name).type, size: file(name).size,
+      width: 800, height: 800, hash: name, selected: true, uploadStatus: "pending" as const, remoteId,
+    });
+    const restored: WashDraft = {
+      id: "active", displayName: "恢复契约", customInstructions: "", submitKey: "wash-recover", jobId: "job-existing", confirmed: false, updatedAt: Date.now(),
+      product: asset("sofa.png", "main"), supports: [asset("support.png")], scenes: [asset("1.jpg")],
+    };
+    const api = apiMock();
+    api.createBatchJob.mockResolvedValue({
+      id: "job-existing", status: "draft", sceneCount: 1,
+      scenes: [{ id: "scene-recovered", position: 0, sourceName: "1.jpg" }],
+      references: [{ id: "support-recovered", position: 0, originalName: "support.png" }],
+    });
+    const store = memoryStore(restored);
+    render(<WashStudio api={api} draftStore={store} inspectImage={inspectImage} />);
+    fireEvent.click(await screen.findByRole("button", { name: "继续上传缺失文件" }));
+    await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledTimes(1));
+
+    expect(api.createBatchJob).toHaveBeenCalledWith(expect.objectContaining({ submitKey: "wash-recover" }), expect.any(AbortSignal));
+    expect(api.uploadBatchSupport).toHaveBeenCalledWith("job-existing", "support-recovered", expect.any(Blob), expect.any(AbortSignal));
+    expect(api.uploadBatchScene).toHaveBeenCalledWith("job-existing", "scene-recovered", expect.any(Blob), expect.any(AbortSignal));
+  });
+
+  it("ignores a slow stale product selection after a newer product finishes", async () => {
+    const oldInspection = deferred<{ width: number; height: number }>();
+    const inspect = vi.fn((input: File) => input.name === "old.png" ? oldInspection.promise : Promise.resolve({ width: 800, height: 800 }));
+    render(<WashStudio api={apiMock()} draftStore={memoryStore()} inspectImage={inspect} />);
+
+    fireEvent.change(screen.getByLabelText("选择主产品图片"), { target: { files: [file("old.png", "old")] } });
+    fireEvent.change(screen.getByLabelText("选择主产品图片"), { target: { files: [file("new.png", "new")] } });
+    expect(await screen.findByText("new.png")).toBeInTheDocument();
+
+    await act(async () => { oldInspection.resolve({ width: 800, height: 800 }); await oldInspection.promise; });
+    await waitFor(() => expect(screen.queryByText("old.png")).not.toBeInTheDocument());
+    expect(screen.getByText("new.png")).toBeInTheDocument();
+  });
+
+  it("rechecks global hashes when support and scene selections finish concurrently", async () => {
+    const supportInspection = deferred<{ width: number; height: number }>();
+    const inspect = vi.fn((input: File) => input.name === "support.png" ? supportInspection.promise : Promise.resolve({ width: 800, height: 800 }));
+    render(<WashStudio api={apiMock()} draftStore={memoryStore()} inspectImage={inspect} />);
+    await choose("选择主产品图片", [file("sofa.png", "product")]);
+
+    fireEvent.change(screen.getByLabelText("选择结构参考图"), { target: { files: [file("support.png", "shared")] } });
+    fireEvent.change(screen.getByLabelText("选择场景图片"), { target: { files: [file("scene.jpg", "shared")] } });
+    expect(await screen.findByText("scene.jpg")).toBeInTheDocument();
+
+    await act(async () => { supportInspection.resolve({ width: 800, height: 800 }); await supportInspection.promise; });
+    await waitFor(() => expect(screen.queryByText("support.png")).not.toBeInTheDocument());
+    expect(screen.getByText("scene.jpg")).toBeInTheDocument();
+    expect(screen.queryByText(/草稿存在跨集合重复图片/)).not.toBeInTheDocument();
+  });
+
+  it("does not let an old async selection mutate a draft after the remote job locks", async () => {
+    const replacementInspection = deferred<{ width: number; height: number }>();
+    const inspect = vi.fn((input: File) => input.name === "replacement.png" ? replacementInspection.promise : Promise.resolve({ width: 800, height: 800 }));
+    const api = apiMock();
+    api.createBatchJob.mockResolvedValue({
+      id: "job-locked-race", status: "draft", sceneCount: 1,
+      scenes: [{ id: "scene-race", position: 0, sourceName: "1.jpg" }], references: [],
+    });
+    api.uploadBatchMain.mockRejectedValue(new Error("pause after lock"));
+    const store = memoryStore();
+    render(<WashStudio api={api} draftStore={store} inspectImage={inspect} />);
+    await choose("选择主产品图片", [file("sofa.png", "product")]);
+    await choose("选择场景图片", [file("1.jpg", "scene")]);
+
+    fireEvent.change(screen.getByLabelText("选择主产品图片"), { target: { files: [file("replacement.png", "replacement")] } });
+    fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+    expect(await screen.findByText("任务已创建，继续上传缺失文件；如需修改请清空本批新建任务")).toBeInTheDocument();
+
+    await act(async () => { replacementInspection.resolve({ width: 800, height: 800 }); await replacementInspection.promise; });
+    await waitFor(() => expect(screen.queryByText("replacement.png")).not.toBeInTheDocument());
+    expect(screen.getByText("sofa.png")).toBeInTheDocument();
+    expect(store.save.mock.calls.some(([saved]) => saved.jobId === "job-locked-race")).toBe(true);
+    expect(screen.getByRole("button", { name: "继续上传缺失文件" })).toBeInTheDocument();
+  });
+});

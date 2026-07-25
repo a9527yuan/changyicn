@@ -48,6 +48,7 @@ type StoreOptions = {
 };
 
 let memoryDraft: WashDraft | null = null;
+let persistentClearTombstone = false;
 
 function cloneAsset(asset: DraftImageAsset): DraftImageAsset {
   return { ...asset };
@@ -90,6 +91,14 @@ function openDatabase(factory: IDBFactory): Promise<IDBDatabase> {
   });
 }
 
+function deleteDatabase(factory: IDBFactory): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const request = factory.deleteDatabase(DATABASE_NAME);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error ?? new Error("IndexedDB delete failed"));
+    request.onblocked = () => reject(new Error("IndexedDB delete blocked"));
+  });
+}
 export function createDraftStore(options: StoreOptions = {}): DraftStore {
   const factory = options.indexedDB ?? globalThis.indexedDB;
   const now = options.now ?? Date.now;
@@ -116,9 +125,21 @@ export function createDraftStore(options: StoreOptions = {}): DraftStore {
     }
   };
 
+  const closeAndResetDatabase = async () => {
+    const pending = databasePromise;
+    databasePromise = null;
+    if (!pending) return;
+    try { (await pending).close(); } catch { /* best-effort stale connection reset */ }
+  };
+
   const store: DraftStore = {
     get kind() { return useMemory ? "memory" : "indexeddb"; },
     async load() {
+      if (persistentClearTombstone) {
+        if (!memoryDraft) return null;
+        if (now() - memoryDraft.updatedAt > DRAFT_TTL_MS) { memoryDraft = null; return null; }
+        return cloneDraft(memoryDraft);
+      }
       return withDatabase(async (database) => {
         const transaction = database.transaction(STORE_NAME, "readonly");
         const draft = await requestResult(transaction.objectStore(STORE_NAME).get(ACTIVE_DRAFT_ID)) as WashDraft | undefined;
@@ -143,14 +164,34 @@ export function createDraftStore(options: StoreOptions = {}): DraftStore {
         const transaction = database.transaction(STORE_NAME, "readwrite");
         transaction.objectStore(STORE_NAME).put(draft);
         await transactionDone(transaction);
+        persistentClearTombstone = false;
       }, () => { memoryDraft = cloneDraft(draft); });
     },
     async clear() {
-      await withDatabase(async (database) => {
+      memoryDraft = null;
+      persistentClearTombstone = true;
+      if (!factory) return;
+      await closeAndResetDatabase();
+      try {
+        const database = await openDatabase(factory);
+        databasePromise = Promise.resolve(database);
         const transaction = database.transaction(STORE_NAME, "readwrite");
         transaction.objectStore(STORE_NAME).delete(ACTIVE_DRAFT_ID);
         await transactionDone(transaction);
-      }, () => { memoryDraft = null; });
+        persistentClearTombstone = false;
+        useMemory = false;
+      } catch {
+        useMemory = true;
+        warnFallback();
+        await closeAndResetDatabase();
+        try {
+          await deleteDatabase(factory);
+          persistentClearTombstone = false;
+          useMemory = false;
+        } catch {
+          persistentClearTombstone = true;
+        }
+      }
     },
     async cleanup() {
       const draft = await store.load();
