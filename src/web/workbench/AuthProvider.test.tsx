@@ -1,8 +1,9 @@
 import { StrictMode } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkbenchApi } from "../lib/workbench-api";
 import { AuthProvider, useAuth } from "./AuthProvider";
+import type { Session } from "./types";
 
 const session = { kind: "admin" as const, permissions: ["batch", "free", "results"] as const };
 
@@ -21,6 +22,10 @@ function SessionProbe() {
       <button type="button" onClick={() => void auth.logout()}>退出登录</button>
     </section>
   );
+}
+function NamedSessionProbe({ name }: { name: string }) {
+  const auth = useAuth();
+  return <span>{name}：{auth.session?.kind}</span>;
 }
 
 describe("AuthProvider", () => {
@@ -138,4 +143,47 @@ describe("AuthProvider", () => {
 
     expect(await screen.findByText("会话：admin")).toBeInTheDocument();
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it("keys concurrent restoration and retry cleanup by API client", async () => {
+    const apiA = new WorkbenchApi();
+    const apiB = new WorkbenchApi();
+    let resolveA!: (value: Session) => void;
+    let resolveB!: (value: Session) => void;
+    const pendingA = new Promise<Session>((resolve) => { resolveA = resolve; });
+    const pendingB = new Promise<Session>((resolve) => { resolveB = resolve; });
+    const meA = vi.spyOn(apiA, "me").mockReturnValue(pendingA);
+    const meB = vi.spyOn(apiB, "me").mockReturnValue(pendingB);
+    const first = render(
+      <>
+        <AuthProvider api={apiA}><NamedSessionProbe name="A1" /></AuthProvider>
+        <AuthProvider api={apiA}><NamedSessionProbe name="A2" /></AuthProvider>
+        <AuthProvider api={apiB}><NamedSessionProbe name="B" /></AuthProvider>
+      </>,
+    );
+
+    expect(meA).toHaveBeenCalledTimes(1);
+    expect(meB).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveB({ kind: "staff", permissions: ["batch"] });
+      resolveA({ kind: "admin", permissions: ["batch", "free", "results"] });
+      await Promise.all([pendingA, pendingB]);
+    });
+    expect(screen.getByText("A1：admin")).toBeInTheDocument();
+    expect(screen.getByText("A2：admin")).toBeInTheDocument();
+    expect(screen.getByText("B：staff")).toBeInTheDocument();
+    first.unmount();
+
+    const retryApi = new WorkbenchApi();
+    const retryMe = vi.spyOn(retryApi, "me")
+      .mockRejectedValueOnce(new Error("temporary failure"))
+      .mockResolvedValueOnce({ kind: "customer", permissions: ["results"] });
+    const failed = render(
+      <AuthProvider api={retryApi}><NamedSessionProbe name="retry" /></AuthProvider>,
+    );
+    await screen.findByRole("heading", { name: "畅易图像工作台" });
+    failed.unmount();
+
+    render(<AuthProvider api={retryApi}><NamedSessionProbe name="retry" /></AuthProvider>);
+    expect(await screen.findByText("retry：customer")).toBeInTheDocument();
+    expect(retryMe).toHaveBeenCalledTimes(2);
   });});

@@ -2,7 +2,6 @@ import {
   createContext,
   useContext,
   useEffect,
-  useRef,
   useState,
   type FormEvent,
   type ReactNode,
@@ -16,6 +15,24 @@ type AuthValue = {
 };
 
 const AuthContext = createContext<AuthValue | null>(null);
+const sessionRestorations = new WeakMap<WorkbenchApi, Promise<Session | null>>();
+
+function restoreSession(api: WorkbenchApi): Promise<Session | null> {
+  const existing = sessionRestorations.get(api);
+  if (existing) return existing;
+
+  let request: Promise<Session | null>;
+  request = api.me()
+    .catch((error: unknown) => {
+      if (error instanceof WorkbenchApiError && error.status === 401) return null;
+      throw error;
+    })
+    .finally(() => {
+      if (sessionRestorations.get(api) === request) sessionRestorations.delete(api);
+    });
+  sessionRestorations.set(api, request);
+  return request;
+}
 
 export function AuthProvider({
   children,
@@ -27,7 +44,6 @@ export function AuthProvider({
   const [api] = useState(() => providedApi ?? new WorkbenchApi());
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
-  const restoreRequest = useRef<Promise<Session> | null>(null);
 
   useEffect(() => api.onUnauthorized(() => {
     setSession(null);
@@ -35,17 +51,14 @@ export function AuthProvider({
   }), [api]);
 
   useEffect(() => {
-    restoreRequest.current ??= api.me();
-    const request = restoreRequest.current;
+    const request = restoreSession(api);
     let active = true;
     void request
       .then((nextSession) => {
         if (active) setSession(nextSession);
       })
-      .catch((error: unknown) => {
-        if (active && !(error instanceof WorkbenchApiError && error.status === 401)) {
-          setSession(null);
-        }
+      .catch(() => {
+        if (active) setSession(null);
       })
       .finally(() => {
         if (active) setLoading(false);
