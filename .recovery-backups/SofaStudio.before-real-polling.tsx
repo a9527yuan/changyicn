@@ -1,0 +1,42 @@
+﻿import { useEffect, useMemo, useRef, useState } from "react";
+import { naturalCompare } from "../../shared/naming";
+import { PipelineApi, type CloudJob } from "../lib/api";
+import { buildPreflight, isSupportedImage } from "../lib/preflight";
+import { ResultGallery, type SofaResultGroup } from "./ResultGallery";
+
+type LocalImage = { id: string; sourcePath: string; file: File; url: string; selected: boolean };
+export type PipelineApiClient = { createJob(names: string[], keep: boolean): Promise<CloudJob>; upload(jobId: string, scope: "main" | "scene", id: string, file: Blob): Promise<void>; confirm(jobId: string): Promise<void> };
+export type PipelineApiFactory = (accessCode: string) => PipelineApiClient;
+type Props = { apiFactory?: PipelineApiFactory; resultGroups?: SofaResultGroup[]; resultsLoading?: boolean };
+const STEPS = ["替换基础图", "正面", "左前45°", "右前45°", "远景"] as const;
+
+export function SofaStudio({ apiFactory = (code) => new PipelineApi(code), resultGroups = [], resultsLoading = false }: Props) {
+  const productInput = useRef<HTMLInputElement>(null), sceneInput = useRef<HTMLInputElement>(null);
+  const productUrl = useRef<string | null>(null), sceneUrls = useRef<string[]>([]);
+  const [product, setProduct] = useState<LocalImage | null>(null), [scenes, setScenes] = useState<LocalImage[]>([]);
+  const [scanned, setScanned] = useState(false), [keepReplacement, setKeepReplacement] = useState(false);
+  const [status, setStatus] = useState("等待配置"), [accessCode, setAccessCode] = useState(""), [uploading, setUploading] = useState(false), [jobId, setJobId] = useState("");
+  const selected = useMemo(() => scenes.filter((scene) => scene.selected), [scenes]);
+  const duplicateBasenames = useMemo(() => { const seen = new Set<string>(), duplicates = new Set<string>(); selected.forEach(({ file }) => { const name = file.name.toLocaleLowerCase(); if (seen.has(name)) duplicates.add(file.name); else seen.add(name); }); return [...duplicates]; }, [selected]);
+  const preview = useMemo(() => buildPreflight(selected.map((scene) => scene.file.name)), [selected]);
+  useEffect(() => () => { if (productUrl.current) URL.revokeObjectURL(productUrl.current); sceneUrls.current.forEach((url) => URL.revokeObjectURL(url)); }, []);
+  const scan = () => { if (duplicateBasenames.length) { setScanned(false); setStatus(`存在同名场景文件：${duplicateBasenames.join("、")}，请取消重复项后再扫描`); return; } const ready = Boolean(product && selected.length); setScanned(ready); setStatus(ready ? "清单已生成，请核对后确认执行" : "还不能执行"); };
+  const confirm = async () => {
+    if (!product || !selected.length || !accessCode) { setStatus("请输入网站访问口令后再执行"); return; }
+    setUploading(true); setStatus("正在建立网站任务……");
+    try { const api = apiFactory(accessCode); const job = await api.createJob(selected.map((scene) => scene.file.name), keepReplacement); await api.upload(job.id, "main", "product", product.file); for (const [i, scene] of selected.entries()) { setStatus(`正在上传场景 ${i + 1} / ${selected.length}：${scene.file.name}`); await api.upload(job.id, "scene", job.scenes[i].id, scene.file); } await api.confirm(job.id); setJobId(job.id); setStatus("任务已提交，本地桥接将开始处理"); } catch (error) { setStatus(error instanceof Error ? error.message : "任务提交失败"); } finally { setUploading(false); }
+  };
+  const chooseProduct = (file?: File) => { if (!file) return; if (productUrl.current) URL.revokeObjectURL(productUrl.current); const url = URL.createObjectURL(file); productUrl.current = url; setProduct({ id: file.name, sourcePath: file.name, file, url, selected: true }); setScanned(false); };
+  const chooseScenes = (files: File[]) => { sceneUrls.current.forEach((url) => URL.revokeObjectURL(url)); const next = files.filter((file) => isSupportedImage(file.name)).sort((a, b) => naturalCompare(a.webkitRelativePath || a.name, b.webkitRelativePath || b.name)).map((file, index) => { const sourcePath = file.webkitRelativePath || file.name; return { id: file.webkitRelativePath || `${file.name}#${index}`, sourcePath, file, url: URL.createObjectURL(file), selected: true }; }); sceneUrls.current = next.map((scene) => scene.url); setScenes(next); setScanned(false); };
+  return <section className="sofa-studio">
+    <header className="studio-heading"><p className="kicker">一张主产品 · 一批场景 · 每组五步</p><h1>沙发场景批量工坊</h1><p>图片先在本地形成清单，确认后才会建立云端任务。</p></header>
+    <div className="studio-rail-wrap"><h2>五步处理轨道</h2><ol className="process-rail" aria-label="五步处理轨道">{STEPS.map((step, i) => <li key={step} data-status="pending"><b>{String(i).padStart(2, "0")}</b><span>{step}</span><small>待处理</small></li>)}</ol></div>
+    <div className="sofa-operations">
+      <section className="operation-region product-region" aria-label="唯一主产品"><header><span>01</span><h2>唯一主产品</h2></header><button type="button" className="drop-card product" onClick={() => productInput.current?.click()}>{product ? <><img src={product.url} alt="主产品预览" /><span>{product.file.name}</span></> : <><strong>＋</strong><span>选择主沙发图片</span><small>PNG / JPG / JPEG / WEBP</small></>}</button><input ref={productInput} hidden type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => { chooseProduct(e.target.files?.[0]); e.currentTarget.value = ""; }} />{product && <button type="button" className="text-button" onClick={() => { if (productUrl.current) URL.revokeObjectURL(productUrl.current); productUrl.current = null; if (productInput.current) productInput.current.value = ""; setProduct(null); setScanned(false); }}>清除选择</button>}<label className="field-label">场景图片文件夹</label><button type="button" className="select-row" onClick={() => sceneInput.current?.click()}><span>{scenes.length ? `已读取 ${scenes.length} 张图片` : "选择场景文件夹"}</span><b>浏览</b></button><input ref={sceneInput} hidden type="file" multiple accept="image/png,image/jpeg,image/webp" {...({ webkitdirectory: "" } as object)} onChange={(e) => { chooseScenes(Array.from(e.target.files ?? [])); e.currentTarget.value = ""; }} /><p className="privacy-note">选择与扫描只发生在本机，不会调用生图接口。</p></section>
+      <section className="operation-region scenes-region" aria-label="场景清单"><header><span>02</span><h2>场景清单</h2><div className="counts"><b>{selected.length}</b> 场景 · <b>{preview.totalCalls}</b> 调用</div></header>{!scenes.length ? <div className="empty"><span>□</span><h3>场景清单仍为空</h3><p>选择文件夹后，将按文件名自然顺序显示。</p></div> : <><div className="list-tools"><button type="button" onClick={() => { setScenes(scenes.map((s) => ({ ...s, selected: true }))); setScanned(false); }}>全选</button><button type="button" onClick={() => { setScenes(scenes.map((s) => ({ ...s, selected: false }))); setScanned(false); }}>取消全选</button><span>按文件名自然顺序</span></div><div className="scene-list">{scenes.map((scene, i) => <article key={scene.id} className={!scene.selected ? "muted" : ""}><input aria-label={`选择 ${scene.file.name}`} type="checkbox" checked={scene.selected} onChange={() => { setScenes(scenes.map((item, n) => n === i ? { ...item, selected: !item.selected } : item)); setScanned(false); }} /><img src={scene.url} alt="" loading="lazy" decoding="async" /><div><b>{scene.file.name}</b><small>{scene.sourcePath}</small><small>{(scene.file.size / 1048576).toFixed(2)} MB</small></div><span>待处理</span></article>)}</div></>}</section>
+      <section className="operation-region task-region" aria-label="任务与结果"><header><span>03</span><h2>任务与结果</h2></header><label className="field-label" htmlFor="access-code">网站访问口令</label><input id="access-code" className="access-input" type="password" value={accessCode} onChange={(e) => setAccessCode(e.target.value)} placeholder="仅本次使用" /><label className="check"><input type="checkbox" checked={keepReplacement} onChange={(e) => setKeepReplacement(e.target.checked)} /> 每组保留替换基础图（共 5 张）</label><button type="button" className="scan-button" onClick={scan}>扫描并预览</button><div className="confirmation"><div role="status" aria-live="polite" aria-atomic="true"><span className="status-dot" /><b>{status}</b>{scanned && <small>替换 {preview.replacementCalls} 次 · 多角度 {preview.angleCalls} 次 · 合计 {preview.totalCalls} 次</small>}</div><button type="button" onClick={confirm} disabled={!scanned || !product || !selected.length || duplicateBasenames.length > 0 || uploading}>{uploading ? "正在上传…" : "确认执行并上传"}</button></div>{jobId && <div className="job-banner"><b>网站任务已建立</b><span>{jobId}</span></div>}<ResultGallery groups={resultGroups} keepReplacement={keepReplacement} loading={resultsLoading} /></section>
+    </div>
+  </section>;
+}
+
+

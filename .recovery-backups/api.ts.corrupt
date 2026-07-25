@@ -1,0 +1,83 @@
+export type CloudJob = { id: string; status: string; sceneCount: number; scenes: Array<{ id: string; sourceName: string }> };
+export type ImageCloudJob = { id: string; status: string; taskType: string; references: Array<{ id: string; sourceName: string; position: number }> };
+
+export class PipelineApi {
+  constructor(private readonly ownerKey: string, private readonly base = "") {}
+
+  private headers(extra?: HeadersInit): HeadersInit {
+    return { Authorization: `Bearer ${this.ownerKey}`, ...extra };
+  }
+
+  async createJob(sceneNames: string[], keepReplacement: boolean): Promise<CloudJob> {
+    const response = await fetch(`${this.base}/api/jobs`, {
+      method: "POST",
+      headers: this.headers({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ scenes: sceneNames, keepReplacement, conflictStrategy: "resume" }),
+    });
+    if (!response.ok) throw new Error(`鍒涘缓浠诲姟澶辫触锛?{response.status}锛塦);
+    return response.json();
+  }
+
+  async loadImageModels(): Promise<string[]> {
+    const response = await fetch(`${this.base}/api/image-models`, { headers: this.headers() });
+    if (response.status === 404) return [];
+    if (!response.ok) throw new Error(`璇诲彇妯″瀷澶辫触锛?{response.status}锛塦);
+    const body = await response.json() as { models?: Array<string | { id: string }> } | string[];
+    const values = Array.isArray(body) ? body : body.models ?? [];
+    return values.map((value) => typeof value === "string" ? value : value.id).filter(Boolean);
+  }
+
+  async bridgeStatus(): Promise<{ online: boolean; models: string[] }> {
+    const response = await fetch(`${this.base}/api/bridge/status`, { headers: this.headers() });
+    if (!response.ok) throw new Error(`读取桥接状态失败（${response.status}）`);
+    return response.json();
+  }
+
+  async fetchResult(jobId: string, stepId: string): Promise<Blob> {
+    const response = await fetch(`${this.base}/api/jobs/${jobId}/results/${stepId}`, { headers: this.headers() });
+    if (response.status === 404) throw new Error("结果已过期");
+    if (!response.ok) throw new Error(`读取结果失败（${response.status}）`);
+    return response.blob();
+  }
+  async createImageJob(input: { prompt: string; model: string; ratio: string; references: string[] }): Promise<ImageCloudJob> {
+    const response = await fetch(`${this.base}/api/image-jobs`, { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body: JSON.stringify(input) });
+    if (!response.ok) throw new Error(`鍒涘缓鐢熷浘浠诲姟澶辫触锛?{response.status}锛塦);
+    const body = await response.json() as unknown;
+    if (!body || typeof body !== "object" || typeof (body as ImageCloudJob).id !== "string" || !Array.isArray((body as ImageCloudJob).references)) throw new Error("鐢熷浘浠诲姟鍝嶅簲鏍煎紡鏃犳晥");
+    return body as ImageCloudJob;
+  }
+
+  async uploadImageReference(jobId: string, referenceId: string, file: Blob): Promise<void> {
+    const response = await fetch(`${this.base}/api/image-jobs/${jobId}/references/${referenceId}`, { method: "PUT", headers: this.headers({ "Content-Type": file.type || "application/octet-stream" }), body: file });
+    if (!response.ok) throw new Error(`涓婁紶鍙傝€冨浘澶辫触锛?{response.status}锛塦);
+  }
+
+  async confirmImageJob(jobId: string): Promise<{ id: string; status: string }> {
+    const response = await fetch(`${this.base}/api/image-jobs/${jobId}/confirm`, { method: "POST", headers: this.headers() });
+    if (!response.ok) throw new Error(`纭鐢熷浘浠诲姟澶辫触锛?{response.status}锛塦);
+    return response.json();
+  }
+  async upload(jobId: string, scope: "main" | "scene", id: string, file: Blob): Promise<void> {
+    const response = await fetch(`${this.base}/api/jobs/${jobId}/assets/${scope}/${id}`, {
+      method: "PUT",
+      headers: this.headers({ "Content-Type": file.type || "application/octet-stream" }),
+      body: file,
+    });
+    if (!response.ok) throw new Error(`涓婁紶鍥剧墖澶辫触锛?{response.status}锛塦);
+  }
+
+  async confirm(jobId: string): Promise<void> {
+    const response = await fetch(`${this.base}/api/jobs/${jobId}/confirm`, { method: "POST", headers: this.headers() });
+    if (!response.ok) throw new Error(`纭浠诲姟澶辫触锛?{response.status}锛塦);
+  }
+
+  async status(jobId: string) {
+    const response = await fetch(`${this.base}/api/jobs/${jobId}`, { headers: this.headers() });
+    if (!response.ok) throw new Error(`璇诲彇浠诲姟澶辫触锛?{response.status}锛塦);
+    return response.json();
+  }
+
+  resultUrl(jobId: string, stepId: string): string {
+    return `${this.base}/api/jobs/${jobId}/results/${stepId}`;
+  }
+}

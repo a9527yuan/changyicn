@@ -1,0 +1,57 @@
+import sqlite3
+import unittest
+from pathlib import Path
+
+
+class MultiOutputMigrationTests(unittest.TestCase):
+    def test_rebuilds_broken_foreign_keys_preserves_data_and_allows_wide(self):
+        db = sqlite3.connect(":memory:")
+        db.executescript("""
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE jobs (
+          id TEXT PRIMARY KEY, status TEXT NOT NULL, owner_id TEXT NOT NULL,
+          main_asset_key TEXT, keep_replacement INTEGER NOT NULL DEFAULT 0,
+          conflict_strategy TEXT NOT NULL DEFAULT 'resume', created_at TEXT NOT NULL,
+          confirmed_at TEXT, updated_at TEXT NOT NULL, task_type TEXT NOT NULL,
+          prompt TEXT, model TEXT, image_ratio TEXT CHECK (image_ratio IS NULL OR image_ratio IN ('auto','square','landscape','portrait','source')),
+          messages_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE TABLE jobs_legacy(id TEXT PRIMARY KEY);
+        CREATE TABLE scenes (
+          id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs_legacy(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL, source_name TEXT NOT NULL, group_name TEXT NOT NULL,
+          source_asset_key TEXT, group_status TEXT NOT NULL DEFAULT 'pending', UNIQUE(job_id,position)
+        );
+        CREATE TABLE steps (
+          id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs_legacy(id) ON DELETE CASCADE,
+          scene_id TEXT NOT NULL REFERENCES scenes(id) ON DELETE CASCADE, step_index INTEGER NOT NULL,
+          kind TEXT NOT NULL, output_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+          retry_count INTEGER NOT NULL DEFAULT 0, result_asset_key TEXT, error TEXT, started_at TEXT,
+          finished_at TEXT, claimed_at TEXT, lease_until TEXT, claim_token TEXT, terminal_token TEXT,
+          terminal_outcome TEXT, UNIQUE(scene_id,step_index)
+        );
+        CREATE TABLE image_references (
+          id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs_legacy(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL, source_name TEXT NOT NULL, asset_key TEXT, UNIQUE(job_id,position)
+        );
+        INSERT INTO jobs_legacy VALUES('old');
+        INSERT INTO jobs VALUES('old','completed','owner',NULL,0,'resume','2026-07-18',NULL,'2026-07-18','image_reference_edit','p','gpt-image-2','square','[]');
+        INSERT INTO scenes VALUES('scene-old','old',0,'old.png','group',NULL,'pending');
+        INSERT INTO steps VALUES('step-old','old','scene-old',0,'replace','old.png','succeeded',0,'result',NULL,NULL,'2026-07-18',NULL,NULL,NULL,NULL,NULL);
+        INSERT INTO image_references VALUES('ref-old','old',0,'ref.png','asset');
+        """)
+        migration = Path(__file__).parents[2] / "migrations" / "0005_repair_multi_output_schema.sql"
+        db.executescript(migration.read_text(encoding="utf-8"))
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM steps WHERE id='step-old'").fetchone()[0], 1)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM image_references WHERE id='ref-old'").fetchone()[0], 1)
+        self.assertEqual(db.execute("PRAGMA foreign_key_list(scenes)").fetchone()[2], "jobs")
+        self.assertEqual({row[2] for row in db.execute("PRAGMA foreign_key_list(steps)")}, {"jobs", "scenes"})
+        db.execute("INSERT INTO jobs(id,status,owner_id,created_at,updated_at,task_type,image_ratio) VALUES('new','draft','owner','now','now','image_generation','wide')")
+        db.execute("INSERT INTO scenes(id,job_id,position,source_name,group_name) VALUES('scene-new','new',0,'out.png','image-results')")
+        db.execute("INSERT INTO steps(id,job_id,scene_id,step_index,kind,output_name) VALUES('step-new','new','scene-new',0,'replace','out.png')")
+        db.execute("INSERT INTO image_references(id,job_id,position,source_name) VALUES('ref-new','new',0,'ref.png')")
+        self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
