@@ -11,6 +11,27 @@ export type TaskType = "sofa_pipeline" | "image_generation" | "image_reference_e
 export type TaskStatus = "draft" | "queued" | "running" | "paused" | "stopped" | "completed" | "failed";
 export type TaskListFilters = { status?: TaskStatus | "all"; type?: TaskType | "all"; limit?: number };
 
+export type ResultFilter = "all" | "image" | "sofa";
+export type ResultOutputSummary = {
+  id: string;
+  position: number;
+  outputName: string;
+  status: TaskStep["status"];
+  reviewStatus?: string;
+  expiresAt: string | null;
+  expired: boolean;
+  downloadable: boolean;
+};
+export type ResultSummaryGroup = {
+  id: string;
+  taskType: TaskType;
+  createdAt: string;
+  expiresAt: string | null;
+  expired: boolean;
+  status: TaskStatus;
+  outputs: ResultOutputSummary[];
+};
+
 export type TaskSummary = {
   id: string;
   displayName: string;
@@ -33,6 +54,12 @@ export type TaskStep = {
   kind: string;
   status: "pending" | "claimed" | "succeeded" | "failed" | "skipped";
   error: string | null;
+  sceneId?: string;
+  position?: number;
+  sourceName?: string;
+  expiresAt?: string | null;
+  expired?: boolean;
+  downloadable?: boolean;
 };
 
 export type TaskDetail = {

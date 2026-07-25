@@ -1,4 +1,4 @@
-import type { CreateBatchJobInput, CreatedBatchJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
+import type { CreateBatchJobInput, CreatedBatchJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, ResultFilter, ResultSummaryGroup, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
 
 export class WorkbenchApiError extends Error {
   constructor(
@@ -49,23 +49,50 @@ export class WorkbenchApi {
     return Array.isArray(body.tasks) ? body.tasks : [];
   }
 
+  async listResults(type: ResultFilter = "all", limit = 60, signal?: AbortSignal): Promise<ResultSummaryGroup[]> {
+    const query = new URLSearchParams({ type, limit: String(limit) });
+    const response = await this.request(`/results?${query.toString()}`, { method: "GET", signal });
+    const body = await response.json() as { groups?: ResultSummaryGroup[] };
+    return Array.isArray(body.groups) ? body.groups : [];
+  }
+
   async getTask(id: string, signal?: AbortSignal): Promise<TaskDetail> {
     const response = await this.request(`/jobs/${encodeURIComponent(id)}`, { method: "GET", signal });
     const body = await response.json() as { job: Record<string, unknown>; steps?: Array<Record<string, unknown>> };
     const job = body.job;
+    const rawSteps = body.steps ?? [];
+    const displayName = [job.display_name, job.prompt, ...rawSteps.map((step) => step.source_name), job.id]
+      .find((value) => typeof value === "string" && value.trim());
     return {
       id: String(job.id),
-      displayName: String(job.display_name ?? job.prompt ?? job.id),
+      displayName: String(displayName ?? job.id),
       taskType: job.task_type as TaskType,
       status: job.status as TaskDetail["status"],
-      steps: (body.steps ?? []).map((step) => ({
-        id: String(step.id),
-        outputName: String(step.output_name ?? step.id),
-        kind: String(step.kind ?? ""),
-        status: step.status as TaskDetail["steps"][number]["status"],
-        error: step.error == null ? null : String(step.error),
-      })),
+      steps: rawSteps.map((step) => {
+        const expiresAt = step.result_expires_at == null ? null : String(step.result_expires_at);
+        const expired = expiresAt !== null && Date.now() >= Date.parse(expiresAt);
+        return {
+          id: String(step.id),
+          outputName: String(step.output_name ?? step.id),
+          kind: String(step.kind ?? ""),
+          status: step.status as TaskDetail["steps"][number]["status"],
+          error: step.error == null ? null : String(step.error),
+          ...(step.scene_id == null ? {} : { sceneId: String(step.scene_id) }),
+          ...(step.position == null ? {} : { position: Number(step.position) }),
+          ...(step.source_name == null ? {} : { sourceName: String(step.source_name) }),
+          ...(step.result_expires_at === undefined ? {} : {
+            expiresAt,
+            expired,
+            downloadable: !expired && step.status === "succeeded" && !!step.result_asset_key,
+          }),
+        };
+      }),
     };
+  }
+
+  async fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> {
+    const response = await this.request(`/jobs/${encodeURIComponent(jobId)}/results/${encodeURIComponent(stepId)}`, { method: "GET", signal });
+    return response.blob();
   }
 
   controlJob(id: string, action: "pause" | "resume" | "stop"): Promise<{ status: string }> {

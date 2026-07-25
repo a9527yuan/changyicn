@@ -60,7 +60,7 @@ describe("WorkbenchApp", () => {
     render(<WorkbenchApp />);
 
     expect(await screen.findByRole("heading", { name: "结果库" })).toBeInTheDocument();
-    expect(screen.getByText("暂无结果")).toBeInTheDocument();
+    expect(await screen.findByText("暂无结果")).toBeInTheDocument();
   });
 
   it("normalizes /live to root and renders the same workbench", async () => {

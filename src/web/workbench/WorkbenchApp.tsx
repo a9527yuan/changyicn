@@ -3,6 +3,7 @@ import { WorkbenchApi } from "../lib/workbench-api";
 import { AuthProvider, useAuth } from "./AuthProvider";
 import { DashboardPage } from "./DashboardPage";
 import { GenerateStudio } from "./GenerateStudio";
+import { ResultLibrary } from "./ResultLibrary";
 import { TaskCenter } from "./TaskCenter";
 import { WashStudio } from "./WashStudio";
 import type { CreateMode, NavPage } from "./types";
@@ -18,7 +19,7 @@ const pageCopy: Record<NavPage, { label: string; note: string }> = {
   settings: { label: "设置", note: "配置工作台偏好与服务选项" },
 };
 const legalPages = new Set<NavPage>(navItems.map(({ page }) => page));
-type Route = { page: NavPage; taskId?: string; createMode?: CreateMode };
+type Route = { page: NavPage; taskId?: string; resultJobId?: string; createMode?: CreateMode };
 
 function routeFromHash(): Route {
   const parts = window.location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
@@ -26,6 +27,9 @@ function routeFromHash(): Route {
   if (!legalPages.has(page)) return { page: "home" };
   if (page === "tasks" && parts[1]) {
     try { return { page, taskId: decodeURIComponent(parts[1]) }; } catch { return { page: "tasks" }; }
+  }
+  if (page === "results" && parts[1]) {
+    try { return { page, resultJobId: decodeURIComponent(parts[1]) }; } catch { return { page: "results" }; }
   }
   if (page === "create" && ["batch", "generate", "prompt", "reference"].includes(parts[1])) return { page, createMode: parts[1] as CreateMode };
   return { page };
@@ -48,7 +52,7 @@ function WorkbenchShell({ api }: { api: WorkbenchApi }) {
   }, []);
   const commitRoute = (next: Route) => {
     setRoute(next);
-    const suffix = next.page === "tasks" && next.taskId ? `tasks/${encodeURIComponent(next.taskId)}` : next.page === "create" && next.createMode ? `create/${next.createMode}` : next.page;
+    const suffix = next.page === "tasks" && next.taskId ? `tasks/${encodeURIComponent(next.taskId)}` : next.page === "results" && next.resultJobId ? `results/${encodeURIComponent(next.resultJobId)}` : next.page === "create" && next.createMode ? `create/${next.createMode}` : next.page;
     window.history.replaceState({}, "", next.page === "home" ? "/" : `/#/${suffix}`);
   };
   const goTo = (page: NavPage) => commitRoute({ page });
@@ -59,16 +63,16 @@ function WorkbenchShell({ api }: { api: WorkbenchApi }) {
       <div className="sidebar-caption"><span>CHANGYI</span><small>IMAGE OPERATIONS</small></div>
     </aside>
     <section className="workbench-frame"><header className="workbench-topbar"><div><strong>{currentCopy.label}</strong><p>{currentCopy.note}</p></div><button className="quiet-action" type="button" onClick={() => void logout()}>退出登录</button></header>
-      <main className="workbench-main" tabIndex={-1}><PageContent route={route} api={api} goTo={goTo} goCreate={(createMode) => commitRoute({ page: "create", createMode })} goTask={(taskId) => commitRoute({ page: "tasks", taskId })} /></main>
+      <main className="workbench-main" tabIndex={-1}><PageContent route={route} api={api} goCreate={(createMode) => commitRoute({ page: "create", createMode })} goTask={(taskId) => commitRoute({ page: "tasks", taskId })} goResults={(resultJobId) => commitRoute({ page: "results", resultJobId })} /></main>
     </section>
   </div>;
 }
 
-function PageContent({ route, api, goTo, goCreate, goTask }: { route: Route; api: WorkbenchApi; goTo: (page: NavPage) => void; goCreate: (mode: CreateMode) => void; goTask: (id: string) => void }) {
+function PageContent({ route, api, goCreate, goTask, goResults }: { route: Route; api: WorkbenchApi; goCreate: (mode: CreateMode) => void; goTask: (id: string) => void; goResults: (id: string) => void }) {
   if (route.page === "home") return <DashboardPage api={api} onCreate={goCreate} onOpenTask={goTask} />;
-  if (route.page === "tasks") return <TaskCenter api={api} initialTaskId={route.taskId} onSelectTask={goTask} onViewResults={() => goTo("results")} />;
+  if (route.page === "tasks") return <TaskCenter api={api} initialTaskId={route.taskId} onSelectTask={goTask} onViewResults={goResults} />;
   if (route.page === "create") return <CreationCenter mode={route.createMode ?? "batch"} api={api} onSelect={goCreate} onOpenTask={goTask} />;
-  if (route.page === "results") return <EmptyPage eyebrow="RESULTS" title="结果库" emptyTitle="暂无结果" note="任务完成后，图像结果会显示在这里。" />;
+  if (route.page === "results") return <ResultLibrary api={api} selectedJobId={route.resultJobId} />;
   return <EmptyPage eyebrow="SETTINGS" title="设置" emptyTitle="设置正在接入" note="工作台配置项将在后续版本开放。" />;
 }
 

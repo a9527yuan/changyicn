@@ -26,7 +26,7 @@ describe("WorkbenchApp live dashboard and task navigation", () => {
     expect(window.location.hash).toBe("#/tasks/job-1");
     fireEvent.click(screen.getByRole("button", { name: "查看结果" }));
     expect(await screen.findByRole("heading", { name: "结果库" })).toBeInTheDocument();
-    expect(window.location.hash).toBe("#/results");
+    expect(window.location.hash).toBe("#/results/job-1");
   });
 
   it("restores the selected task and routes dashboard shortcuts to a creation sub-mode", async () => {
