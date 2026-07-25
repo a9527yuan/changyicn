@@ -36,7 +36,7 @@ describe("DashboardPage", () => {
     fireEvent.click(screen.getByRole("button", { name: /批量洗图/ }));
     fireEvent.click(screen.getByRole("button", { name: /参考图编辑/ }));
     fireEvent.click(screen.getByRole("button", { name: /真实批次/ }));
-    expect(onCreate).toHaveBeenNthCalledWith(1, "sofa");
+    expect(onCreate).toHaveBeenNthCalledWith(1, "batch");
     expect(onCreate).toHaveBeenNthCalledWith(2, "reference");
     expect(onOpenTask).toHaveBeenCalledWith("run");
   });

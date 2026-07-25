@@ -44,7 +44,7 @@ describe("WorkbenchApp", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "创作中心" }));
     expect(screen.getByRole("heading", { name: "创作中心" })).toBeInTheDocument();
-    expect(screen.getByText("批量洗图")).toBeInTheDocument();
+    expect(screen.getAllByText("批量洗图").length).toBeGreaterThan(0);
     expect(screen.getByText("提示词生图")).toBeInTheDocument();
     expect(window.location.hash).toBe("#/create");
 
@@ -106,4 +106,18 @@ describe("WorkbenchApp", () => {
     expect(productionSources).not.toContain("changyi-live-credential");
     expect(productionSources).not.toMatch(/localStorage\.setItem\s*\([^)]*(credential|password)/is);
     expect(productionSources).not.toMatch(/管理员登录|>\s*(内部员工|临时用户)\s*<\/button>/);
+  });
+  it("routes the dashboard batch shortcut into WashStudio and switches creation subtabs", async () => {
+    render(<WorkbenchApp />);
+    await screen.findByRole("heading", { name: "工作台总览" });
+
+    fireEvent.click(screen.getByRole("button", { name: /批量洗图/ }));
+
+    expect(await screen.findByLabelText("选择主产品图片")).toBeInTheDocument();
+    expect(window.location.hash).toBe("#/create/batch");
+    expect(screen.getByRole("button", { name: "批量洗图" })).toHaveAttribute("aria-current", "page");
+
+    fireEvent.click(screen.getByRole("button", { name: "提示词创作" }));
+    expect(window.location.hash).toBe("#/create/prompt");
+    expect(screen.getByText("提示词创作正在接入")).toBeInTheDocument();
   });});

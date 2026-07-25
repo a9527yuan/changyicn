@@ -6,7 +6,7 @@ export type Session = {
 };
 
 export type NavPage = "home" | "create" | "tasks" | "results" | "settings";
-export type CreateMode = "sofa" | "image" | "reference";
+export type CreateMode = "batch" | "prompt" | "reference";
 export type TaskType = "sofa_pipeline" | "image_generation" | "image_reference_edit";
 export type TaskStatus = "draft" | "queued" | "running" | "paused" | "stopped" | "completed" | "failed";
 export type TaskListFilters = { status?: TaskStatus | "all"; type?: TaskType | "all"; limit?: number };
@@ -41,4 +41,21 @@ export type TaskDetail = {
   taskType: TaskType;
   status: TaskStatus;
   steps: TaskStep[];
+};
+export type CreateBatchJobInput = {
+  scenes: string[];
+  keepReplacement: true;
+  submitKey: string;
+  displayName: string;
+  customInstructions?: string;
+  supportReferences: string[];
+  conflictStrategy: "resume";
+};
+
+export type CreatedBatchJob = {
+  id: string;
+  status: "draft";
+  sceneCount: number;
+  scenes: Array<{ id: string; sourceName: string }>;
+  references: Array<{ id: string; position: number; originalName: string }>;
 };

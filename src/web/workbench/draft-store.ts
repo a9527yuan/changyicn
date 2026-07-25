@@ -1,0 +1,176 @@
+export const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+const DATABASE_NAME = "changyi-wash-studio";
+const STORE_NAME = "drafts";
+const ACTIVE_DRAFT_ID = "active";
+
+export type UploadStatus = "pending" | "uploading" | "uploaded" | "failed";
+
+export type DraftImageAsset = {
+  localId: string;
+  blob: Blob;
+  name: string;
+  type: string;
+  size: number;
+  width: number;
+  height: number;
+  hash: string;
+  selected?: boolean;
+  remoteId?: string;
+  uploadStatus: UploadStatus;
+  uploadError?: string;
+};
+
+export type WashDraft = {
+  id: "active";
+  displayName: string;
+  customInstructions: string;
+  submitKey: string;
+  jobId?: string;
+  confirmed: boolean;
+  updatedAt: number;
+  product: DraftImageAsset | null;
+  supports: DraftImageAsset[];
+  scenes: DraftImageAsset[];
+};
+
+export type DraftStore = {
+  readonly kind: "indexeddb" | "memory";
+  load(): Promise<WashDraft | null>;
+  save(draft: WashDraft): Promise<void>;
+  clear(): Promise<void>;
+  cleanup(): Promise<void>;
+};
+
+type StoreOptions = {
+  indexedDB?: IDBFactory;
+  now?: () => number;
+  onWarning?: (message: string) => void;
+};
+
+let memoryDraft: WashDraft | null = null;
+
+function cloneAsset(asset: DraftImageAsset): DraftImageAsset {
+  return { ...asset };
+}
+
+function cloneDraft(draft: WashDraft): WashDraft {
+  return {
+    ...draft,
+    product: draft.product ? cloneAsset(draft.product) : null,
+    supports: draft.supports.map(cloneAsset),
+    scenes: draft.scenes.map(cloneAsset),
+  };
+}
+
+function requestResult<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed"));
+  });
+}
+
+function transactionDone(transaction: IDBTransaction): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB transaction aborted"));
+    transaction.onerror = () => reject(transaction.error ?? new Error("IndexedDB transaction failed"));
+  });
+}
+
+function openDatabase(factory: IDBFactory): Promise<IDBDatabase> {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const request = factory.open(DATABASE_NAME, 1);
+    request.onupgradeneeded = () => {
+      const database = request.result;
+      if (!database.objectStoreNames.contains(STORE_NAME)) database.createObjectStore(STORE_NAME, { keyPath: "id" });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("IndexedDB unavailable"));
+    request.onblocked = () => reject(new Error("IndexedDB blocked"));
+  });
+}
+
+export function createDraftStore(options: StoreOptions = {}): DraftStore {
+  const factory = options.indexedDB ?? globalThis.indexedDB;
+  const now = options.now ?? Date.now;
+  let useMemory = !factory;
+  let warned = false;
+  let databasePromise: Promise<IDBDatabase> | null = null;
+
+  const warnFallback = () => {
+    if (warned) return;
+    warned = true;
+    options.onWarning?.("当前浏览器无法使用 IndexedDB，草稿将仅在本页内临时保存。");
+  };
+  if (useMemory) warnFallback();
+
+  const withDatabase = async <T>(operation: (database: IDBDatabase) => Promise<T>, memory: () => T | Promise<T>): Promise<T> => {
+    if (useMemory || !factory) return memory();
+    try {
+      databasePromise ??= openDatabase(factory);
+      return await operation(await databasePromise);
+    } catch {
+      useMemory = true;
+      warnFallback();
+      return memory();
+    }
+  };
+
+  const store: DraftStore = {
+    get kind() { return useMemory ? "memory" : "indexeddb"; },
+    async load() {
+      return withDatabase(async (database) => {
+        const transaction = database.transaction(STORE_NAME, "readonly");
+        const draft = await requestResult(transaction.objectStore(STORE_NAME).get(ACTIVE_DRAFT_ID)) as WashDraft | undefined;
+        await transactionDone(transaction);
+        if (!draft) return null;
+        if (now() - draft.updatedAt > DRAFT_TTL_MS) {
+          await store.clear();
+          return null;
+        }
+        return draft;
+      }, () => {
+        if (!memoryDraft) return null;
+        if (now() - memoryDraft.updatedAt > DRAFT_TTL_MS) {
+          memoryDraft = null;
+          return null;
+        }
+        return cloneDraft(memoryDraft);
+      });
+    },
+    async save(draft) {
+      await withDatabase(async (database) => {
+        const transaction = database.transaction(STORE_NAME, "readwrite");
+        transaction.objectStore(STORE_NAME).put(draft);
+        await transactionDone(transaction);
+      }, () => { memoryDraft = cloneDraft(draft); });
+    },
+    async clear() {
+      await withDatabase(async (database) => {
+        const transaction = database.transaction(STORE_NAME, "readwrite");
+        transaction.objectStore(STORE_NAME).delete(ACTIVE_DRAFT_ID);
+        await transactionDone(transaction);
+      }, () => { memoryDraft = null; });
+    },
+    async cleanup() {
+      const draft = await store.load();
+      if (draft && now() - draft.updatedAt > DRAFT_TTL_MS) await store.clear();
+    },
+  };
+  return store;
+}
+
+async function blobBytes(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === "function") return blob.arrayBuffer();
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error ?? new Error("无法读取本地文件"));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+export async function sha256Blob(blob: Blob): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", await blobBytes(blob));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}

@@ -1,4 +1,4 @@
-import type { Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
+import type { CreateBatchJobInput, CreatedBatchJob, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
 
 export class WorkbenchApiError extends Error {
   constructor(
@@ -75,6 +75,37 @@ export class WorkbenchApi {
   retryStep(jobId: string, stepId: string, taskType: TaskType): Promise<{ id: string; status: string }> {
     const root = taskType === "sofa_pipeline" ? "jobs" : "image-jobs";
     return this.postJson(`/${root}/${encodeURIComponent(jobId)}/steps/${encodeURIComponent(stepId)}/retry`);
+  }
+
+  async createBatchJob(input: CreateBatchJobInput, signal?: AbortSignal): Promise<CreatedBatchJob> {
+    const response = await this.request("/jobs", { ...this.jsonInit("POST", input), signal });
+    return response.json() as Promise<CreatedBatchJob>;
+  }
+
+  uploadBatchMain(jobId: string, body: Blob, signal?: AbortSignal): Promise<void> {
+    return this.putBatchAsset(jobId, "main", "main", body, signal);
+  }
+
+  uploadBatchSupport(jobId: string, referenceId: string, body: Blob, signal?: AbortSignal): Promise<void> {
+    return this.putBatchAsset(jobId, "support", referenceId, body, signal);
+  }
+
+  uploadBatchScene(jobId: string, sceneId: string, body: Blob, signal?: AbortSignal): Promise<void> {
+    return this.putBatchAsset(jobId, "scene", sceneId, body, signal);
+  }
+
+  async confirmBatchJob(jobId: string, signal?: AbortSignal): Promise<{ id: string; status: "queued" }> {
+    const response = await this.request(`/jobs/${encodeURIComponent(jobId)}/confirm`, { method: "POST", signal });
+    return response.json() as Promise<{ id: string; status: "queued" }>;
+  }
+
+  private async putBatchAsset(jobId: string, scope: "main" | "support" | "scene", assetId: string, body: Blob, signal?: AbortSignal): Promise<void> {
+    await this.request(`/jobs/${encodeURIComponent(jobId)}/assets/${scope}/${encodeURIComponent(assetId)}`, {
+      body,
+      headers: body.type ? { "Content-Type": body.type } : undefined,
+      method: "PUT",
+      signal,
+    });
   }
 
   async getJson<T>(path: string): Promise<T> {

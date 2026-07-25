@@ -37,8 +37,8 @@ describe("WorkbenchApp live dashboard and task navigation", () => {
     window.history.replaceState({}, "", "/");
     render(<WorkbenchApp />);
     fireEvent.click(await screen.findByRole("button", { name: /批量洗图/ }));
-    await waitFor(() => expect(window.location.hash).toBe("#/create/sofa"));
-    expect(screen.getByText("当前入口：批量洗图")).toBeInTheDocument();
+    await waitFor(() => expect(window.location.hash).toBe("#/create/batch"));
+    expect(screen.getByLabelText("选择主产品图片")).toBeInTheDocument();
   });
   it("treats a malformed encoded task id as the task center without a selection", async () => {
     window.history.replaceState({}, "", "/#/tasks/%E0%A4%A");

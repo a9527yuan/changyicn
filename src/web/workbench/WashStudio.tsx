@@ -1,0 +1,356 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { buildScenePlan, naturalCompare } from "../../shared/naming";
+import type { CreateBatchJobInput, CreatedBatchJob } from "./types";
+import { createDraftStore, sha256Blob, type DraftImageAsset, type DraftStore, type WashDraft } from "./draft-store";
+
+const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const OUTPUT_LABELS = ["替换基础", "正面", "左45", "右45", "远景"] as const;
+const SUPPORTED_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
+
+export type WashStudioApi = {
+  createBatchJob(input: CreateBatchJobInput, signal?: AbortSignal): Promise<CreatedBatchJob>;
+  uploadBatchMain(jobId: string, body: Blob, signal?: AbortSignal): Promise<void>;
+  uploadBatchSupport(jobId: string, referenceId: string, body: Blob, signal?: AbortSignal): Promise<void>;
+  uploadBatchScene(jobId: string, sceneId: string, body: Blob, signal?: AbortSignal): Promise<void>;
+  confirmBatchJob(jobId: string, signal?: AbortSignal): Promise<{ id: string; status: "queued" }>;
+};
+
+type Dimensions = { width: number; height: number };
+type AssetKind = "product" | "supports" | "scenes";
+
+function freshSubmitKey(): string {
+  const random = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `wash-${random}`;
+}
+
+function emptyDraft(): WashDraft {
+  return {
+    id: "active",
+    displayName: `批量洗图 ${new Date().toLocaleDateString("zh-CN")}`,
+    customInstructions: "",
+    submitKey: freshSubmitKey(),
+    confirmed: false,
+    updatedAt: Date.now(),
+    product: null,
+    supports: [],
+    scenes: [],
+  };
+}
+
+function inferType(file: File): string {
+  if (file.type) return file.type.toLowerCase();
+  const extension = file.name.split(".").pop()?.toLowerCase();
+  return extension === "png" ? "image/png" : extension === "webp" ? "image/webp" : extension === "jpg" || extension === "jpeg" ? "image/jpeg" : "";
+}
+
+export async function inspectLocalImage(file: File): Promise<Dimensions> {
+  if (typeof createImageBitmap === "function") {
+    const bitmap = await createImageBitmap(file);
+    const dimensions = { width: bitmap.width, height: bitmap.height };
+    bitmap.close();
+    if (!dimensions.width || !dimensions.height) throw new Error("图片文件已损坏或无法解码");
+    return dimensions;
+  }
+  return new Promise<Dimensions>((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => {
+      URL.revokeObjectURL(url);
+      if (!image.naturalWidth || !image.naturalHeight) reject(new Error("图片文件已损坏或无法解码"));
+      else resolve({ width: image.naturalWidth, height: image.naturalHeight });
+    };
+    image.onerror = () => { URL.revokeObjectURL(url); reject(new Error("图片文件已损坏或无法解码")); };
+    image.src = url;
+  });
+}
+
+function messageOf(error: unknown): string {
+  if (error && typeof error === "object" && "code" in error && error.code === "idempotency-conflict") {
+    return "提交标识与服务器已有任务不一致。请保留当前文件并新建本地草稿后再试。";
+  }
+  return error instanceof Error ? error.message : "操作失败，请重试";
+}
+
+async function runWithLimit<T>(items: T[], limit: number, task: (item: T) => Promise<void>): Promise<void> {
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      const item = items[cursor];
+      cursor += 1;
+      await task(item);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+function FileThumb({ asset }: { asset: DraftImageAsset }) {
+  const [source, setSource] = useState("");
+  useEffect(() => {
+    if (typeof URL.createObjectURL !== "function") return;
+    const next = URL.createObjectURL(asset.blob);
+    setSource(next);
+    return () => URL.revokeObjectURL(next);
+  }, [asset.blob]);
+  return source ? <img src={source} alt="" /> : <span className="wash-thumb-placeholder" aria-hidden="true">IMG</span>;
+}
+
+export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspectLocalImage }: {
+  api: WashStudioApi;
+  onOpenTask?: (id: string) => void;
+  draftStore?: DraftStore;
+  inspectImage?: (file: File) => Promise<Dimensions>;
+}) {
+  const store = useMemo(() => draftStore ?? createDraftStore(), [draftStore]);
+  const [draft, setDraft] = useState<WashDraft>(() => emptyDraft());
+  const draftRef = useRef(draft);
+  const dirtyRef = useRef(false);
+  const [ready, setReady] = useState(false);
+  const [stage, setStage] = useState<"editing" | "confirm">("editing");
+  const [notices, setNotices] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const controllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      await store.cleanup();
+      const restored = await store.load();
+      if (active && restored && !dirtyRef.current) {
+        draftRef.current = restored;
+        setDraft(restored);
+        if (restored.jobId) setStatus(restored.confirmed ? "任务已提交，可前往任务中心查看" : "已恢复本机草稿，可继续上传缺失文件");
+      }
+      if (active) setReady(true);
+    })();
+    return () => { active = false; controllerRef.current?.abort(); };
+  }, [store]);
+
+  const commit = async (next: WashDraft) => {
+    const saved = { ...next, updatedAt: Date.now() };
+    draftRef.current = saved;
+    setDraft(saved);
+    await store.save(saved);
+    return saved;
+  };
+
+  const edit = (change: (current: WashDraft) => WashDraft) => {
+    dirtyRef.current = true;
+    setStage("editing");
+    const next = { ...change(draftRef.current), updatedAt: Date.now() };
+    draftRef.current = next;
+    setDraft(next);
+    void store.save(next);
+  };
+
+  const toAsset = async (file: File, selected?: boolean): Promise<DraftImageAsset> => {
+    const type = inferType(file);
+    if (!SUPPORTED_TYPES.has(type)) throw new Error(`${file.name}：仅支持 PNG/JPG/JPEG/WEBP`);
+    if (file.size > MAX_FILE_BYTES) throw new Error(`${file.name}：单个文件不能超过 25 MiB`);
+    let dimensions: Dimensions;
+    try { dimensions = await inspectImage(file); } catch (error) { throw new Error(`${file.name}：${messageOf(error)}`); }
+    const hash = await sha256Blob(file);
+    return {
+      localId: `${hash}-${file.name}-${file.lastModified}`,
+      blob: file,
+      name: file.name,
+      type,
+      size: file.size,
+      width: dimensions.width,
+      height: dimensions.height,
+      hash,
+      ...(selected === undefined ? {} : { selected }),
+      uploadStatus: "pending",
+    };
+  };
+
+  const chooseProduct = async (files: FileList | null) => {
+    if (!files?.length) return;
+    setNotices([]);
+    try {
+      const product = await toAsset(files[0]);
+      edit((current) => ({ ...current, product, jobId: undefined, confirmed: false, submitKey: freshSubmitKey() }));
+    } catch (error) { setNotices([messageOf(error)]); }
+  };
+
+  const chooseMany = async (kind: "supports" | "scenes", files: FileList | null) => {
+    if (!files) return;
+    const max = kind === "supports" ? 4 : 100;
+    const incoming = Array.from(files).slice(0, max);
+    const next: DraftImageAsset[] = [];
+    const messages: string[] = files.length > max ? [`${kind === "supports" ? "结构参考图最多 4 张" : "场景图片最多 100 张"}`] : [];
+    const hashes = new Set<string>();
+    const productHash = draftRef.current.product?.hash;
+    for (const file of incoming) {
+      try {
+        const asset = await toAsset(file, kind === "scenes" ? true : undefined);
+        if (asset.hash === productHash) { messages.push(`${file.name}：主产品不能同时作为场景或结构参考`); continue; }
+        if (hashes.has(asset.hash)) { messages.push(`${file.name}：已跳过重复图片`); continue; }
+        hashes.add(asset.hash);
+        next.push(asset);
+      } catch (error) { messages.push(messageOf(error)); }
+    }
+    if (kind === "scenes") next.sort((a, b) => naturalCompare(a.name, b.name));
+    setNotices(messages);
+    edit((current) => ({ ...current, [kind]: next, jobId: undefined, confirmed: false, submitKey: freshSubmitKey() }));
+  };
+
+  const moveScene = (index: number, direction: -1 | 1) => edit((current) => {
+    const next = [...current.scenes];
+    const target = index + direction;
+    if (target < 0 || target >= next.length) return current;
+    [next[index], next[target]] = [next[target], next[index]];
+    return { ...current, scenes: next };
+  });
+
+  const selectedScenes = draft.scenes.filter((asset) => asset.selected !== false);
+  const duplicateNames = new Set<string>();
+  const seenNames = new Set<string>();
+  for (const scene of selectedScenes) {
+    const key = scene.name.toLocaleLowerCase("zh-CN");
+    if (seenNames.has(key)) duplicateNames.add(scene.name);
+    seenNames.add(key);
+  }
+  const customTooLong = draft.customInstructions.length > 1200;
+  const canScan = ready && !!draft.product && selectedScenes.length >= 1 && selectedScenes.length <= 100 && !customTooLong && !!draft.displayName.trim() && duplicateNames.size === 0 && !busy;
+
+  const scan = () => {
+    if (!canScan) return;
+    setNotices([]);
+    setStage("confirm");
+    setStatus("本地预检完成，尚未创建服务器任务");
+  };
+
+  const patchAsset = async (kind: AssetKind, localId: string, patch: Partial<DraftImageAsset>) => {
+    const current = draftRef.current;
+    const next = kind === "product"
+      ? { ...current, product: current.product?.localId === localId ? { ...current.product, ...patch } : current.product }
+      : { ...current, [kind]: current[kind].map((asset) => asset.localId === localId ? { ...asset, ...patch } : asset) };
+    await commit(next);
+  };
+
+  const uploadAsset = async (kind: AssetKind, asset: DraftImageAsset, jobId: string, signal: AbortSignal) => {
+    if (asset.uploadStatus === "uploaded") return;
+    await patchAsset(kind, asset.localId, { uploadStatus: "uploading", uploadError: undefined });
+    try {
+      if (kind === "product") await api.uploadBatchMain(jobId, asset.blob, signal);
+      else if (kind === "supports") await api.uploadBatchSupport(jobId, asset.remoteId!, asset.blob, signal);
+      else await api.uploadBatchScene(jobId, asset.remoteId!, asset.blob, signal);
+      await patchAsset(kind, asset.localId, { uploadStatus: "uploaded", uploadError: undefined });
+    } catch (error) {
+      await patchAsset(kind, asset.localId, { uploadStatus: "failed", uploadError: messageOf(error) });
+      throw error;
+    }
+  };
+
+  const execute = async () => {
+    if (busy || !draftRef.current.product) return;
+    setBusy(true);
+    setNotices([]);
+    const controller = new AbortController();
+    controllerRef.current?.abort();
+    controllerRef.current = controller;
+    try {
+      let current = draftRef.current;
+      let jobId = current.jobId;
+      if (!jobId) {
+        setStatus("正在创建任务草稿…");
+        const selected = current.scenes.filter((asset) => asset.selected !== false);
+        const created = await api.createBatchJob({
+          scenes: selected.map((asset) => asset.name),
+          keepReplacement: true,
+          submitKey: current.submitKey,
+          displayName: current.displayName.trim(),
+          customInstructions: current.customInstructions.trim(),
+          supportReferences: current.supports.map((asset) => asset.name),
+          conflictStrategy: "resume",
+        }, controller.signal);
+        const sceneIds = new Map(created.scenes.map((scene) => [scene.sourceName, scene.id]));
+        current = {
+          ...current,
+          jobId: created.id,
+          product: current.product ? { ...current.product, remoteId: "main" } : null,
+          supports: current.supports.map((asset, index) => ({ ...asset, remoteId: created.references[index]?.id })),
+          scenes: current.scenes.map((asset) => asset.selected === false ? asset : { ...asset, remoteId: sceneIds.get(asset.name) }),
+        };
+        await commit(current);
+        jobId = created.id;
+      }
+      if (!jobId) throw new Error("服务器未返回任务 ID");
+      current = draftRef.current;
+      const product = current.product;
+      if (!product) throw new Error("主产品草稿已丢失，请重新选择");
+      if (!product.remoteId) await patchAsset("product", product.localId, { remoteId: "main" });
+      setStatus("正在上传主产品…");
+      await uploadAsset("product", draftRef.current.product!, jobId, controller.signal);
+      setStatus("正在上传结构参考图…");
+      await runWithLimit(draftRef.current.supports.filter((asset) => asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("supports", asset, jobId!, controller.signal));
+      setStatus("正在上传场景图…");
+      await runWithLimit(draftRef.current.scenes.filter((asset) => asset.selected !== false && asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("scenes", asset, jobId!, controller.signal));
+      setStatus("正在确认任务…");
+      await api.confirmBatchJob(jobId, controller.signal);
+      await commit({ ...draftRef.current, confirmed: true });
+      setStatus("任务已提交，正在前往任务中心");
+      onOpenTask?.(jobId);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setNotices([messageOf(error)]);
+        setStatus("上传未完成，已保存进度；可仅重试缺失文件");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return <div className="wash-studio page-stack">
+    <header className="page-heading wash-heading"><p className="eyebrow">SCENE BATCH</p><h1>批量洗图</h1><p>文件只从浏览器选择，不复制、不移动、不修改原文件。网页不能指定任意 Windows 输出目录；完成结果仍保存到服务器结果库。</p></header>
+    {store.kind === "memory" ? <p className="wash-warning" role="status">当前浏览器无法使用持久草稿，刷新后可能需要重新选择文件。</p> : <p className="wash-local-note">草稿仅保存在本机浏览器，24 小时后自动清理。</p>}
+    {notices.length ? <div className="wash-notices" role="alert">{notices.map((notice, index) => <p key={`${notice}-${index}`}>{notice}</p>)}</div> : null}
+
+    <section className="wash-panel wash-inputs">
+      <header><span>01</span><div><h2>产品与规则</h2><p>所有图片支持 PNG/JPG/JPEG/WEBP，单张不超过 25 MiB。</p></div></header>
+      <div className="wash-field-grid">
+        <label><span>任务名称</span><input value={draft.displayName} maxLength={120} onChange={(event) => edit((current) => ({ ...current, displayName: event.target.value }))} /></label>
+        <label><span>补充要求 <small>{draft.customInstructions.length}/1200</small></span><textarea aria-label="补充要求" value={draft.customInstructions} onChange={(event) => edit((current) => ({ ...current, customInstructions: event.target.value }))} /></label>
+      </div>
+      {customTooLong ? <p className="field-error">补充要求最多 1200 字</p> : null}
+      <div className="wash-pickers">
+        <label className="wash-picker"><b>唯一主产品</b><span>选择 1 张产品原图</span><input aria-label="选择主产品图片" type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseProduct(event.target.files)} /></label>
+        <label className="wash-picker"><b>结构参考</b><span>可选 0–4 张</span><input aria-label="选择结构参考图" type="file" multiple accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseMany("supports", event.target.files)} /></label>
+        <label className="wash-picker"><b>场景图片</b><span>选择 1–100 张</span><input aria-label="选择场景图片" type="file" multiple accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseMany("scenes", event.target.files)} /></label>
+      </div>
+      {draft.product ? <AssetCard asset={draft.product} label="主产品" /> : null}
+      {draft.supports.length ? <div className="wash-support-grid">{draft.supports.map((asset) => <AssetCard key={asset.localId} asset={asset} label="结构参考" />)}</div> : null}
+    </section>
+
+    <section className="wash-panel">
+      <header><span>02</span><div><h2>场景清单</h2><p>首次选择按文件名自然排序；调整与删除只改变本地清单，不会操作原文件。</p></div><strong>{selectedScenes.length} / {draft.scenes.length}</strong></header>
+      <div className="wash-list-tools"><button type="button" onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: true })) }))}>全选</button><button type="button" onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: false })) }))}>取消全选</button></div>
+      <div className="wash-scene-list" aria-label="场景清单">{draft.scenes.map((asset, index) => <article key={asset.localId} className={asset.selected === false ? "is-muted" : ""}>
+        <input aria-label={`勾选 ${asset.name}`} type="checkbox" checked={asset.selected !== false} onChange={() => edit((current) => ({ ...current, scenes: current.scenes.map((item) => item.localId === asset.localId ? { ...item, selected: item.selected === false } : item) }))} />
+        <FileThumb asset={asset} />
+        <div><b data-testid="scene-name">{asset.name}</b><small>{asset.width} × {asset.height} · {(asset.size / 1048576).toFixed(2)} MiB</small><small>{asset.uploadStatus === "uploaded" ? "已上传" : asset.uploadStatus === "failed" ? "上传失败，待重试" : "仅本机"}</small></div>
+        <div className="wash-row-actions"><button type="button" aria-label={`上移 ${asset.name}`} disabled={index === 0} onClick={() => moveScene(index, -1)}>↑</button><button type="button" aria-label={`下移 ${asset.name}`} disabled={index === draft.scenes.length - 1} onClick={() => moveScene(index, 1)}>↓</button><button type="button" aria-label={`删除 ${asset.name}`} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.filter((item) => item.localId !== asset.localId) }))}>删除</button></div>
+      </article>)}</div>
+    </section>
+
+    <section className="wash-panel wash-submit-panel">
+      <header><span>03</span><div><h2>本地预检与提交</h2><p>“扫描并预览”只在本机验证，不会调用 API 或创建输出。</p></div></header>
+      <div className="fixed-output-strip" aria-label="固定输出">{OUTPUT_LABELS.map((label, index) => <span key={label}><b>{String(index).padStart(2, "0")}</b>{label}</span>)}</div>
+      {duplicateNames.size ? <p className="field-error">场景文件名不能重复：{[...duplicateNames].join("、")}</p> : null}
+      <button className="wash-scan-button" type="button" onClick={scan} disabled={!canScan}>扫描并预览</button>
+      {stage === "confirm" ? <section className="wash-confirm" aria-label="执行确认">
+        <div><p className="eyebrow">CONFIRM</p><h3>确认正式提交</h3><p>已选 {selectedScenes.length} 个场景，每个场景固定生成 5 张。</p><strong>预计调用 {selectedScenes.length * 5} 次</strong><div className="wash-confirm-outputs">{OUTPUT_LABELS.map((label) => <span key={label}>{label}</span>)}</div></div>
+        <div className="wash-preview-list">{selectedScenes.map((scene) => <article key={scene.localId}><b>{scene.name}</b>{buildScenePlan(scene.name, true).map((step) => <small key={step.kind}>{step.outputName}</small>)}</article>)}</div>
+        <button className="primary-action" type="button" disabled={busy} onClick={() => void execute()}>{busy ? "正在上传…" : "确认执行"}</button>
+      </section> : null}
+      {draft.jobId && !draft.confirmed ? <button className="primary-action" type="button" disabled={busy} onClick={() => void execute()}>{busy ? "正在上传…" : "继续上传缺失文件"}</button> : null}
+      {draft.jobId && draft.confirmed ? <button className="primary-action" type="button" onClick={() => onOpenTask?.(draft.jobId!)}>查看任务中心</button> : null}
+      {status ? <p className="wash-status" aria-live="polite">{status}</p> : null}
+    </section>
+  </div>;
+}
+
+function AssetCard({ asset, label }: { asset: DraftImageAsset; label: string }) {
+  return <article className="wash-asset-card"><FileThumb asset={asset} /><div><small>{label}</small><b>{asset.name}</b><span>{asset.width} × {asset.height} · {(asset.size / 1048576).toFixed(2)} MiB</span></div></article>;
+}
