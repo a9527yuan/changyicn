@@ -1,4 +1,4 @@
-import type { CreateBatchJobInput, CreatedBatchJob, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
+import type { CreateBatchJobInput, CreatedBatchJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
 
 export class WorkbenchApiError extends Error {
   constructor(
@@ -99,6 +99,60 @@ export class WorkbenchApi {
     return response.json() as Promise<{ id: string; status: "queued" }>;
   }
 
+  async listImageModels(signal?: AbortSignal): Promise<string[]> {
+    const response = await this.request("/image-models", { method: "GET", signal });
+    const body = await response.json() as { models?: unknown };
+    return Array.isArray(body.models) ? body.models.filter((model): model is string => typeof model === "string") : [];
+  }
+
+  async createImageJob(input: CreateImageJobInput, signal?: AbortSignal): Promise<CreatedImageJob> {
+    const response = await this.request("/image-jobs", { ...this.jsonInit("POST", input), signal });
+    return response.json() as Promise<CreatedImageJob>;
+  }
+
+  async uploadImageReference(jobId: string, referenceId: string, body: Blob, signal?: AbortSignal): Promise<void> {
+    await this.request(`/image-jobs/${encodeURIComponent(jobId)}/references/${encodeURIComponent(referenceId)}`, {
+      body,
+      headers: body.type ? { "Content-Type": body.type } : undefined,
+      method: "PUT",
+      signal,
+    });
+  }
+
+  async confirmImageJob(jobId: string, signal?: AbortSignal): Promise<{ id: string; status: "queued" }> {
+    const response = await this.request(`/image-jobs/${encodeURIComponent(jobId)}/confirm`, { method: "POST", signal });
+    return response.json() as Promise<{ id: string; status: "queued" }>;
+  }
+
+  async getImageJob(jobId: string, signal?: AbortSignal): Promise<ImageJobStatus> {
+    const response = await this.request(`/jobs/${encodeURIComponent(jobId)}`, { method: "GET", signal });
+    const body = await response.json() as { job: Record<string, unknown>; outputs?: Array<Record<string, unknown>> };
+    return {
+      id: String(body.job.id),
+      status: body.job.status as ImageJobStatus["status"],
+      taskType: body.job.task_type as ImageJobStatus["taskType"],
+      outputs: (body.outputs ?? []).map((output) => ({
+        id: String(output.id),
+        position: Number(output.position),
+        outputName: String(output.outputName ?? output.output_name ?? output.id),
+        status: output.status as ImageJobStatus["outputs"][number]["status"],
+        error: output.error == null ? null : String(output.error),
+        resultAvailable: output.resultAvailable === true,
+        expiresAt: output.expiresAt == null ? null : String(output.expiresAt),
+        expired: output.expired === true,
+      })),
+    };
+  }
+
+  async getImageResultBlob(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> {
+    const response = await this.request(`/jobs/${encodeURIComponent(jobId)}/results/${encodeURIComponent(stepId)}`, { method: "GET", signal });
+    return response.blob();
+  }
+
+  async retryImageOutput(jobId: string, stepId: string, signal?: AbortSignal): Promise<{ id: string; status: "pending" }> {
+    const response = await this.request(`/image-jobs/${encodeURIComponent(jobId)}/steps/${encodeURIComponent(stepId)}/retry`, { method: "POST", signal });
+    return response.json() as Promise<{ id: string; status: "pending" }>;
+  }
   private async putBatchAsset(jobId: string, scope: "main" | "support" | "scene", assetId: string, body: Blob, signal?: AbortSignal): Promise<void> {
     await this.request(`/jobs/${encodeURIComponent(jobId)}/assets/${scope}/${encodeURIComponent(assetId)}`, {
       body,

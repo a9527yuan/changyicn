@@ -118,6 +118,18 @@ describe("WorkbenchApp", () => {
     expect(screen.getByRole("button", { name: "批量洗图" })).toHaveAttribute("aria-current", "page");
 
     fireEvent.click(screen.getByRole("button", { name: "提示词创作" }));
-    expect(window.location.hash).toBe("#/create/prompt");
-    expect(screen.getByText("提示词创作正在接入")).toBeInTheDocument();
-  });});
+    expect(window.location.hash).toBe("#/create/generate");
+    expect(screen.getByRole("heading", { name: "提示词创作" })).toBeInTheDocument();
+  });
+
+  it("opens GenerateStudio directly from the canonical generate hash", async () => {
+    window.history.replaceState({}, "", "/#/create/generate");
+
+    render(<WorkbenchApp />);
+
+    expect(await screen.findByRole("heading", { name: "提示词创作" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "批量洗图" })).not.toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("button", { name: "提示词创作" })).toHaveAttribute("aria-current", "page");
+    expect(window.location.hash).toBe("#/create/generate");
+  });
+});

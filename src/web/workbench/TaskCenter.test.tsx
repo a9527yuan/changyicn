@@ -75,7 +75,7 @@ describe("TaskCenter", () => {
     };
     render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
     const panel = await screen.findByLabelText("任务详情");
-    const pause = within(panel).getByRole("button", { name: "暂停" });
+    const pause = await within(panel).findByRole("button", { name: "暂停" });
     fireEvent.click(pause); fireEvent.click(pause);
     expect(api.controlJob).toHaveBeenCalledTimes(1);
     expect(api.controlJob).toHaveBeenCalledWith("job-1", "pause");

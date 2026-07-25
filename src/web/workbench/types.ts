@@ -6,7 +6,7 @@ export type Session = {
 };
 
 export type NavPage = "home" | "create" | "tasks" | "results" | "settings";
-export type CreateMode = "batch" | "prompt" | "reference";
+export type CreateMode = "batch" | "generate" | "prompt" | "reference";
 export type TaskType = "sofa_pipeline" | "image_generation" | "image_reference_edit";
 export type TaskStatus = "draft" | "queued" | "running" | "paused" | "stopped" | "completed" | "failed";
 export type TaskListFilters = { status?: TaskStatus | "all"; type?: TaskType | "all"; limit?: number };
@@ -58,4 +58,44 @@ export type CreatedBatchJob = {
   sceneCount: number;
   scenes: Array<{ id: string; position: number; sourceName: string }>;
   references: Array<{ id: string; position: number; originalName: string }>;
+};
+
+export type ImageRatio = "auto" | "square" | "landscape" | "portrait" | "wide" | "source";
+export type ImageContextMessage = { role: "user" | "assistant"; content: string };
+export type ImageOutputStatus = "pending" | "claimed" | "succeeded" | "failed";
+
+export type CreateImageJobInput = {
+  prompt: string;
+  model: string;
+  ratio: ImageRatio;
+  count: number;
+  references: string[];
+  messages?: ImageContextMessage[];
+};
+
+export type CreatedImageJob = {
+  id: string;
+  status: "draft";
+  taskType: "image_generation" | "image_reference_edit";
+  references: Array<{ id: string; sourceName: string; position: number }>;
+  outputs: Array<{ id: string; position: number; outputName: string; status: "pending" }>;
+  expiresAt: string;
+};
+
+export type ImageJobOutput = {
+  id: string;
+  position: number;
+  outputName: string;
+  status: ImageOutputStatus;
+  error: string | null;
+  resultAvailable: boolean;
+  expiresAt: string | null;
+  expired: boolean;
+};
+
+export type ImageJobStatus = {
+  id: string;
+  status: TaskStatus;
+  taskType: "image_generation" | "image_reference_edit";
+  outputs: ImageJobOutput[];
 };

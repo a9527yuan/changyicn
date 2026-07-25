@@ -34,10 +34,12 @@ describe("DashboardPage", () => {
     expect(screen.queryByText("演示任务")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /批量洗图/ }));
+    fireEvent.click(screen.getByRole("button", { name: /提示词生图/ }));
     fireEvent.click(screen.getByRole("button", { name: /参考图编辑/ }));
     fireEvent.click(screen.getByRole("button", { name: /真实批次/ }));
     expect(onCreate).toHaveBeenNthCalledWith(1, "batch");
-    expect(onCreate).toHaveBeenNthCalledWith(2, "reference");
+    expect(onCreate).toHaveBeenNthCalledWith(2, "generate");
+    expect(onCreate).toHaveBeenNthCalledWith(3, "reference");
     expect(onOpenTask).toHaveBeenCalledWith("run");
   });
 

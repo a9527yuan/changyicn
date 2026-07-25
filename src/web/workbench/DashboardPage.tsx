@@ -56,7 +56,7 @@ export function DashboardPage({ api, now, onCreate, onOpenTask }: {
     <section className="dashboard-columns">
       <div className="quick-panel"><header><p className="eyebrow">CREATE</p><h2>快捷创作</h2></header><div className="quick-actions">
         <button type="button" onClick={() => onCreate("batch")}><small>SCENE BATCH</small><b>批量洗图</b><span>处理多场景产品图 →</span></button>
-        <button type="button" onClick={() => onCreate("prompt")}><small>PROMPT</small><b>提示词生图</b><span>从描述开始创作 →</span></button>
+        <button type="button" onClick={() => onCreate("generate")}><small>PROMPT</small><b>提示词生图</b><span>从描述开始创作 →</span></button>
         <button type="button" onClick={() => onCreate("reference")}><small>REFERENCE</small><b>参考图编辑</b><span>沿用图像结构编辑 →</span></button>
       </div></div>
       <section className="recent-panel"><header><div><p className="eyebrow">RECENT</p><h2>最近任务</h2></div></header>

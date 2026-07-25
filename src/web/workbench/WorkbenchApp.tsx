@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { WorkbenchApi } from "../lib/workbench-api";
 import { AuthProvider, useAuth } from "./AuthProvider";
 import { DashboardPage } from "./DashboardPage";
+import { GenerateStudio } from "./GenerateStudio";
 import { TaskCenter } from "./TaskCenter";
 import { WashStudio } from "./WashStudio";
 import type { CreateMode, NavPage } from "./types";
@@ -26,7 +27,7 @@ function routeFromHash(): Route {
   if (page === "tasks" && parts[1]) {
     try { return { page, taskId: decodeURIComponent(parts[1]) }; } catch { return { page: "tasks" }; }
   }
-  if (page === "create" && ["batch", "prompt", "reference"].includes(parts[1])) return { page, createMode: parts[1] as CreateMode };
+  if (page === "create" && ["batch", "generate", "prompt", "reference"].includes(parts[1])) return { page, createMode: parts[1] as CreateMode };
   return { page };
 }
 
@@ -72,14 +73,14 @@ function PageContent({ route, api, goTo, goCreate, goTask }: { route: Route; api
 }
 
 function CreationCenter({ mode, api, onSelect, onOpenTask }: { mode: CreateMode; api: WorkbenchApi; onSelect: (mode: CreateMode) => void; onOpenTask: (id: string) => void }) {
-  const promptSelected = mode === "prompt" || mode === "reference";
+  const promptSelected = mode === "generate" || mode === "prompt" || mode === "reference";
   return <div className="page-stack creation-center">
     <PageHeading eyebrow="CREATE" title="创作中心" description="批量场景处理与提示词创作共用真实任务队列。" />
     <nav className="creation-tabs" aria-label="创作子导航">
       <button type="button" aria-label="批量洗图" aria-current={mode === "batch" ? "page" : undefined} onClick={() => onSelect("batch")}><span>批量洗图</span><small>SCENE BATCH</small></button>
-      <button type="button" aria-label="提示词创作" aria-current={promptSelected ? "page" : undefined} onClick={() => onSelect("prompt")}><span>提示词创作</span><small>提示词生图</small></button>
+      <button type="button" aria-label="提示词创作" aria-current={promptSelected ? "page" : undefined} onClick={() => onSelect("generate")}><span>提示词创作</span><small>提示词生图</small></button>
     </nav>
-    {mode === "batch" ? <WashStudio api={api} onOpenTask={onOpenTask} /> : <section className="empty-panel prompt-entry-placeholder"><span className="empty-symbol" aria-hidden="true">✦</span><h2>提示词创作正在接入</h2><p>提示词与参考图创作会在这里接入同一任务中心。</p></section>}
+    {mode === "batch" ? <WashStudio api={api} onOpenTask={onOpenTask} /> : <GenerateStudio api={api} />}
   </div>;
 }
 function PageHeading({ eyebrow, title, description }: { eyebrow: string; title: string; description: string }) { return <header className="page-heading"><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p>{description}</p></header>; }

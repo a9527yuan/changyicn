@@ -168,3 +168,111 @@ describe("WorkbenchApi", () => {
       })],
     ]);
   });});
+
+describe("WorkbenchApi conversational image generation", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("loads real image models and creates an image draft with cookies, marker, and signal", async () => {
+    const created = {
+      id: "image job",
+      status: "draft",
+      taskType: "image_reference_edit",
+      references: [{ id: "ref/1", sourceName: "source.png", position: 0 }],
+      outputs: [{ id: "step/1", position: 0, outputName: "image-result-01.png", status: "pending" }],
+      expiresAt: "2026-07-26T00:00:00.000Z",
+    };
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify({ models: ["gpt-image-2", "flux-image"] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(created), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      }));
+    const api = new WorkbenchApi();
+    const signal = new AbortController().signal;
+    const input = {
+      prompt: "把沙发面料改成蓝色",
+      model: "gpt-image-2",
+      ratio: "source" as const,
+      count: 4,
+      references: ["source.png"],
+      messages: [{ role: "user" as const, content: "保留主体结构" }],
+    };
+
+    await expect(api.listImageModels(signal)).resolves.toEqual(["gpt-image-2", "flux-image"]);
+    await expect(api.createImageJob(input, signal)).resolves.toEqual(created);
+
+    expect(fetch).toHaveBeenNthCalledWith(1, "/api/image-models", {
+      credentials: "same-origin",
+      method: "GET",
+      signal,
+    });
+    expect(fetch).toHaveBeenNthCalledWith(2, "/api/image-jobs", {
+      body: JSON.stringify(input),
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Changyi-Request": "workbench",
+      },
+      method: "POST",
+      signal,
+    });
+  });
+
+  it("uses the real upload, confirm, status, result, and retry routes", async () => {
+    const status = {
+      id: "job 1",
+      status: "running",
+      taskType: "image_reference_edit",
+      outputs: [{ id: "step/1", position: 0, outputName: "image-result-01.png", status: "claimed", error: null, resultAvailable: false, expiresAt: null, expired: false }],
+    };
+    const image = new Blob(["png"], { type: "image/png" });
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify({ uploaded: true }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "job 1", status: "queued" }), { status: 200, headers: { "Content-Type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ job: { id: "job 1", status: "running", task_type: "image_reference_edit" }, outputs: status.outputs }), { status: 200, headers: { "Content-Type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(image))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "step/1", status: "pending" }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    const api = new WorkbenchApi();
+    const signal = new AbortController().signal;
+
+    await api.uploadImageReference("job 1", "ref/1", image, signal);
+    await expect(api.confirmImageJob("job 1", signal)).resolves.toEqual({ id: "job 1", status: "queued" });
+    await expect(api.getImageJob("job 1", signal)).resolves.toEqual(status);
+    await expect(api.getImageResultBlob("job 1", "step/1", signal)).resolves.toBeInstanceOf(Blob);
+    await expect(api.retryImageOutput("job 1", "step/1", signal)).resolves.toEqual({ id: "step/1", status: "pending" });
+
+    expect(vi.mocked(fetch).mock.calls).toEqual([
+      ["/api/image-jobs/job%201/references/ref%2F1", expect.objectContaining({
+        body: image,
+        credentials: "same-origin",
+        headers: { "Content-Type": "image/png", "X-Changyi-Request": "workbench" },
+        method: "PUT",
+        signal,
+      })],
+      ["/api/image-jobs/job%201/confirm", expect.objectContaining({
+        credentials: "same-origin",
+        headers: { "X-Changyi-Request": "workbench" },
+        method: "POST",
+        signal,
+      })],
+      ["/api/jobs/job%201", { credentials: "same-origin", method: "GET", signal }],
+      ["/api/jobs/job%201/results/step%2F1", { credentials: "same-origin", method: "GET", signal }],
+      ["/api/image-jobs/job%201/steps/step%2F1/retry", expect.objectContaining({
+        credentials: "same-origin",
+        headers: { "X-Changyi-Request": "workbench" },
+        method: "POST",
+        signal,
+      })],
+    ]);
+  });
+});
