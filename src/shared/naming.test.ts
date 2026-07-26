@@ -25,14 +25,14 @@ describe("buildScenePlan", () => {
     expect(plan.map((step) => step.kind)).toEqual([
       "replace",
       "front",
-      "left45",
-      "right45",
+      "side",
+      "close",
       "wide",
     ]);
     expect(plan.slice(1).map((step) => step.outputName)).toEqual([
       "001_01_正面.png",
-      "001_02_左前45度.png",
-      "001_03_右前45度.png",
+      "001_02_侧面.png",
+      "001_03_近景.png",
       "001_04_远景.png",
     ]);
     expect(plan[0].formalOutputName).toBeUndefined();
@@ -47,6 +47,6 @@ describe("buildScenePlan", () => {
 
 describe("successfulResumeKey", () => {
   it("is stable for a source name and angle", () => {
-    expect(successfulResumeKey("A125.jpg", "right45")).toBe("A125.jpg::right45");
+    expect(successfulResumeKey("A125.jpg", "close")).toBe("A125.jpg::close");
   });
 });

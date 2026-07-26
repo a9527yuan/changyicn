@@ -1,4 +1,6 @@
-export type StepKind = "replace" | "front" | "left45" | "right45" | "wide";
+export type LegacyStepKind = "left45" | "right45";
+export type NewStepKind = "replace" | "front" | "side" | "close" | "wide";
+export type StepKind = NewStepKind | LegacyStepKind;
 
 export type StepStatus = "pending" | "claimed" | "succeeded" | "failed" | "skipped";
 
@@ -34,9 +36,9 @@ export interface ImageJobOutput {
 export type TaskKind = "sofa_pipeline" | "image_generation" | "image_reference_edit";
 
 export interface PlannedStep {
-  kind: StepKind;
+  kind: NewStepKind;
   angleNumber: "00" | "01" | "02" | "03" | "04";
-  angleName: "替换基础图" | "正面" | "左前45度" | "右前45度" | "远景";
+  angleName: "替换基础图" | "正面" | "侧面" | "近景" | "远景";
   outputName: string;
   formalOutputName?: string;
 }

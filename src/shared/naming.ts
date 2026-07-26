@@ -24,8 +24,8 @@ export function safeGroupName(fileName: string): string {
 const ANGLES: ReadonlyArray<Pick<PlannedStep, "kind" | "angleNumber" | "angleName">> = [
   { kind: "replace", angleNumber: "00", angleName: "替换基础图" },
   { kind: "front", angleNumber: "01", angleName: "正面" },
-  { kind: "left45", angleNumber: "02", angleName: "左前45度" },
-  { kind: "right45", angleNumber: "03", angleName: "右前45度" },
+  { kind: "side", angleNumber: "02", angleName: "侧面" },
+  { kind: "close", angleNumber: "03", angleName: "近景" },
   { kind: "wide", angleNumber: "04", angleName: "远景" },
 ];
 

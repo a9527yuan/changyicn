@@ -29,8 +29,8 @@ describe("job state transitions", () => {
     expect(claimed).toEqual([
       "001.png:replace",
       "001.png:front",
-      "001.png:left45",
-      "001.png:right45",
+      "001.png:side",
+      "001.png:close",
       "001.png:wide",
       "002.png:replace",
     ]);
