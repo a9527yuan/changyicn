@@ -582,15 +582,16 @@ class Task3Db {
       const hasPayloadHash = sql.includes('submit_payload_hash');
       const submit_payload_hash = hasPayloadHash ? args[6] : null;
       const display_name = hasPayloadHash ? args[7] : args[6];
-      const custom_instructions = hasPayloadHash ? args[8] : args[7];
+      const model = hasPayloadHash ? args[8] : args[7];
+      const custom_instructions = hasPayloadHash ? args[9] : args[8];
       const key = `${owner_id}|${submit_key}`;
       if (this.raceOnInsert) {
         this.raceOnInsert = false;
-        this.concurrentWinner = { id: 'concurrent-winner', status: 'draft', owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, custom_instructions };
+        this.concurrentWinner = { id: 'concurrent-winner', status: 'draft', owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, model, custom_instructions };
         throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
       }
       if (this.jobs.has(key) && submit_key) throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
-      const job = { id, status, owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, custom_instructions };
+      const job = { id, status, owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, model, custom_instructions };
       this.jobs.set(key, job); this.jobs.set(String(id), job);
     } else if (sql.startsWith('INSERT INTO job_support_references')) {
       const [id, job_id, position, original_name] = args;
@@ -636,7 +637,7 @@ class Task3Kv {
 }
 const task3Input = (overrides: Record<string, unknown> = {}) => ({
   scenes: ['001.png'], keepReplacement: true, submitKey: 'submit-1', displayName: ' 客厅批次 ',
-  customInstructions: '保持窗帘颜色', supportReferences: ['structure-b.png', 'structure-a.png'], conflictStrategy: 'resume', ...overrides,
+  model: 'gpt-image-2', customInstructions: '保持窗帘颜色', supportReferences: ['structure-b.png', 'structure-a.png'], conflictStrategy: 'resume', ...overrides,
 });
 const task3Request = (body: object, headers: Record<string, string> = { Authorization: 'Bearer owner' }) => ({ method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
@@ -652,7 +653,7 @@ describe('full workbench batch extensions', () => {
       { id: expect.any(String), position: 0, originalName: 'structure-b.png' },
       { id: expect.any(String), position: 1, originalName: 'structure-a.png' },
     ]);
-    expect([...DB.jobs.values()].some((job) => job.display_name === '客厅批次' && job.custom_instructions === '保持窗帘颜色')).toBe(true);
+    expect([...DB.jobs.values()].some((job) => job.display_name === '客厅批次' && job.model === 'gpt-image-2' && job.custom_instructions === '保持窗帘颜色')).toBe(true);
   });
 
   it('recovers a concurrent owner and submit-key unique conflict without duplicate steps', async () => {
@@ -686,6 +687,8 @@ describe('full workbench batch extensions', () => {
     expect((await request(task3Input({ keepReplacement: false }))).status).toBe(400);
     expect((await request(task3Input({ submitKey: 'x'.repeat(129) }))).status).toBe(400);
     expect((await request(task3Input({ displayName: ' ' }))).status).toBe(400);
+    expect((await request(task3Input({ model: '' }))).status).toBe(400);
+    expect((await request(task3Input({ model: 'x'.repeat(129) }))).status).toBe(400);
     expect((await request(task3Input({ customInstructions: 'x'.repeat(1201) }))).status).toBe(400);
     expect((await request(task3Input({ supportReferences: Array(5).fill('x.png') }))).status).toBe(400);
     expect((await request(task3Input({ scenes: Array(101).fill('x.png') }))).status).toBe(400);
@@ -758,7 +761,7 @@ describe('full workbench batch extensions', () => {
     expect(DB.steps.size).toBe(125);
     for (const scene of DB.scenes.values()) {
       const kinds = [...DB.steps.values()].filter((step) => step.scene_id === scene.id).map((step) => step.kind);
-      expect(new Set(kinds)).toEqual(new Set(['replace', 'front', 'left45', 'right45', 'wide']));
+      expect(new Set(kinds)).toEqual(new Set(['replace', 'front', 'side', 'close', 'wide']));
     }
     expect(DB.batches.filter((batch) => batch.some(({ sql }) => sql.startsWith('INSERT INTO scenes') || sql.startsWith('INSERT INTO steps'))).every((batch) => new Set(batch.filter(({ sql }) => sql.startsWith('INSERT INTO scenes')).map((statement) => statement.args[2])).size <= 20)).toBe(true);
   });
@@ -768,6 +771,7 @@ describe('full workbench batch extensions', () => {
     expect((await createApp().request('/api/jobs', task3Request(task3Input()), env)).status).toBe(201);
     for (const overrides of [
       { displayName: '另一批次' },
+      { model: 'different-image-model' },
       { customInstructions: '另一要求' },
       { scenes: ['different.png'] },
       { supportReferences: ['different-structure.png'] },

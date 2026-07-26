@@ -596,17 +596,19 @@ export function createApp() {
     if (scenes.length > 100) return c.json({ error: "too-many-scenes", limit: 100 }, 400);
     if (scenes.some((name) => typeof name !== "string" || !name.trim() || name.length > 255)) return c.json({ error: "bad-scenes" }, 400);
 
-    const isWorkbench = ["submitKey", "displayName", "customInstructions", "supportReferences"].some((key) => Object.prototype.hasOwnProperty.call(raw, key));
+    const isWorkbench = ["submitKey", "displayName", "model", "customInstructions", "supportReferences"].some((key) => Object.prototype.hasOwnProperty.call(raw, key));
     let input: CreateBatchJobInput | null = null;
     if (isWorkbench) {
       if (raw.keepReplacement !== true) return c.json({ error: "keep-replacement-required" }, 400);
       if (typeof raw.submitKey !== "string" || !raw.submitKey.trim() || raw.submitKey.trim().length > 128) return c.json({ error: "bad-submit-key" }, 400);
       if (typeof raw.displayName !== "string" || !raw.displayName.trim() || raw.displayName.trim().length > 120) return c.json({ error: "bad-display-name" }, 400);
+      if (typeof raw.model !== "string" || !raw.model.trim()) return c.json({ error: "model-required" }, 400);
+      if (raw.model.trim().length > 128) return c.json({ error: "model-too-long", limit: 128 }, 400);
       if (raw.customInstructions !== undefined && (typeof raw.customInstructions !== "string" || raw.customInstructions.length > 1200)) return c.json({ error: "bad-custom-instructions" }, 400);
       if (!Array.isArray(raw.supportReferences) || raw.supportReferences.length > 4 || raw.supportReferences.some((name) => typeof name !== "string" || !name.trim() || name.length > 255)) return c.json({ error: "bad-support-references" }, 400);
       if (raw.conflictStrategy !== "resume") return c.json({ error: "bad-conflict-strategy" }, 400);
       input = {
-        scenes: scenes as string[], keepReplacement: true, submitKey: raw.submitKey.trim(), displayName: raw.displayName.trim(),
+        scenes: scenes as string[], keepReplacement: true, submitKey: raw.submitKey.trim(), displayName: raw.displayName.trim(), model: raw.model.trim(),
         customInstructions: typeof raw.customInstructions === "string" ? raw.customInstructions.trim() : undefined,
         supportReferences: (raw.supportReferences as string[]).map((name) => name.trim()), conflictStrategy: "resume",
       };
@@ -614,6 +616,7 @@ export function createApp() {
 
     const submitPayloadHash = input ? await sha256(JSON.stringify({
       displayName: input.displayName,
+      model: input.model,
       customInstructions: input.customInstructions ?? "",
       keepReplacement: true,
       conflictStrategy: "resume",
@@ -622,11 +625,11 @@ export function createApp() {
     })) : null;
     const owner = c.get("owner");
     const submitKey = input?.submitKey ?? null;
-    type ExistingBatchJob = { id: string; status: string; keep_replacement: number; submit_payload_hash: string | null; conflict_strategy: string; display_name: string | null; custom_instructions: string | null };
+    type ExistingBatchJob = { id: string; status: string; keep_replacement: number; submit_payload_hash: string | null; conflict_strategy: string; display_name: string | null; model: string | null; custom_instructions: string | null };
     type ExistingScene = { id: string; position: number; source_name: string };
     type ExistingStep = { scene_id: string; step_index: number; kind: string };
     const findExistingJob = () => submitKey
-      ? c.env.DB.prepare("SELECT id,status,keep_replacement,submit_payload_hash,conflict_strategy,display_name,custom_instructions FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<ExistingBatchJob>()
+      ? c.env.DB.prepare("SELECT id,status,keep_replacement,submit_payload_hash,conflict_strategy,display_name,model,custom_instructions FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<ExistingBatchJob>()
       : Promise.resolve(null);
     const existingJob = await findExistingJob();
     const existingResponse = async (job: { id: string; status: string }) => {
@@ -645,7 +648,7 @@ export function createApp() {
     const ensureExistingJob = async (job: ExistingBatchJob, desired: CreateBatchJobInput): Promise<"complete" | "conflict"> => {
       const desiredCustom = desired.customInstructions ?? "";
       if (job.submit_payload_hash && job.submit_payload_hash !== submitPayloadHash) return "conflict";
-      if (Number(job.keep_replacement) !== 1 || job.conflict_strategy !== "resume" || (job.display_name ?? "") !== desired.displayName || (job.custom_instructions ?? "") !== desiredCustom) return "conflict";
+      if (Number(job.keep_replacement) !== 1 || job.conflict_strategy !== "resume" || (job.display_name ?? "") !== desired.displayName || (job.model ?? "") !== desired.model || (job.custom_instructions ?? "") !== desiredCustom) return "conflict";
       for (let attempt = 0; attempt < 8; attempt += 1) {
         const [storedReferences, storedScenes, storedSteps] = await Promise.all([
           c.env.DB.prepare("SELECT id,position,original_name FROM job_support_references WHERE job_id=? ORDER BY position").bind(job.id).all<{ id: string; position: number; original_name: string }>(),
@@ -718,10 +721,10 @@ export function createApp() {
     const references = (input?.supportReferences ?? []).map((originalName, position) => ({ id: crypto.randomUUID(), position, originalName }));
     const metadata: D1PreparedStatement[] = [
       accessCodeId
-        ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,custom_instructions,access_code_id,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, now, now)
-        : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,custom_instructions,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.customInstructions ?? null, now, now),
+        ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,access_code_id,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, now, now)
+        : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, now, now),
       ...references.map((reference) => c.env.DB.prepare("INSERT INTO job_support_references(id,job_id,position,original_name,asset_key) VALUES(?,?,?,?,NULL)").bind(reference.id, id, reference.position, reference.originalName)),
     ];
     if (accessCodeId) metadata.push(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
@@ -849,7 +852,7 @@ export function createApp() {
     const update = await c.env.DB.prepare("UPDATE steps SET status='pending',retry_count=0,error=NULL,started_at=NULL,claimed_at=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,result_asset_key=NULL,result_expires_at=NULL WHERE id=? AND job_id=? AND status IN ('failed','skipped') AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status NOT IN ('stopped','cancelled') AND (?=1 OR owner_id=?))").bind(stepId, jobId, jobId, isAdmin, c.get("owner")).run();
     if ((update.meta?.changes ?? 0) !== 1) return c.json({ error: "not-retryable" }, 409);
     if (step.kind === "replace") {
-      await c.env.DB.prepare("UPDATE steps SET status='pending',retry_count=0,error=NULL,started_at=NULL,claimed_at=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,result_asset_key=NULL,result_expires_at=NULL WHERE scene_id=? AND kind IN ('front','left45','right45','wide') AND status='skipped' AND error='prerequisite-replace-failed'").bind(step.scene_id).run();
+      await c.env.DB.prepare("UPDATE steps SET status='pending',retry_count=0,error=NULL,started_at=NULL,claimed_at=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,result_asset_key=NULL,result_expires_at=NULL WHERE scene_id=? AND kind IN ('front','left45','right45','side','close','wide') AND status='skipped' AND error='prerequisite-replace-failed'").bind(step.scene_id).run();
     }
     await c.env.DB.prepare("UPDATE jobs SET status='queued',stopped_at=NULL,updated_at=? WHERE id=? AND status NOT IN ('stopped','cancelled')").bind(now, jobId).run();
     return c.json({ id: stepId, status: "pending" });

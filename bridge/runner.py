@@ -71,10 +71,11 @@ def process_step(client,step,sofa_model):
             ref_key=step['source_asset_key'] if step['kind']=='replace' else step['replacement_asset_key']
             reference=client.download_asset(ref_key)
             prompt=build_sofa_prompt(step['kind'],step.get('customInstructions',''))
+            selected_model=step.get('model') if isinstance(step.get('model'),str) and step['model'].strip() else sofa_model
             if 'supportReferenceAssetKeys' in step or 'customInstructions' in step:
-                result=client.edit_images([product,*supports,reference],prompt,sofa_model,'source')
+                result=client.edit_images([product,*supports,reference],prompt,selected_model,'source')
             else:
-                result=client.edit(product,reference,prompt,sofa_model)
+                result=client.edit(product,reference,prompt,selected_model)
     except Exception as exc:processing_error=exc
     if processing_error is not None:
         status=_service_status(processing_error); error_kind=getattr(processing_error,'error_kind',None)

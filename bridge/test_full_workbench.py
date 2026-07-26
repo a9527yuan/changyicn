@@ -13,13 +13,19 @@ class PromptTests(unittest.TestCase):
         self.assertLess(result.index(prompts.REPLACE_PROMPT), result.index("保持窗帘颜色"))
 
     def test_assigns_first_middle_and_last_image_roles(self):
-        for kind in ('replace', 'front', 'left45', 'right45', 'wide'):
+        for kind in ('replace', 'front', 'side', 'close', 'wide'):
             result = prompts.build_sofa_prompt(kind)
             self.assertIn('第一张图片是唯一主产品', result)
             self.assertIn('最后一张图片', result)
             self.assertIn('仅作为产品结构和细节的辅助参考', result)
             self.assertIn('绝不能作为目标场景或主产品', result)
             self.assertNotIn('图片二', result)
+
+    def test_supports_side_and_close_but_rejects_legacy_generation_kinds(self):
+        self.assertIn('自然侧向平视视角', prompts.build_sofa_prompt('side'))
+        self.assertIn('产品细节近景', prompts.build_sofa_prompt('close'))
+        with self.assertRaises(ValueError):
+            prompts.build_sofa_prompt('left45')
 
     def test_uses_kind_fixed_rule_and_safely_bounds_whitespace(self):
         self.assertEqual(prompts.build_sofa_prompt("front", "   "), prompts.ANGLE_PROMPTS["front"])
@@ -63,6 +69,16 @@ class RunnerReferenceOrderTests(unittest.TestCase):
         edit = next(call for call in client.calls if call[0] == "edit_images")
         self.assertEqual(edit[1], [b"P", b"S0", b"S1", b"SCENE"])
         self.assertIn("额外要求", edit[2])
+
+    def test_sofa_step_model_overrides_environment_fallback(self):
+        client = FakeSofaClient({'main': b'P', 'scene': b'SCENE'})
+        process_step(client, {
+            'id': 'model-job', 'taskType': 'sofa_pipeline', 'kind': 'replace',
+            'main_asset_key': 'main', 'source_asset_key': 'scene',
+            'supportReferenceAssetKeys': [], 'model': 'selected-model',
+        }, 'fallback-model')
+        edit = next(call for call in client.calls if call[0] == 'edit_images')
+        self.assertEqual(edit[3], 'selected-model')
 
     def test_angle_keeps_replacement_as_scene_reference_after_supports(self):
         client = FakeSofaClient({"main": b"P", "support": b"SUPPORT", "replacement": b"REPLACED"})
