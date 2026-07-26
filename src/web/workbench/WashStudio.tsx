@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { buildScenePlan, naturalCompare } from "../../shared/naming";
 import type { CreateBatchJobInput, CreatedBatchJob } from "./types";
-import { createDraftStore, sha256Blob, type DraftImageAsset, type DraftStore, type WashDraft } from "./draft-store";
+import { DRAFT_SCHEMA_VERSION, createDraftStore, sha256Blob, type DraftImageAsset, type DraftStore, type WashDraft } from "./draft-store";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const OUTPUT_LABELS = ["替换基础", "正面", "侧面", "近景", "远景"] as const;
@@ -26,6 +26,7 @@ function freshSubmitKey(): string {
 function emptyDraft(): WashDraft {
   return {
     id: "active",
+    schemaVersion: DRAFT_SCHEMA_VERSION,
     displayName: `批量洗图 ${new Date().toLocaleDateString("zh-CN")}`,
     customInstructions: "",
     submitKey: freshSubmitKey(),
@@ -71,16 +72,22 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : "操作失败，请重试";
 }
 
-async function runWithLimit<T>(items: T[], limit: number, task: (item: T) => Promise<void>): Promise<void> {
+export async function runWithLimit<T>(items: T[], limit: number, task: (item: T) => Promise<void>): Promise<void> {
   let cursor = 0;
+  let firstError: unknown;
   const worker = async () => {
     while (cursor < items.length) {
       const item = items[cursor];
       cursor += 1;
-      await task(item);
+      try {
+        await task(item);
+      } catch (error) {
+        firstError ??= error;
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (firstError !== undefined) throw firstError;
 }
 
 function globalHashConflicts(draft: WashDraft): string[] {
@@ -338,6 +345,9 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     if (seenNames.has(key)) duplicateNames.add(scene.name);
     seenNames.add(key);
   }
+  const uploadAssets = [...(draft.product ? [draft.product] : []), ...draft.supports, ...selectedScenes];
+  const uploadedCount = uploadAssets.filter((asset) => asset.uploadStatus === "uploaded").length;
+  const remainingUploadCount = uploadAssets.length - uploadedCount;
   const customTooLong = draft.customInstructions.length > 1200;
   const canScan = ready && !contractLocked && !!draft.product && selectedScenes.length >= 1 && selectedScenes.length <= 100 && !customTooLong && !!draft.displayName.trim() && !!model.trim() && duplicateNames.size === 0 && hashConflicts.length === 0 && !busy;
 
@@ -451,9 +461,15 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       setCurrentStatus("正在确认任务…");
       await api.confirmBatchJob(jobId, execution.controller.signal);
       if (!isCurrentExecution(execution)) return;
-      await commit({ ...draftRef.current, confirmed: true }, execution);
+      await store.clear();
       if (!isCurrentExecution(execution)) return;
-      setCurrentStatus("任务已提交，正在前往结果");
+      const next = emptyDraft();
+      dirtyRef.current = true;
+      draftRef.current = next;
+      setDraft(next);
+      setStage("editing");
+      setNotices([]);
+      setCurrentStatus("任务已提交，上传页已清空，可继续创建下一批");
       onOpenTask?.(jobId);
     } catch (error) {
       if (isCurrentExecution(execution) && !execution.controller.signal.aborted) {
@@ -471,7 +487,13 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     {!embedded ? <header className="page-heading wash-heading"><p className="eyebrow">SCENE BATCH</p><h1>批量洗图</h1><p>文件只从浏览器选择，不复制、不移动、不修改原文件。网页不能指定任意 Windows 输出目录；完成结果仍保存到服务器结果库。</p></header> : null}
     {store.kind === "memory" ? <p className="wash-warning" role="status">当前浏览器无法使用持久草稿，刷新后可能需要重新选择文件。</p> : <p className="wash-local-note">草稿仅保存在本机浏览器，24 小时后自动清理。</p>}
     {notices.length ? <div className="wash-notices" role="alert">{notices.map((notice, index) => <p key={`${notice}-${index}`}>{notice}</p>)}</div> : null}
-    {contractLocked ? <div className="wash-warning wash-lock-notice"><p>任务已创建，继续上传缺失文件；如需修改请清空本批新建任务</p><button type="button" disabled={busy || !!inFlightRef.current} onClick={() => void clearBatch()}>清空本批新建任务</button></div> : null}
+    {contractLocked ? <section className="wash-warning wash-lock-notice" aria-label="上次上传任务">
+      <div><b>{draft.confirmed ? "上次任务已提交" : "上次上传没有完成"}</b><p>{draft.confirmed ? "任务已经进入结果页，本地上传草稿可以清空。" : "任务已创建，继续上传缺失文件；如需修改请清空本批新建任务。"}</p><small>已上传 {uploadedCount} / {uploadAssets.length}，剩余 {remainingUploadCount}</small></div>
+      <div className="wash-lock-actions">
+        {!draft.confirmed ? <button className="primary-action" type="button" aria-label="继续上传缺失文件" disabled={busy || hashConflicts.length > 0} onClick={() => void execute()}>{busy ? "正在继续上传…" : `继续上传（剩余 ${remainingUploadCount}）`}</button> : <button className="primary-action" type="button" onClick={() => onOpenTask?.(draft.jobId!)}>查看结果</button>}
+        <button type="button" aria-label="清空本批新建任务" disabled={busy || !!inFlightRef.current} onClick={() => void clearBatch()}>清空卡住任务</button>
+      </div>
+    </section> : null}
 
     <section className="wash-panel wash-inputs">
       <header><span>01</span><div><h2>产品与规则</h2><p>所有图片支持 PNG/JPG/JPEG/WEBP，单张不超过 25 MiB。</p></div></header>
@@ -511,7 +533,6 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
         <div className="wash-preview-list">{selectedScenes.map((scene) => <article key={scene.localId}><b>{scene.name}</b>{buildScenePlan(scene.name, true).map((step) => <small key={step.kind}>{step.outputName}</small>)}</article>)}</div>
         {!contractLocked ? <button className="primary-action" type="button" disabled={busy || hashConflicts.length > 0} onClick={() => void execute()}>{busy ? "正在上传…" : "确认执行"}</button> : null}
       </section> : null}
-      {draft.jobId && !draft.confirmed ? <button className="primary-action" type="button" disabled={busy || hashConflicts.length > 0} onClick={() => void execute()}>{busy ? "正在上传…" : "继续上传缺失文件"}</button> : null}
       {draft.jobId && draft.confirmed ? <button className="primary-action" type="button" onClick={() => onOpenTask?.(draft.jobId!)}>查看结果</button> : null}
       {status ? <p className="wash-status" aria-live="polite">{status}</p> : null}
     </section>

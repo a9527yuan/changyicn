@@ -1,4 +1,5 @@
 export const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+export const DRAFT_SCHEMA_VERSION = 2;
 const DATABASE_NAME = "changyi-wash-studio";
 const STORE_NAME = "drafts";
 const ACTIVE_DRAFT_ID = "active";
@@ -23,6 +24,7 @@ export type DraftImageAsset = {
 
 export type WashDraft = {
   id: "active";
+  schemaVersion?: number;
   displayName: string;
   customInstructions: string;
   submitKey: string;
@@ -167,6 +169,10 @@ export function createDraftStore(options: StoreOptions = {}): DraftStore {
         const draft = await requestResult(transaction.objectStore(STORE_NAME).get(ACTIVE_DRAFT_ID)) as WashDraft | undefined;
         await transactionDone(transaction);
         if (!draft) return null;
+        if (draft.schemaVersion !== DRAFT_SCHEMA_VERSION) {
+          await store.clear();
+          return null;
+        }
         if (now() - draft.updatedAt > DRAFT_TTL_MS) {
           await store.clear();
           return null;
@@ -174,6 +180,10 @@ export function createDraftStore(options: StoreOptions = {}): DraftStore {
         return draft;
       }, () => {
         if (!memoryDraft) return null;
+        if (memoryDraft.schemaVersion !== DRAFT_SCHEMA_VERSION) {
+          memoryDraft = null;
+          return null;
+        }
         if (now() - memoryDraft.updatedAt > DRAFT_TTL_MS) {
           memoryDraft = null;
           return null;
@@ -182,11 +192,12 @@ export function createDraftStore(options: StoreOptions = {}): DraftStore {
       });
     },
     async save(draft) {
+      const current = { ...draft, schemaVersion: DRAFT_SCHEMA_VERSION };
       await withDatabase(async (database) => {
         const transaction = database.transaction(STORE_NAME, "readwrite");
-        transaction.objectStore(STORE_NAME).put(draft);
+        transaction.objectStore(STORE_NAME).put(current);
         await transactionDone(transaction);
-      }, () => { memoryDraft = cloneDraft(draft); });
+      }, () => { memoryDraft = cloneDraft(current); });
     },
     async clear() {
       memoryDraft = null;

@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DraftStore, WashDraft } from "./draft-store";
 import type { CreateBatchJobInput } from "./types";
-import { WashStudio } from "./WashStudio";
+import { WashStudio, runWithLimit } from "./WashStudio";
 
 const file = (name: string, bytes = name, type = name.endsWith(".webp") ? "image/webp" : name.endsWith(".png") ? "image/png" : "image/jpeg") =>
   new File([bytes], name, { type });
@@ -62,6 +62,18 @@ beforeEach(() => {
   inspectImage.mockImplementation(async (input: File) => {
     if (input.name.includes("broken")) throw new Error("图片文件已损坏或无法解码");
     return input.name.includes("wide") ? { width: 1600, height: 900 } : { width: 800, height: 800 };
+  });
+});
+
+describe("upload worker settlement", () => {
+  it("waits for sibling uploads to finish before surfacing one failed upload", async () => {
+    const completed: number[] = [];
+    await expect(runWithLimit([1, 2, 3, 4], 2, async (item) => {
+      await Promise.resolve();
+      if (item === 2) throw new Error("temporary upload failure");
+      completed.push(item);
+    })).rejects.toThrow("temporary upload failure");
+    expect(completed.sort()).toEqual([1, 3, 4]);
   });
 });
 
@@ -141,7 +153,8 @@ describe("WashStudio", () => {
       scenes: ["1.jpg", "2.jpg", "3.jpg", "4.jpg"].map((sourceName, index) => ({ id: `scene-${index}`, position: index, sourceName })),
       references: ["a.png", "b.png", "c.png", "d.png"].map((originalName, position) => ({ id: `support-${position}`, originalName, position })),
     });
-    render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} onOpenTask={onOpenTask} />);
+    const store = memoryStore();
+    render(<WashStudio api={api} draftStore={store} inspectImage={inspectImage} onOpenTask={onOpenTask} />);
 
     await choose("选择主产品图片", [file("sofa.png", "product")]);
     await choose("选择结构参考图", [file("a.png"), file("b.png"), file("c.png"), file("d.png")]);
@@ -169,6 +182,7 @@ describe("WashStudio", () => {
     expect(api.uploadBatchScene).toHaveBeenCalledTimes(4);
     expect(peak).toBe(2);
     expect(onOpenTask).toHaveBeenCalledWith("job-1");
+    expect(store.clear, "clears the completed local draft so the next batch is not locked").toHaveBeenCalledTimes(1);
   });
 
   it("restores a created draft and retries only missing uploads without creating another job", async () => {
@@ -219,7 +233,7 @@ describe("WashStudio", () => {
     fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
     fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
 
-    expect(await screen.findByText("任务已创建，继续上传缺失文件；如需修改请清空本批新建任务")).toBeInTheDocument();
+    expect(await screen.findByText(/任务已创建，继续上传缺失文件；如需修改请清空本批新建任务/)).toBeInTheDocument();
     expect(screen.getByLabelText("任务名称")).toBeDisabled();
     expect(screen.getByLabelText("补充要求")).toBeDisabled();
     expect(screen.getByLabelText("选择主产品图片")).toBeDisabled();
@@ -473,7 +487,7 @@ describe("WashStudio", () => {
     fireEvent.change(screen.getByLabelText("选择主产品图片"), { target: { files: [file("replacement.png", "replacement")] } });
     fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
     fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
-    expect(await screen.findByText("任务已创建，继续上传缺失文件；如需修改请清空本批新建任务")).toBeInTheDocument();
+    expect(await screen.findByText(/任务已创建，继续上传缺失文件；如需修改请清空本批新建任务/)).toBeInTheDocument();
 
     await act(async () => { replacementInspection.resolve({ width: 800, height: 800 }); await replacementInspection.promise; });
     await waitFor(() => expect(screen.queryByText("replacement.png")).not.toBeInTheDocument());

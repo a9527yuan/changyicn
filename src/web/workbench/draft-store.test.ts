@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { DRAFT_TTL_MS, createDraftStore, sha256Blob, type WashDraft } from "./draft-store";
+import { DRAFT_SCHEMA_VERSION, DRAFT_TTL_MS, createDraftStore, sha256Blob, type WashDraft } from "./draft-store";
 
 const makeDraft = (updatedAt: number): WashDraft => ({
   id: "active",
+  schemaVersion: DRAFT_SCHEMA_VERSION,
   displayName: "客厅批次",
   customInstructions: "保持木扶手",
   submitKey: "stable-submit-key",
@@ -84,6 +85,7 @@ function fakeIndexedDb() {
     database,
     setFailTransactions: (next: boolean) => { failTransactions = next; },
     setFailDeleteDatabase: (next: boolean) => { failDeleteDatabase = next; },
+    seed: (draft: WashDraft) => { persisted = draft; },
   };
 }
 describe("wash draft store", () => {
@@ -100,6 +102,18 @@ describe("wash draft store", () => {
     expect(first).toMatch(/^[a-f0-9]{64}$/);
     expect(second).toBe(first);
     expect(different).not.toBe(first);
+  });
+
+  it("clears a legacy active draft once so an old upload cannot lock the new page", async () => {
+    const fake = fakeIndexedDb();
+    const now = Date.UTC(2026, 6, 26);
+    const legacy = makeDraft(now);
+    delete legacy.schemaVersion;
+    legacy.jobId = "old-stuck-job";
+    fake.seed(legacy);
+
+    const store = createDraftStore({ indexedDB: fake.factory, now: () => now });
+    expect(await store.load()).toBeNull();
   });
 
   it("falls back to memory without crashing, warns once, and keeps blobs and upload state", async () => {
