@@ -55,7 +55,7 @@ export function TaskResultGallery({ api, jobId, steps, taskName, downloadEnviron
           downloadable: output.downloadable,
           expired: output.expired,
         })),
-      }], api.fetchResult, downloadEnvironment);
+      }], (resultJobId, stepId, signal) => api.fetchResult(resultJobId, stepId, signal), downloadEnvironment);
       setDownloadState("success");
     } catch {
       setDownloadState("error");

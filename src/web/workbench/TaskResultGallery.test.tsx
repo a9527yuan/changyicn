@@ -88,8 +88,14 @@ describe("TaskResultGallery labels and downloads", () => {
     expect(screen.getByRole("link", { name: "下载当前图片" })).toHaveAttribute("download", "old-right.png");
   });
 
-  it("downloads every successful result in one task zip", async () => {
-    const api = { fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })) };
+  it("downloads every successful result in one task zip without losing the API client context", async () => {
+    const fetchResult = vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" }));
+    const api = {
+      fetchResult(jobId: string, stepId: string, signal?: AbortSignal) {
+        expect(this).toBe(api);
+        return fetchResult(jobId, stepId, signal);
+      },
+    };
     const saveBlob = vi.fn();
     const downloadEnvironment: DownloadEnvironment = { saveBlob };
     render(<TaskResultGallery
@@ -107,8 +113,8 @@ describe("TaskResultGallery labels and downloads", () => {
 
     await waitFor(() => expect(saveBlob).toHaveBeenCalledTimes(1));
     expect(saveBlob.mock.calls[0]?.[1]).toBe("客厅洗图-结果.zip");
-    expect(api.fetchResult).toHaveBeenCalledWith("job-batch", "front", undefined);
-    expect(api.fetchResult).toHaveBeenCalledWith("job-batch", "wide", undefined);
+    expect(fetchResult).toHaveBeenCalledWith("job-batch", "front", undefined);
+    expect(fetchResult).toHaveBeenCalledWith("job-batch", "wide", undefined);
     expect(await screen.findByText("2 张结果已打包下载")).toBeInTheDocument();
   });
 
