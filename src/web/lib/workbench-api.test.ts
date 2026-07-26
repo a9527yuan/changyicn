@@ -108,6 +108,7 @@ describe("WorkbenchApi", () => {
       keepReplacement: true as const,
       submitKey: "draft-stable-key",
       displayName: "客厅批次",
+      model: "gpt-image-2",
       customInstructions: "保持扶手结构",
       supportReferences: ["structure.png"],
       conflictStrategy: "resume" as const,

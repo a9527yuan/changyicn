@@ -98,6 +98,29 @@ describe("GenerateStudio input contract", () => {
   });
 });
 
+describe("GenerateStudio embedded variants", () => {
+  it("requires references for single edit, redirects after confirmation, and does not render inline results", async () => {
+    const studioApi = api();
+    const onOpenTask = vi.fn();
+    renderStudio(studioApi, { embedded: true, variant: "reference", selectedModel: "gpt-image-2", onOpenTask });
+    fireEvent.change(screen.getByLabelText("提示词"), { target: { value: "按参考图改色" } });
+    fireEvent.click(screen.getByRole("button", { name: "开始生成" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("至少添加一张参考图");
+    fireEvent.change(screen.getByLabelText("添加参考图"), { target: { files: [file("sofa.png")] } });
+    await screen.findByText("sofa.png");
+    fireEvent.click(screen.getByRole("button", { name: "开始生成" }));
+    await waitFor(() => expect(onOpenTask).toHaveBeenCalledWith("job-1"));
+    expect(screen.queryByLabelText("本轮结果")).not.toBeInTheDocument();
+  });
+
+  it("hides reference upload and uses automatic ratio in prompt-only mode", async () => {
+    const studioApi = api();
+    renderStudio(studioApi, { embedded: true, variant: "prompt", selectedModel: "gpt-image-2" });
+    expect(screen.queryByLabelText("添加参考图")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("画面比例")).toHaveValue("auto");
+  });
+});
+
 describe("GenerateStudio submission pipeline", () => {
   it("submits only the latest eight confirmed context messages with the current prompt and real model", async () => {
     const studioApi = api();

@@ -74,6 +74,7 @@ export type CreateBatchJobInput = {
   keepReplacement: true;
   submitKey: string;
   displayName: string;
+  model: string;
   customInstructions?: string;
   supportReferences: string[];
   conflictStrategy: "resume";

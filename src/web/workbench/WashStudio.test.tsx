@@ -80,9 +80,25 @@ describe("WashStudio", () => {
     expect(names).toEqual(["2.jpg", "10.jpg"]);
     const confirmation = screen.getByLabelText("执行确认");
     expect(within(confirmation).getByText("预计调用 10 次")).toBeInTheDocument();
-    for (const label of ["替换基础", "正面", "左45", "右45", "远景"]) expect(within(confirmation).getByText(label)).toBeInTheDocument();
-    expect(confirmation).not.toHaveTextContent("近景");
-    expect(confirmation).not.toHaveTextContent("close");
+    for (const label of ["替换基础", "正面", "侧面", "近景", "远景"]) expect(within(confirmation).getByText(label)).toBeInTheDocument();
+    expect(confirmation).not.toHaveTextContent("左45");
+    expect(confirmation).not.toHaveTextContent("右45");
+  });
+
+  it("removes selected scenes in bulk and restores the unchanged local files with undo", async () => {
+    const api = apiMock();
+    const first = file("1.jpg");
+    const second = file("2.jpg");
+    render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} />);
+    await choose("选择场景图片", [second, first]);
+    expect(screen.getAllByTestId("scene-name").map((node) => node.textContent)).toEqual(["1.jpg", "2.jpg"]);
+    fireEvent.click(screen.getByRole("button", { name: "删除选中" }));
+    expect(screen.queryAllByTestId("scene-name")).toHaveLength(0);
+    expect(first.name).toBe("1.jpg");
+    expect(second.name).toBe("2.jpg");
+    expect(api.createBatchJob).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "撤销删除" }));
+    expect(screen.getAllByTestId("scene-name").map((node) => node.textContent)).toEqual(["1.jpg", "2.jpg"]);
   });
 
   it("rejects damaged files, SHA-256 duplicates, a product repeated as a scene, and excessive custom instructions", async () => {
@@ -143,6 +159,7 @@ describe("WashStudio", () => {
       keepReplacement: true,
       submitKey: expect.stringMatching(/^wash-/),
       displayName: "客厅批次",
+      model: "gpt-image-2",
       customInstructions: "保持木扶手",
       supportReferences: ["a.png", "b.png", "c.png", "d.png"],
       conflictStrategy: "resume",

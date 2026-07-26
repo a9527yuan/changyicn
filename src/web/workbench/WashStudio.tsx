@@ -4,7 +4,7 @@ import type { CreateBatchJobInput, CreatedBatchJob } from "./types";
 import { createDraftStore, sha256Blob, type DraftImageAsset, type DraftStore, type WashDraft } from "./draft-store";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
-const OUTPUT_LABELS = ["替换基础", "正面", "左45", "右45", "远景"] as const;
+const OUTPUT_LABELS = ["替换基础", "正面", "侧面", "近景", "远景"] as const;
 const SUPPORTED_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
 
 export type WashStudioApi = {
@@ -158,11 +158,13 @@ function FileThumb({ asset }: { asset: DraftImageAsset }) {
   return source ? <img src={source} alt="" /> : <span className="wash-thumb-placeholder" aria-hidden="true">IMG</span>;
 }
 
-export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspectLocalImage }: {
+export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspectLocalImage, embedded = false, model = "gpt-image-2" }: {
   api: WashStudioApi;
   onOpenTask?: (id: string) => void;
   draftStore?: DraftStore;
   inspectImage?: (file: File) => Promise<Dimensions>;
+  embedded?: boolean;
+  model?: string;
 }) {
   const store = useMemo(() => draftStore ?? createDraftStore(), [draftStore]);
   const [draft, setDraft] = useState<WashDraft>(() => emptyDraft());
@@ -173,6 +175,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
   const [notices, setNotices] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+  const [removedScenes, setRemovedScenes] = useState<DraftImageAsset[] | null>(null);
   const inFlightRef = useRef<InFlightExecution | null>(null);
   const nextGenerationRef = useRef(0);
   const mountedRef = useRef(true);
@@ -303,6 +306,20 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     setNotices(messages);
     edit((current) => ({ ...current, [kind]: next, confirmed: false, submitKey: freshSubmitKey() }));
   };
+  const removeSelectedScenes = () => {
+    if (draftRef.current.jobId) return;
+    const selected = draftRef.current.scenes.filter((asset) => asset.selected !== false);
+    if (!selected.length) return;
+    setRemovedScenes(draftRef.current.scenes);
+    edit((current) => ({ ...current, scenes: current.scenes.filter((asset) => asset.selected === false) }));
+  };
+  const undoRemovedScenes = () => {
+    if (!removedScenes || draftRef.current.jobId) return;
+    const snapshot = removedScenes;
+    setRemovedScenes(null);
+    edit((current) => ({ ...current, scenes: snapshot }));
+  };
+
   const moveScene = (index: number, direction: -1 | 1) => edit((current) => {
     const next = [...current.scenes];
     const target = index + direction;
@@ -322,7 +339,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     seenNames.add(key);
   }
   const customTooLong = draft.customInstructions.length > 1200;
-  const canScan = ready && !contractLocked && !!draft.product && selectedScenes.length >= 1 && selectedScenes.length <= 100 && !customTooLong && !!draft.displayName.trim() && duplicateNames.size === 0 && hashConflicts.length === 0 && !busy;
+  const canScan = ready && !contractLocked && !!draft.product && selectedScenes.length >= 1 && selectedScenes.length <= 100 && !customTooLong && !!draft.displayName.trim() && !!model.trim() && duplicateNames.size === 0 && hashConflicts.length === 0 && !busy;
 
   const scan = () => {
     if (!canScan) return;
@@ -376,6 +393,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     keepReplacement: true,
     submitKey: current.submitKey,
     displayName: current.displayName.trim(),
+    model: model.trim(),
     customInstructions: current.customInstructions.trim(),
     supportReferences: current.supports.map((asset) => asset.name),
     conflictStrategy: "resume",
@@ -449,8 +467,8 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       }
     }
   };
-  return <div className="wash-studio page-stack">
-    <header className="page-heading wash-heading"><p className="eyebrow">SCENE BATCH</p><h1>批量洗图</h1><p>文件只从浏览器选择，不复制、不移动、不修改原文件。网页不能指定任意 Windows 输出目录；完成结果仍保存到服务器结果库。</p></header>
+  return <div className={`wash-studio page-stack${embedded ? " is-embedded" : ""}`}>
+    {!embedded ? <header className="page-heading wash-heading"><p className="eyebrow">SCENE BATCH</p><h1>批量洗图</h1><p>文件只从浏览器选择，不复制、不移动、不修改原文件。网页不能指定任意 Windows 输出目录；完成结果仍保存到服务器结果库。</p></header> : null}
     {store.kind === "memory" ? <p className="wash-warning" role="status">当前浏览器无法使用持久草稿，刷新后可能需要重新选择文件。</p> : <p className="wash-local-note">草稿仅保存在本机浏览器，24 小时后自动清理。</p>}
     {notices.length ? <div className="wash-notices" role="alert">{notices.map((notice, index) => <p key={`${notice}-${index}`}>{notice}</p>)}</div> : null}
     {contractLocked ? <div className="wash-warning wash-lock-notice"><p>任务已创建，继续上传缺失文件；如需修改请清空本批新建任务</p><button type="button" disabled={busy || !!inFlightRef.current} onClick={() => void clearBatch()}>清空本批新建任务</button></div> : null}
@@ -473,7 +491,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
 
     <section className="wash-panel">
       <header><span>02</span><div><h2>场景清单</h2><p>首次选择按文件名自然排序；调整与删除只改变本地清单，不会操作原文件。</p></div><strong>{selectedScenes.length} / {draft.scenes.length}</strong></header>
-      <div className="wash-list-tools"><button type="button" disabled={contractLocked} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: true })) }))}>全选</button><button type="button" disabled={contractLocked} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: false })) }))}>取消全选</button></div>
+      <div className="wash-list-tools"><button type="button" disabled={contractLocked} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: true })) }))}>全选</button><button type="button" disabled={contractLocked} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: false })) }))}>取消全选</button><button type="button" disabled={contractLocked || !selectedScenes.length} onClick={removeSelectedScenes}>删除选中</button><button type="button" disabled={contractLocked || !removedScenes} onClick={undoRemovedScenes}>撤销删除</button></div>
       <div className="wash-scene-list" aria-label="场景清单">{draft.scenes.map((asset, index) => <article key={asset.localId} className={asset.selected === false ? "is-muted" : ""}>
         <input aria-label={`勾选 ${asset.name}`} type="checkbox" checked={asset.selected !== false} disabled={contractLocked} onChange={() => edit((current) => ({ ...current, scenes: current.scenes.map((item) => item.localId === asset.localId ? { ...item, selected: item.selected === false } : item) }))} />
         <FileThumb asset={asset} />

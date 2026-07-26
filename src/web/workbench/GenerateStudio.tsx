@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { sha256Blob } from "./draft-store";
+import { createImageDraftStore, type ImageDraftStore } from "./image-draft-store";
 import type { CreateImageJobInput, CreatedImageJob, ImageContextMessage, ImageJobOutput, ImageJobStatus, ImageRatio } from "./types";
 
 const MAX_PROMPT_LENGTH = 8000;
@@ -107,11 +108,31 @@ const outputStatusLabel: Record<ImageJobOutput["status"], string> = {
   failed: "失败",
 };
 
-export function GenerateStudio({ api, initialMessages = [], hashFile = sha256Blob }: {
+export type EmbeddedStudioProps = {
+  embedded?: boolean;
+  onOpenTask?: (id: string) => void;
+};
+
+type GenerateStudioProps = EmbeddedStudioProps & {
   api: GenerateStudioApi;
   initialMessages?: ImageContextMessage[];
   hashFile?: (file: File) => Promise<string>;
-}) {
+  variant?: "reference" | "prompt";
+  selectedModel?: string;
+  draftStore?: ImageDraftStore;
+};
+
+export function GenerateStudio({
+  api,
+  initialMessages = [],
+  hashFile = sha256Blob,
+  embedded = false,
+  variant,
+  onOpenTask,
+  selectedModel,
+  draftStore,
+}: GenerateStudioProps) {
+  const store = useMemo(() => draftStore ?? createImageDraftStore(), [draftStore]);
   const [models, setModels] = useState<string[] | null>(null);
   const [model, setModel] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -130,9 +151,10 @@ export function GenerateStudio({ api, initialMessages = [], hashFile = sha256Blo
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [draftReady, setDraftReady] = useState(!variant);
   const submitControllerRef = useRef<AbortController | null>(null);
 
-  const ratio = deriveImageRatio(references.length > 0, explicitRatio);
+  const ratio = variant === "prompt" ? (explicitRatio ?? "auto") : deriveImageRatio(references.length > 0, explicitRatio);
   const locked = !!draftJobId;
 
   const commitReferences = useCallback((next: ReferenceAsset[]) => {
@@ -145,6 +167,59 @@ export function GenerateStudio({ api, initialMessages = [], hashFile = sha256Blo
   }, [commitReferences]);
 
   useEffect(() => {
+    if (!variant) return;
+    let active = true;
+    void store.load(variant).then((draft) => {
+      if (!active || !draft) return;
+      setPrompt(draft.prompt);
+      if (!selectedModel) setModel(draft.model);
+      setCount(draft.count);
+      setExplicitRatio(draft.explicitRatio);
+      commitReferences(draft.references.map((reference) => ({
+        localId: reference.localId,
+        file: new File([reference.blob], reference.name, { type: reference.type, lastModified: reference.lastModified }),
+        name: reference.name,
+        hash: reference.hash,
+        type: reference.type,
+        uploadStatus: "pending" as const,
+      })));
+    }).catch(() => {
+      if (active) setNotice("草稿无法恢复，请重新选择图片");
+    }).finally(() => {
+      if (active) setDraftReady(true);
+    });
+    return () => { active = false; };
+  }, [commitReferences, store, variant]);
+
+  useEffect(() => {
+    if (!variant || !draftReady || locked) return;
+    const timer = window.setTimeout(() => {
+      void store.save({
+        mode: variant,
+        prompt,
+        model,
+        count,
+        explicitRatio,
+        references: references.map((asset) => ({
+          localId: asset.localId,
+          name: asset.name,
+          hash: asset.hash,
+          type: asset.type,
+          lastModified: asset.file.lastModified,
+          blob: asset.file,
+        })),
+        updatedAt: Date.now(),
+      });
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [count, draftReady, explicitRatio, locked, model, prompt, references, store, variant]);
+
+  useEffect(() => {
+    if (selectedModel) {
+      setModels([selectedModel]);
+      setModel(selectedModel);
+      return;
+    }
     const controller = new AbortController();
     setModels(null);
     setError("");
@@ -165,7 +240,7 @@ export function GenerateStudio({ api, initialMessages = [], hashFile = sha256Blo
       }
     });
     return () => controller.abort();
-  }, [api]);
+  }, [api, selectedModel]);
 
   const loadJob = useCallback(async (jobId: string, signal: AbortSignal) => {
     const next = await api.getImageJob(jobId, signal);
@@ -269,6 +344,7 @@ export function GenerateStudio({ api, initialMessages = [], hashFile = sha256Blo
   const execute = async () => {
     if (busy) return;
     const inputErrors = validateGenerationInput({ prompt, model, count, references: referencesRef.current.map((asset) => asset.file) });
+    if (variant === "reference" && referencesRef.current.length === 0) inputErrors.push("单张改图请至少添加一张参考图");
     if (ratio === "source" && referencesRef.current.length === 0) inputErrors.push("跟随原图比例需要至少一张参考图");
     if (inputErrors.length) {
       setError(inputErrors[0]);
@@ -325,9 +401,14 @@ export function GenerateStudio({ api, initialMessages = [], hashFile = sha256Blo
       const assistantSummary = `已提交 ${count} 张生成任务`;
       setMessages((current) => [...current, { role: "user" as const, content: prompt.trim() }, { role: "assistant" as const, content: assistantSummary }].slice(-8));
       setPrompt("");
-      setNotice("任务已确认，正在读取结果");
+      setNotice(onOpenTask ? "任务已确认，正在前往结果页" : "任务已确认，正在读取结果");
       setJobStatus("queued");
-      setWatchJobId(activeDraft.jobId);
+      if (onOpenTask) onOpenTask(activeDraft.jobId);
+      else setWatchJobId(activeDraft.jobId);
+      if (variant) {
+        setDraftReady(false);
+        await store.clear(variant);
+      }
       activeDraftRef.current = null;
       setDraftJobId("");
     } catch (reason) {
@@ -385,12 +466,12 @@ export function GenerateStudio({ api, initialMessages = [], hashFile = sha256Blo
 
   const sortedOutputs = useMemo(() => [...outputs].sort((a, b) => a.position - b.position), [outputs]);
 
-  return <div className="generate-studio page-stack">
-    <header className="page-heading generate-heading">
+  return <div className={`generate-studio page-stack${embedded ? " is-embedded" : ""}`}>
+    {!embedded ? <header className="page-heading generate-heading">
       <p className="eyebrow">CONVERSATIONAL IMAGE</p>
       <h1>提示词创作</h1>
       <p>用提示词和最多 10 张参考图持续创作；每一轮都会进入真实任务队列。</p>
-    </header>
+    </header> : null}
 
     {error ? <div className="generate-alert" role="alert">{error}</div> : null}
     {notice ? <p className="generate-notice" role="status">{notice}</p> : null}
@@ -402,7 +483,7 @@ export function GenerateStudio({ api, initialMessages = [], hashFile = sha256Blo
     <section className="generate-compose" aria-label="生图输入">
       <label className="generate-prompt"><span>本轮提示词 <small>{prompt.length}/{MAX_PROMPT_LENGTH}</small></span><textarea aria-label="提示词" maxLength={MAX_PROMPT_LENGTH} disabled={locked} value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="描述你要生成或修改的画面…" /></label>
       <div className="generate-controls">
-        <label><span>模型</span><select aria-label="模型" disabled={locked || models === null || models.length === 0} value={model} onChange={(event) => setModel(event.target.value)}>{models?.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
+        {!embedded ? <label><span>模型</span><select aria-label="模型" disabled={locked || models === null || models.length === 0} value={model} onChange={(event) => setModel(event.target.value)}>{models?.map((item) => <option key={item} value={item}>{item}</option>)}</select></label> : null}
         <label><span>画面比例</span><select aria-label="画面比例" disabled={locked} value={ratio} onChange={(event) => setExplicitRatio(event.target.value as ImageRatio)}>
           <option value="auto">自动</option>
           <option value="source" disabled={!references.length}>跟随第一张参考图</option>
@@ -414,12 +495,12 @@ export function GenerateStudio({ api, initialMessages = [], hashFile = sha256Blo
         <label><span>生成数量</span><select aria-label="生成数量" disabled={locked} value={String(count)} onChange={(event) => setCount(Number(event.target.value))}>{Array.from({ length: 8 }, (_, index) => index + 1).map((value) => <option key={value} value={value}>{value}</option>)}</select></label>
       </div>
 
-      <div className="generate-dropzone" aria-label="参考图拖放区" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); void addFiles(event.dataTransfer.files); }}>
-        <div><b>参考图 0–10 张</b><span>拖到这里，或选择 PNG/JPG/JPEG/WEBP；单张不超过 25 MiB</span></div>
+      {variant !== "prompt" ? <div className="generate-dropzone" aria-label="参考图拖放区" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); void addFiles(event.dataTransfer.files); }}>
+        <div><b>参考图 1–10 张</b><span>第一张是主要参考，可拖入 PNG/JPG/JPEG/WEBP</span></div>
         <label className="generate-file-button">选择图片<input aria-label="添加参考图" type="file" multiple disabled={locked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void addFiles(event.target.files ?? [])} /></label>
-      </div>
+      </div> : null}
 
-      {references.length ? <div className="generate-reference-list" aria-label="参考图列表">{references.map((asset, index) => <article key={asset.localId}>
+      {variant !== "prompt" && references.length ? <div className="generate-reference-list" aria-label="参考图列表">{references.map((asset, index) => <article key={asset.localId}>
         <ReferencePreview asset={asset} />
         <div><b data-testid="reference-name">{asset.name}</b><small>{asset.uploadStatus === "uploaded" ? "已上传" : asset.uploadStatus === "failed" ? "上传失败" : asset.uploadStatus === "uploading" ? "上传中" : "待上传"}</small></div>
         <div className="generate-reference-actions"><button type="button" aria-label={`上移 ${asset.name}`} disabled={locked || index === 0} onClick={() => moveReference(index, -1)}>↑</button><button type="button" aria-label={`下移 ${asset.name}`} disabled={locked || index === references.length - 1} onClick={() => moveReference(index, 1)}>↓</button><button type="button" aria-label={`删除 ${asset.name}`} disabled={locked} onClick={() => removeReference(asset.localId)}>删除</button></div>
@@ -428,7 +509,7 @@ export function GenerateStudio({ api, initialMessages = [], hashFile = sha256Blo
       <button className="primary-action generate-submit" type="button" disabled={busy || !model || models === null} onClick={() => void execute()}>{busy ? "提交中…" : draftJobId ? "重试缺失上传" : "开始生成"}</button>
     </section>
 
-    {sortedOutputs.length ? <section className="generate-results" aria-label="本轮结果">
+    {!onOpenTask && sortedOutputs.length ? <section className="generate-results" aria-label="本轮结果">
       <header><div><p className="eyebrow">LIVE OUTPUTS</p><h2>本轮结果</h2></div><span>{jobStatus || "draft"}</span></header>
       <div className="generate-result-grid">{sortedOutputs.map((output) => {
         const label = `V${output.position + 1}`;
