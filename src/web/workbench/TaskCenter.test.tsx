@@ -38,6 +38,30 @@ describe("TaskCenter", () => {
     expect(onSelectTask).toHaveBeenCalledWith("job-1");
   });
 
+  it("renders real succeeded outputs in the image-first gallery and keeps failures in the activity list", async () => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:task-result");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const liveDetail: TaskDetail = {
+      ...detail(),
+      steps: [
+        { id: "step-front", outputName: "001_01_正面.png", kind: "front", status: "succeeded", error: null, downloadable: true },
+        { id: "step-failed", outputName: "001_04_远景.png", kind: "wide", status: "failed", error: "上游连接中断", downloadable: false },
+      ],
+    };
+    const api = {
+      listTasks: vi.fn().mockResolvedValue([summary({ total: 2, succeeded: 1, failed: 1, pending: 0, claimed: 0 })]),
+      getTask: vi.fn().mockResolvedValue(liveDetail),
+      fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })),
+      controlJob: vi.fn(),
+      retryStep: vi.fn(),
+    };
+
+    render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    expect(await screen.findByRole("img", { name: "001_01_正面.png" })).toHaveAttribute("src", "blob:task-result");
+    expect(api.fetchResult).toHaveBeenCalledWith("job-1", "step-front", expect.any(AbortSignal));
+    expect(screen.getByText(/上游连接中断/)).toBeInTheDocument();
+  });
   it("loads the complete 355-item task window", async () => {
     const api = { listTasks: vi.fn().mockResolvedValue([]), getTask: vi.fn(), controlJob: vi.fn(), retryStep: vi.fn() };
     render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);

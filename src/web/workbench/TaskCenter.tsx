@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { WorkbenchApiError } from "../lib/workbench-api";
 import { statusLabel, typeLabel } from "./DashboardPage";
+import { TaskResultGallery } from "./TaskResultGallery";
 import type { TaskDetail, TaskListFilters, TaskSummary, TaskType } from "./types";
 
 type TaskCenterApi = {
@@ -8,6 +9,7 @@ type TaskCenterApi = {
   getTask(id: string, signal?: AbortSignal): Promise<TaskDetail>;
   controlJob(id: string, action: "pause" | "resume" | "stop"): Promise<unknown>;
   retryStep(jobId: string, stepId: string, taskType: TaskType): Promise<unknown>;
+  fetchResult?(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob>;
 };
 type InFlight = { key: string; controller: AbortController; promise: Promise<void> };
 type InFlightRef = { current: InFlight | null };
@@ -185,11 +187,17 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults }: 
       </section>
       <section className="task-detail-panel" aria-label="任务详情">
         {!selectedId ? <div className="dashboard-empty"><h2>选择一个任务</h2><p>查看步骤状态并执行可用操作。</p></div> : detailError ? <div className="connection-state compact" role="alert"><h2>详情连接中断</h2><button type="button" onClick={() => void loadDetailFor(selectedId, true)}>重试</button></div> : !detail ? <p role="status">正在读取任务详情…</p> : <>
-          <header><div><small>{typeLabel(detail.taskType)}</small><h2>{selectedSummary?.displayName ?? detail.displayName}</h2><p>{detail.id}</p></div><span className={`status-pill task-${detail.status}`}>{statusLabel(detail.status)}</span></header>
+          <header className="task-detail-header"><div><small>{typeLabel(detail.taskType)}</small><h2>{selectedSummary?.displayName ?? detail.displayName}</h2><p>{detail.id}</p></div><span className={`status-pill task-${detail.status}`}>{statusLabel(detail.status)}</span></header>
           {selectedSummary ? <dl className="detail-stats"><div><dt>总计</dt><dd>{selectedSummary.total}</dd></div><div><dt>成功</dt><dd>{selectedSummary.succeeded}</dd></div><div><dt>失败</dt><dd>{selectedSummary.failed}</dd></div><div><dt>处理中</dt><dd>{selectedSummary.pending + selectedSummary.claimed}</dd></div></dl> : null}
           {actionError?.jobId === detail.id ? <p className="task-action-error" role="status" aria-live="polite">{actionError.message}</p> : null}
-          <div className="task-controls">{["queued", "running"].includes(detail.status) ? <button type="button" disabled={mutationBusy} onClick={() => control("pause")}>暂停</button> : null}{detail.status === "paused" ? <button type="button" disabled={mutationBusy} onClick={() => control("resume")}>继续</button> : null}{["queued", "running", "paused"].includes(detail.status) ? <button type="button" className="danger-action" disabled={mutationBusy} onClick={() => control("stop")}>停止</button> : null}{selectedSummary && selectedSummary.succeeded > 0 ? <button type="button" onClick={() => onViewResults(detail.id)}>查看结果</button> : null}</div>
-          <section className="step-list" aria-label="处理步骤"><h3>处理步骤</h3>{detail.steps.length === 0 ? <p>暂无步骤详情</p> : detail.steps.map((step) => <article key={step.id}><span className={`task-dot task-${step.status}`} /><span><b>{step.outputName}</b><small>{step.kind} · {step.status}{step.error ? ` · ${step.error}` : ""}</small></span>{step.status === "failed" ? <button type="button" aria-label={`重试 ${step.outputName}`} disabled={mutationBusy} onClick={() => retry(step.id)}>重试</button> : null}</article>)}</section>
+          <div className="task-live-layout">
+            {api.fetchResult ? <TaskResultGallery api={api as TaskCenterApi & { fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> }} jobId={detail.id} steps={detail.steps} /> : <section className="task-result-gallery"><div className="task-result-stage"><div className="task-gallery-state"><b>成功结果会在这里自动出现</b><span>当前任务仍在排队或生成中。</span></div></div></section>}
+            <aside className="task-activity-panel" aria-label="任务动态">
+              <div className="task-controls">{["queued", "running"].includes(detail.status) ? <button type="button" disabled={mutationBusy} onClick={() => control("pause")}>暂停</button> : null}{detail.status === "paused" ? <button type="button" disabled={mutationBusy} onClick={() => control("resume")}>继续</button> : null}{["queued", "running", "paused"].includes(detail.status) ? <button type="button" className="danger-action" disabled={mutationBusy} onClick={() => control("stop")}>停止</button> : null}{selectedSummary && selectedSummary.succeeded > 0 ? <button type="button" onClick={() => onViewResults(detail.id)}>查看全部结果</button> : null}</div>
+              <section className="step-list" aria-label="处理步骤"><h3>任务动态</h3>{detail.steps.length === 0 ? <p>暂无步骤详情</p> : detail.steps.map((step) => <article key={step.id}><span className={`task-dot task-${step.status}`} /><span><b>{step.outputName}</b><small>{step.kind} · {step.status}{step.error ? ` · ${step.error}` : ""}</small></span>{step.status === "failed" ? <button type="button" aria-label={`重试 ${step.outputName}`} disabled={mutationBusy} onClick={() => retry(step.id)}>重试</button> : null}</article>)}</section>
+              <p className="task-retention-note"><b>到期彻底删除</b><span>结果保留 24 小时，随后删除图片、任务、日志和关联信息。</span></p>
+            </aside>
+          </div>
         </>}
       </section>
     </div>
