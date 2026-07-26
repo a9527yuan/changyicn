@@ -287,3 +287,27 @@ describe("WorkbenchApi conversational image generation", () => {
     ]);
   });
 });
+
+
+describe("WorkbenchApi task deletion", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ kind: "deleted", id: "job/a" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("permanently deletes an encoded task through the authenticated API", async () => {
+    await expect(new WorkbenchApi().deleteTask("job/a")).resolves.toEqual({ kind: "deleted", id: "job/a" });
+    expect(fetch).toHaveBeenCalledWith("/api/tasks/job%2Fa", expect.objectContaining({
+      credentials: "same-origin",
+      headers: { "X-Changyi-Request": "workbench" },
+      method: "DELETE",
+    }));
+  });
+});

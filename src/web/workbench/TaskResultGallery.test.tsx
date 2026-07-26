@@ -59,3 +59,31 @@ describe("TaskResultGallery", () => {
     expect(await screen.findByRole("img", { name: "001_04_远景.png" })).toBeInTheDocument();
   });
 });
+
+describe("TaskResultGallery labels and downloads", () => {
+  beforeEach(() => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:result");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("shows new side and close labels while preserving legacy angle names", async () => {
+    const api = { fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })) };
+    render(<TaskResultGallery api={api} jobId="job-labels" steps={[
+      { ...succeeded("side", "001_02_侧面.png"), kind: "side" },
+      { ...succeeded("close", "001_03_近景.png"), kind: "close" },
+      { ...succeeded("left", "old-left.png"), kind: "left45" },
+      { ...succeeded("right", "old-right.png"), kind: "right45" },
+    ]} />);
+
+    expect(await screen.findByText("侧面")).toBeInTheDocument();
+    expect(screen.getByText("近景")).toBeInTheDocument();
+    expect(screen.getByText("左前45度")).toBeInTheDocument();
+    expect(screen.getByText("右前45度")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "下载当前图片" })).toHaveAttribute("download", "old-right.png");
+  });
+});

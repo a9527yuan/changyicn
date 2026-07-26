@@ -9,6 +9,20 @@ type PreviewState =
   | { state: "idle" | "loading" | "error" }
   | { state: "ready"; url: string; alt: string };
 
+const KIND_LABELS: Record<string, string> = {
+  replace: "替换基础图",
+  front: "正面",
+  side: "侧面",
+  close: "近景",
+  wide: "远景",
+  left45: "左前45度",
+  right45: "右前45度",
+};
+
+export function resultKindLabel(kind: string): string {
+  return KIND_LABELS[kind] ?? kind;
+}
+
 export function TaskResultGallery({ api, jobId, steps }: {
   api: GalleryApi;
   jobId: string;
@@ -52,8 +66,11 @@ export function TaskResultGallery({ api, jobId, steps }: {
       {preview.state === "error" ? <div className="task-gallery-state"><b>预览加载失败</b><span>只重新读取结果，不会重新生成图片。</span><button type="button" onClick={() => setReloadKey((value) => value + 1)}>重新加载预览</button></div> : null}
       {preview.state === "idle" ? <div className="task-gallery-state"><b>成功结果会在这里自动出现</b><span>当前任务仍在排队或生成中。</span></div> : null}
     </div>
+    {preview.state === "ready" && selected ? <div className="task-result-actions">
+      <a href={preview.url} download={selected.outputName} aria-label="下载当前图片">下载当前图片</a>
+    </div> : null}
     {outputs.length > 0 ? <div className="task-result-strip" role="list" aria-label="已完成结果">
-      {outputs.map((output) => <button key={output.id} type="button" role="listitem" aria-label={output.outputName} aria-pressed={output.id === selected?.id} onClick={() => setSelectedId(output.id)}><span>{output.kind}</span><b>{output.outputName}</b></button>)}
+      {outputs.map((output) => <button key={output.id} type="button" role="listitem" aria-label={output.outputName} aria-pressed={output.id === selected?.id} onClick={() => setSelectedId(output.id)}><span>{resultKindLabel(output.kind)}</span><b>{output.outputName}</b></button>)}
     </div> : null}
   </section>;
 }

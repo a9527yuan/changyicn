@@ -177,3 +177,82 @@ describe("TaskCenter", () => {
     await waitFor(() => expect(api.controlJob).toHaveBeenNthCalledWith(3, "job-1", "pause"));
   });
 });
+
+
+describe("TaskCenter permanent deletion", () => {
+  it("removes one selected task only after explicit confirmation", async () => {
+    const rows = [summary(), summary({ id: "job-2", displayName: "保留任务" })];
+    const api = {
+      listTasks: vi.fn().mockResolvedValue(rows),
+      getTask: vi.fn().mockResolvedValue(detail()),
+      controlJob: vi.fn(),
+      retryStep: vi.fn(),
+      deleteTask: vi.fn().mockResolvedValue({ kind: "deleted", id: "job-1" }),
+    };
+    render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "客厅批次" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "删除当前任务" }));
+    expect(api.deleteTask).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+
+    await waitFor(() => expect(api.deleteTask).toHaveBeenCalledWith("job-1"));
+    expect(screen.queryByRole("button", { name: /客厅批次/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /保留任务/ })).toBeInTheDocument();
+  });
+
+  it("bulk deletes with at most two active requests", async () => {
+    const rows = [
+      summary({ id: "job-1", displayName: "任务一" }),
+      summary({ id: "job-2", displayName: "任务二" }),
+      summary({ id: "job-3", displayName: "任务三" }),
+    ];
+    const gates = new Map(rows.map((row) => [row.id, deferred<{ kind: "deleted"; id: string }>()]));
+    let active = 0;
+    let peak = 0;
+    const api = {
+      listTasks: vi.fn().mockResolvedValue(rows),
+      getTask: vi.fn(),
+      controlJob: vi.fn(),
+      retryStep: vi.fn(),
+      deleteTask: vi.fn((id: string) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        return gates.get(id)!.promise.finally(() => { active -= 1; });
+      }),
+    };
+    render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    await screen.findByRole("button", { name: /任务一/ });
+    for (const row of rows) fireEvent.click(screen.getByRole("checkbox", { name: `选择任务 ${row.displayName}` }));
+    fireEvent.click(screen.getByRole("button", { name: "删除所选（3）" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+
+    await waitFor(() => expect(api.deleteTask).toHaveBeenCalledTimes(2));
+    expect(peak).toBe(2);
+    gates.get("job-1")!.resolve({ kind: "deleted", id: "job-1" });
+    await waitFor(() => expect(api.deleteTask).toHaveBeenCalledTimes(3));
+    gates.get("job-2")!.resolve({ kind: "deleted", id: "job-2" });
+    gates.get("job-3")!.resolve({ kind: "deleted", id: "job-3" });
+    await waitFor(() => expect(screen.getByText("暂无任务")).toBeInTheDocument());
+    expect(peak).toBe(2);
+  });
+
+  it("keeps failed deletions visible and reports the cleanup failure", async () => {
+    const api = {
+      listTasks: vi.fn().mockResolvedValue([summary()]),
+      getTask: vi.fn().mockResolvedValue(detail()),
+      controlJob: vi.fn(),
+      retryStep: vi.fn(),
+      deleteTask: vi.fn().mockRejectedValue(new Error("asset cleanup failed")),
+    };
+    render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    await screen.findByRole("heading", { name: "客厅批次" });
+    fireEvent.click(screen.getByRole("button", { name: "删除当前任务" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("1 个任务删除失败");
+    expect(screen.getByRole("button", { name: /客厅批次/ })).toBeInTheDocument();
+  });
+});

@@ -96,6 +96,11 @@ export class WorkbenchApi {
     return response.blob();
   }
 
+  async deleteTask(id: string, signal?: AbortSignal): Promise<{ kind: "deleted"; id: string }> {
+    const response = await this.request(`/tasks/${encodeURIComponent(id)}`, { method: "DELETE", signal });
+    return response.json() as Promise<{ kind: "deleted"; id: string }>;
+  }
+
   controlJob(id: string, action: "pause" | "resume" | "stop"): Promise<{ status: string }> {
     return this.postJson(`/jobs/${encodeURIComponent(id)}/${action}`);
   }
