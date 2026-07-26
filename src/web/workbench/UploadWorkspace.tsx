@@ -19,18 +19,24 @@ export function UploadWorkspace({
   onOpenTask,
   batchDraftStore,
   imageDraftStore,
+  initialMode,
 }: {
   api: UploadApi;
   onOpenTask: (id: string) => void;
   batchDraftStore?: DraftStore;
   imageDraftStore?: ImageDraftStore;
+  initialMode?: Mode;
 }) {
-  const [mode, setMode] = useState<Mode>("batch");
+  const [mode, setMode] = useState<Mode>(initialMode ?? "batch");
   const [models, setModels] = useState<string[] | null>(null);
   const [model, setModel] = useState("");
   const [error, setError] = useState("");
   const batchStore = useMemo(() => batchDraftStore ?? createDraftStore(), [batchDraftStore]);
   const imageStore = useMemo(() => imageDraftStore ?? createImageDraftStore(), [imageDraftStore]);
+
+  useEffect(() => {
+    if (initialMode) setMode(initialMode);
+  }, [initialMode]);
 
   useEffect(() => {
     const controller = new AbortController();

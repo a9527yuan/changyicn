@@ -5,7 +5,8 @@ export type Session = {
   permissions: readonly Permission[];
 };
 
-export type NavPage = "home" | "create" | "tasks" | "results" | "settings";
+export type NavPage = "upload" | "results";
+export type UploadMode = "batch" | "reference" | "prompt";
 export type CreateMode = "batch" | "generate" | "prompt" | "reference";
 export type TaskType = "sofa_pipeline" | "image_generation" | "image_reference_edit";
 export type TaskStatus = "draft" | "queued" | "running" | "paused" | "stopped" | "completed" | "failed";
