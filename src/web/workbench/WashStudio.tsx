@@ -402,6 +402,27 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     }
   };
 
+  const removeProduct = () => {
+    if (draftRef.current.jobId) return;
+    setStage("editing");
+    setNotices([]);
+    edit((current) => ({ ...current, product: null, confirmed: false, submitKey: freshSubmitKey() }));
+  };
+  const removeSupport = (localId: string) => {
+    if (draftRef.current.jobId) return;
+    setStage("editing");
+    setNotices([]);
+    edit((current) => ({ ...current, supports: current.supports.filter((asset) => asset.localId !== localId), confirmed: false, submitKey: freshSubmitKey() }));
+  };
+  const clearSelectedImages = () => {
+    if (draftRef.current.jobId) return;
+    setStage("editing");
+    setRemovedScenes(null);
+    setNotices([]);
+    setStatus("已清空本次选择，可重新添加图片");
+    edit((current) => ({ ...current, product: null, supports: [], scenes: [], confirmed: false, submitKey: freshSubmitKey() }));
+  };
+
   const clearBatch = async () => {
     if (busy || inFlightRef.current) return;
     selectionTokensRef.current.product += 1;
@@ -526,8 +547,9 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
         <label className="wash-picker"><b>结构参考</b><span>可选 0–4 张</span><input aria-label="选择结构参考图" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseMany("supports", input.files).finally(() => { input.value = ""; }); }} /></label>
         <label className="wash-picker"><b>场景图片</b><span>选择 1–100 张</span><input aria-label="选择场景图片" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseMany("scenes", input.files).finally(() => { input.value = ""; }); }} /></label>
       </div>
-      {draft.product ? <AssetCard asset={draft.product} label="主产品" /> : null}
-      {draft.supports.length ? <div className="wash-support-grid">{draft.supports.map((asset) => <AssetCard key={asset.localId} asset={asset} label="结构参考" />)}</div> : null}
+      {draft.product || draft.supports.length || draft.scenes.length ? <div className="wash-picker-tools"><span>删除只会移出网页清单，不会删除电脑原文件。</span><button type="button" aria-label="清空全部已选图片" disabled={contractLocked} onClick={clearSelectedImages}>清空全部图片</button></div> : null}
+      {draft.product ? <AssetCard asset={draft.product} label="主产品" disabled={contractLocked} onRemove={removeProduct} /> : null}
+      {draft.supports.length ? <div className="wash-support-grid">{draft.supports.map((asset) => <AssetCard key={asset.localId} asset={asset} label="结构参考" disabled={contractLocked} onRemove={() => removeSupport(asset.localId)} />)}</div> : null}
     </section>
 
     <section className="wash-panel">
@@ -558,6 +580,6 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
   </div>;
 }
 
-function AssetCard({ asset, label }: { asset: DraftImageAsset; label: string }) {
-  return <article className="wash-asset-card"><FileThumb asset={asset} /><div><small>{label}</small><b>{asset.name}</b><span>{asset.width} × {asset.height} · {(asset.size / 1048576).toFixed(2)} MiB</span></div></article>;
+function AssetCard({ asset, label, disabled, onRemove }: { asset: DraftImageAsset; label: string; disabled?: boolean; onRemove: () => void }) {
+  return <article className="wash-asset-card"><FileThumb asset={asset} /><div><small>{label}</small><b>{asset.name}</b><span>{asset.width} × {asset.height} · {(asset.size / 1048576).toFixed(2)} MiB</span></div><button type="button" aria-label={`删除${label} ${asset.name}`} disabled={disabled} onClick={onRemove}>删除</button></article>;
 }

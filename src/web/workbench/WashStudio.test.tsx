@@ -117,6 +117,34 @@ describe("WashStudio", () => {
     expect(screen.getAllByTestId("scene-name")).toHaveLength(4);
   });
 
+  it("removes product and support images individually and can clear every local selection", async () => {
+    const api = apiMock();
+    const product = file("sofa.png", "product");
+    const supportA = file("support-a.png", "support-a");
+    const supportB = file("support-b.png", "support-b");
+    const scene = file("scene.jpg", "scene");
+    render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} />);
+
+    await choose("选择主产品图片", [product]);
+    await choose("选择结构参考图", [supportA, supportB]);
+    await choose("选择场景图片", [scene]);
+
+    fireEvent.click(screen.getByRole("button", { name: "删除主产品 sofa.png" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除结构参考 support-a.png" }));
+    expect(screen.queryByText("sofa.png")).not.toBeInTheDocument();
+    expect(screen.queryByText("support-a.png")).not.toBeInTheDocument();
+    expect(screen.getByText("support-b.png")).toBeInTheDocument();
+    expect(screen.getByText("scene.jpg")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "清空全部已选图片" }));
+    expect(screen.queryByText("support-b.png")).not.toBeInTheDocument();
+    expect(screen.queryByText("scene.jpg")).not.toBeInTheDocument();
+    expect(product.name).toBe("sofa.png");
+    expect(supportA.name).toBe("support-a.png");
+    expect(scene.name).toBe("scene.jpg");
+    expect(api.createBatchJob).not.toHaveBeenCalled();
+  });
+
   it("removes selected scenes in bulk and restores the unchanged local files with undo", async () => {
     const api = apiMock();
     const first = file("1.jpg");
