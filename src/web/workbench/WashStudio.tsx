@@ -272,20 +272,25 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     }
   };
 
-  const chooseMany = async (kind: "supports" | "scenes", files: FileList | null) => {
+  const chooseMany = async (kind: "supports" | "scenes", files: FileList | File[] | null) => {
     const token = selectionTokensRef.current[kind] + 1;
     selectionTokensRef.current[kind] = token;
     if (!files || draftRef.current.jobId) return;
     const max = kind === "supports" ? 4 : 100;
-    const incoming = Array.from(files).slice(0, max);
+    const incomingFiles = Array.from(files);
+    const incoming = incomingFiles.slice(0, max);
     const candidates: DraftImageAsset[] = [];
-    const messages: string[] = files.length > max ? [`${kind === "supports" ? "结构参考图最多 4 张" : "场景图片最多 100 张"}`] : [];
+    const collectionLabel = kind === "supports" ? "结构参考图" : "场景图片";
+    const messages: string[] = incomingFiles.length > max ? [`${collectionLabel}最多 ${max} 张`] : [];
     const incomingHashes = new Set<string>();
     for (const file of incoming) {
       try {
         const asset = await toAsset(file, kind === "scenes" ? true : undefined);
         if (selectionTokensRef.current[kind] !== token || draftRef.current.jobId) return;
-        if (incomingHashes.has(asset.hash)) { messages.push(`${file.name}：已跳过重复图片`); continue; }
+        if (incomingHashes.has(asset.hash)) {
+          messages.push(`${file.name}：已跳过重复图片`);
+          continue;
+        }
         incomingHashes.add(asset.hash);
         candidates.push(asset);
       } catch (error) {
@@ -296,22 +301,36 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     if (selectionTokensRef.current[kind] !== token) return;
     const latest = draftRef.current;
     if (latest.jobId) return;
+    const existing = latest[kind];
+    const existingHashes = new Set(existing.map((asset) => asset.hash));
     const otherCollection = kind === "supports" ? latest.scenes : latest.supports;
     const otherLabel = kind === "supports" ? "场景图片" : "结构参考图";
-    const next = candidates.filter((asset) => {
+    const accepted: DraftImageAsset[] = [];
+    for (const asset of candidates) {
       if (asset.hash === latest.product?.hash) {
         messages.push(`${asset.name}：主产品不能同时作为场景或结构参考`);
-        return false;
+        continue;
       }
-      if (otherCollection.some((existing) => existing.hash === asset.hash)) {
+      if (existingHashes.has(asset.hash)) {
+        messages.push(`${asset.name}：已在${collectionLabel}清单中`);
+        continue;
+      }
+      if (otherCollection.some((item) => item.hash === asset.hash)) {
         messages.push(`${asset.name}：已与${otherLabel}重复`);
-        return false;
+        continue;
       }
-      return true;
-    });
+      existingHashes.add(asset.hash);
+      accepted.push(asset);
+    }
+    const capacity = Math.max(0, max - existing.length);
+    const added = accepted.slice(0, capacity);
+    if (accepted.length > capacity && !messages.includes(`${collectionLabel}最多 ${max} 张`)) {
+      messages.push(`${collectionLabel}最多 ${max} 张`);
+    }
+    const next = [...existing, ...added];
     if (kind === "scenes") next.sort((a, b) => naturalCompare(a.name, b.name));
     setNotices(messages);
-    edit((current) => ({ ...current, [kind]: next, confirmed: false, submitKey: freshSubmitKey() }));
+    if (added.length) edit((current) => ({ ...current, [kind]: next, confirmed: false, submitKey: freshSubmitKey() }));
   };
   const removeSelectedScenes = () => {
     if (draftRef.current.jobId) return;
@@ -503,9 +522,9 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       </div>
       {customTooLong ? <p className="field-error">补充要求最多 1200 字</p> : null}
       <div className="wash-pickers">
-        <label className="wash-picker"><b>唯一主产品</b><span>选择 1 张产品原图</span><input aria-label="选择主产品图片" type="file" disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseProduct(event.target.files)} /></label>
-        <label className="wash-picker"><b>结构参考</b><span>可选 0–4 张</span><input aria-label="选择结构参考图" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseMany("supports", event.target.files)} /></label>
-        <label className="wash-picker"><b>场景图片</b><span>选择 1–100 张</span><input aria-label="选择场景图片" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void chooseMany("scenes", event.target.files)} /></label>
+        <label className="wash-picker"><b>唯一主产品</b><span>选择 1 张产品原图</span><input aria-label="选择主产品图片" type="file" disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseProduct(input.files).finally(() => { input.value = ""; }); }} /></label>
+        <label className="wash-picker"><b>结构参考</b><span>可选 0–4 张</span><input aria-label="选择结构参考图" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseMany("supports", input.files).finally(() => { input.value = ""; }); }} /></label>
+        <label className="wash-picker"><b>场景图片</b><span>选择 1–100 张</span><input aria-label="选择场景图片" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseMany("scenes", input.files).finally(() => { input.value = ""; }); }} /></label>
       </div>
       {draft.product ? <AssetCard asset={draft.product} label="主产品" /> : null}
       {draft.supports.length ? <div className="wash-support-grid">{draft.supports.map((asset) => <AssetCard key={asset.localId} asset={asset} label="结构参考" />)}</div> : null}

@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DownloadEnvironment } from "../lib/stream-download";
 import { TaskResultGallery } from "./TaskResultGallery";
 import type { TaskStep } from "./types";
 
@@ -85,5 +86,57 @@ describe("TaskResultGallery labels and downloads", () => {
     expect(screen.getByText("左前45度")).toBeInTheDocument();
     expect(screen.getByText("右前45度")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "下载当前图片" })).toHaveAttribute("download", "old-right.png");
+  });
+
+  it("downloads every successful result in one task zip", async () => {
+    const api = { fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })) };
+    const saveBlob = vi.fn();
+    const downloadEnvironment: DownloadEnvironment = { saveBlob };
+    render(<TaskResultGallery
+      api={api}
+      jobId="job-batch"
+      taskName="客厅洗图"
+      downloadEnvironment={downloadEnvironment}
+      steps={[
+        { ...succeeded("front", "001_01_正面.png"), sourceName: "001.png", position: 1 },
+        { ...succeeded("wide", "001_04_远景.png"), kind: "wide", sourceName: "001.png", position: 4 },
+      ]}
+    />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "打包下载 2 张" }));
+
+    await waitFor(() => expect(saveBlob).toHaveBeenCalledTimes(1));
+    expect(saveBlob.mock.calls[0]?.[1]).toBe("客厅洗图-结果.zip");
+    expect(api.fetchResult).toHaveBeenCalledWith("job-batch", "front", undefined);
+    expect(api.fetchResult).toHaveBeenCalledWith("job-batch", "wide", undefined);
+    expect(await screen.findByText("2 张结果已打包下载")).toBeInTheDocument();
+  });
+
+  it("locks repeated batch clicks and reports download failures", async () => {
+    let rejectDownload: (reason?: unknown) => void = () => undefined;
+    const api = {
+      fetchResult: vi.fn()
+        .mockResolvedValueOnce(new Blob(["preview"], { type: "image/png" }))
+        .mockImplementationOnce(() => new Promise<Blob>((_resolve, reject) => { rejectDownload = reject; })),
+    };
+    const saveBlob = vi.fn();
+    render(<TaskResultGallery
+      api={api}
+      jobId="job-failed-download"
+      taskName="失败任务"
+      downloadEnvironment={{ saveBlob }}
+      steps={[succeeded("front", "001_01_正面.png")]}
+    />);
+
+    const button = await screen.findByRole("button", { name: "打包下载 1 张" });
+    fireEvent.click(button);
+    expect(await screen.findByRole("button", { name: "正在打包 1 张…" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "正在打包 1 张…" }));
+    expect(api.fetchResult).toHaveBeenCalledTimes(2);
+
+    rejectDownload(new Error("network"));
+    expect(await screen.findByText("打包下载失败，请稍后重试")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "打包下载 1 张" })).toBeEnabled();
+    expect(saveBlob).not.toHaveBeenCalled();
   });
 });

@@ -2012,14 +2012,35 @@ button:disabled {
   background: #f7f9f6;
 }
 
-.task-result-actions a {
+.task-result-actions a,
+.task-result-actions button {
   padding: 8px 12px;
+  border: 0;
   border-radius: 8px;
   color: #fff;
   background: var(--workbench-green);
   font-size: 11px;
   font-weight: 700;
   text-decoration: none;
+}
+
+.task-result-actions button {
+  cursor: pointer;
+}
+
+.task-result-actions button:disabled {
+  cursor: wait;
+  opacity: 0.62;
+}
+
+.task-result-actions span {
+  margin-right: auto;
+  color: var(--workbench-muted);
+  font-size: 11px;
+}
+
+.task-result-actions span.is-error {
+  color: var(--workbench-danger);
 }
 
 .task-result-strip {

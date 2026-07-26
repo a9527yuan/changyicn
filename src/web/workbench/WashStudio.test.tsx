@@ -97,6 +97,26 @@ describe("WashStudio", () => {
     expect(confirmation).not.toHaveTextContent("右45");
   });
 
+  it("appends later scene selections instead of replacing the existing upload list", async () => {
+    render(<WashStudio api={apiMock()} draftStore={memoryStore()} inspectImage={inspectImage} />);
+
+    await choose("选择场景图片", [file("10.jpg", "ten"), file("2.jpg", "two")]);
+    await choose("选择场景图片", [file("3.jpg", "three"), file("1.jpg", "one")]);
+
+    expect(screen.getAllByTestId("scene-name").map((node) => node.textContent)).toEqual([
+      "1.jpg",
+      "2.jpg",
+      "3.jpg",
+      "10.jpg",
+    ]);
+
+    fireEvent.change(screen.getByLabelText("选择场景图片"), {
+      target: { files: [file("same-as-one.jpg", "one")] },
+    });
+    expect(await screen.findByText(/已在场景图片清单中/)).toBeInTheDocument();
+    expect(screen.getAllByTestId("scene-name")).toHaveLength(4);
+  });
+
   it("removes selected scenes in bulk and restores the unchanged local files with undo", async () => {
     const api = apiMock();
     const first = file("1.jpg");
@@ -277,7 +297,7 @@ describe("WashStudio", () => {
     fireEvent.change(screen.getByLabelText("选择场景图片"), { target: { files: [file("structure-copy.jpg", "shared-structure"), file("unique.jpg", "unique")] } });
     expect(await screen.findByText(/structure-copy.jpg：已与结构参考图重复/)).toBeInTheDocument();
     expect(screen.queryByText("structure-copy.jpg")).not.toBeInTheDocument();
-    expect(screen.getByTestId("scene-name")).toHaveTextContent("unique.jpg");
+    expect(screen.getAllByTestId("scene-name").map((node) => node.textContent)).toEqual(["scene-first.jpg", "unique.jpg"]);
   });
 
   it("blocks confirmation when a restored legacy draft has cross-collection SHA conflicts", async () => {

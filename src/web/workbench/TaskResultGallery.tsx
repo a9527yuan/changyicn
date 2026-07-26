@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { downloadResultGroups, type DownloadEnvironment } from "../lib/stream-download";
 import type { TaskStep } from "./types";
 
 type GalleryApi = {
@@ -23,19 +24,43 @@ export function resultKindLabel(kind: string): string {
   return KIND_LABELS[kind] ?? kind;
 }
 
-export function TaskResultGallery({ api, jobId, steps }: {
+export function TaskResultGallery({ api, jobId, steps, taskName, downloadEnvironment }: {
   api: GalleryApi;
   jobId: string;
   steps: TaskStep[];
+  taskName?: string;
+  downloadEnvironment?: DownloadEnvironment;
 }) {
   const outputs = useMemo(
-    () => steps.filter((step) => step.status === "succeeded" && step.downloadable),
+    () => steps.filter((step) => step.status === "succeeded" && step.downloadable && !step.expired),
     [steps],
   );
   const [selectedId, setSelectedId] = useState("");
   const [preview, setPreview] = useState<PreviewState>({ state: "idle" });
   const [reloadKey, setReloadKey] = useState(0);
+  const [downloadState, setDownloadState] = useState<"idle" | "downloading" | "success" | "error">("idle");
   const selected = outputs.find((step) => step.id === selectedId) ?? outputs.at(-1);
+
+  const downloadAll = async () => {
+    if (downloadState === "downloading" || outputs.length === 0) return;
+    setDownloadState("downloading");
+    try {
+      await downloadResultGroups([{
+        name: `${taskName?.trim() || jobId}-结果`,
+        outputs: outputs.map((output, index) => ({
+          jobId,
+          stepId: output.id,
+          fileName: output.outputName,
+          order: output.position ?? index,
+          downloadable: output.downloadable,
+          expired: output.expired,
+        })),
+      }], api.fetchResult, downloadEnvironment);
+      setDownloadState("success");
+    } catch {
+      setDownloadState("error");
+    }
+  };
 
   useEffect(() => {
     if (!selected) {
@@ -66,8 +91,13 @@ export function TaskResultGallery({ api, jobId, steps }: {
       {preview.state === "error" ? <div className="task-gallery-state"><b>预览加载失败</b><span>只重新读取结果，不会重新生成图片。</span><button type="button" onClick={() => setReloadKey((value) => value + 1)}>重新加载预览</button></div> : null}
       {preview.state === "idle" ? <div className="task-gallery-state"><b>成功结果会在这里自动出现</b><span>当前任务仍在排队或生成中。</span></div> : null}
     </div>
-    {preview.state === "ready" && selected ? <div className="task-result-actions">
-      <a href={preview.url} download={selected.outputName} aria-label="下载当前图片">下载当前图片</a>
+    {outputs.length > 0 ? <div className="task-result-actions">
+      {downloadState === "success" ? <span role="status">{outputs.length} 张结果已打包下载</span> : null}
+      {downloadState === "error" ? <span className="is-error" role="status">打包下载失败，请稍后重试</span> : null}
+      {preview.state === "ready" && selected ? <a href={preview.url} download={selected.outputName} aria-label="下载当前图片">下载当前图片</a> : null}
+      <button type="button" disabled={downloadState === "downloading"} onClick={() => void downloadAll()}>
+        {downloadState === "downloading" ? `正在打包 ${outputs.length} 张…` : `打包下载 ${outputs.length} 张`}
+      </button>
     </div> : null}
     {outputs.length > 0 ? <div className="task-result-strip" role="list" aria-label="已完成结果">
       {outputs.map((output) => <button key={output.id} type="button" role="listitem" aria-label={output.outputName} aria-pressed={output.id === selected?.id} onClick={() => setSelectedId(output.id)}><span>{resultKindLabel(output.kind)}</span><b>{output.outputName}</b></button>)}

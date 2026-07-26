@@ -497,7 +497,7 @@ export function GenerateStudio({
 
       {variant !== "prompt" ? <div className="generate-dropzone" aria-label="参考图拖放区" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); void addFiles(event.dataTransfer.files); }}>
         <div><b>参考图 1–10 张</b><span>第一张是主要参考，可拖入 PNG/JPG/JPEG/WEBP</span></div>
-        <label className="generate-file-button">选择图片<input aria-label="添加参考图" type="file" multiple disabled={locked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => void addFiles(event.target.files ?? [])} /></label>
+        <label className="generate-file-button">选择图片<input aria-label="添加参考图" type="file" multiple disabled={locked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void addFiles(input.files ?? []).finally(() => { input.value = ""; }); }} /></label>
       </div> : null}
 
       {variant !== "prompt" && references.length ? <div className="generate-reference-list" aria-label="参考图列表">{references.map((asset, index) => <article key={asset.localId}>
