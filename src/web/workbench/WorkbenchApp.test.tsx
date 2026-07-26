@@ -31,24 +31,42 @@ describe("WorkbenchApp", () => {
     render(<WorkbenchApp />);
 
     const nav = await screen.findByRole("navigation", { name: "主导航" });
-    for (const label of ["首页", "创作中心", "任务中心", "结果库", "设置"]) {
+    for (const label of ["首页", "批量洗图", "提示词生图", "任务中心", "结果库", "设置"]) {
       expect(within(nav).getByRole("button", { name: label })).toBeInTheDocument();
     }
     expect(screen.getByRole("button", { name: "首页" })).toHaveAttribute("aria-current", "page");
     expect(await screen.findByRole("heading", { name: "工作台总览" })).toBeInTheDocument();
   });
 
+  it("uses the horizontal V2 shell and opens a new independent batch composer", async () => {
+    render(<WorkbenchApp />);
+
+    await screen.findByRole("navigation", { name: "主导航" });
+    expect(screen.queryByText("CREATIVE WORKBENCH")).not.toBeInTheDocument();
+    expect(document.querySelector(".workbench-sidebar")).not.toBeInTheDocument();
+    expect(document.querySelector(".v2-appbar")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "继续上传下一批" }));
+
+    expect(screen.getByRole("dialog", { name: "继续上传下一批" })).toBeInTheDocument();
+    expect(screen.getByText("当前任务继续在后台运行，已有结果不会消失。")).toBeInTheDocument();
+    expect(screen.getByLabelText("选择主产品图片")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭继续上传" }));
+    expect(screen.queryByRole("dialog", { name: "继续上传下一批" })).not.toBeInTheDocument();
+  });
+
   it("switches between legal pages and exposes both creation entries", async () => {
     render(<WorkbenchApp />);
-    await screen.findByRole("navigation", { name: "主导航" });
+    const nav = await screen.findByRole("navigation", { name: "主导航" });
 
-    fireEvent.click(screen.getByRole("button", { name: "创作中心" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "批量洗图" }));
     expect(screen.getByRole("heading", { name: "创作中心" })).toBeInTheDocument();
     expect(screen.getAllByText("批量洗图").length).toBeGreaterThan(0);
-    expect(screen.getByText("提示词生图")).toBeInTheDocument();
-    expect(window.location.hash).toBe("#/create");
+    expect(screen.getAllByText("提示词生图").length).toBeGreaterThan(0);
+    expect(window.location.hash).toBe("#/create/batch");
 
-    fireEvent.click(screen.getByRole("button", { name: "任务中心" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "任务中心" }));
     expect(screen.getByRole("heading", { name: "任务中心" })).toBeInTheDocument();
     expect(await screen.findByText("暂无任务")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "任务中心" })).toHaveAttribute("aria-current", "page");
@@ -130,13 +148,13 @@ describe("WorkbenchApp", () => {
     render(<WorkbenchApp />);
     await screen.findByRole("heading", { name: "工作台总览" });
 
-    fireEvent.click(screen.getByRole("button", { name: /批量洗图/ }));
+    fireEvent.click(within(screen.getByRole("main")).getByRole("button", { name: /批量洗图/ }));
 
     expect(await screen.findByLabelText("选择主产品图片")).toBeInTheDocument();
     expect(window.location.hash).toBe("#/create/batch");
-    expect(screen.getByRole("button", { name: "批量洗图" })).toHaveAttribute("aria-current", "page");
+    expect(within(screen.getByRole("navigation", { name: "创作子导航" })).getByRole("button", { name: "批量洗图" })).toHaveAttribute("aria-current", "page");
 
-    fireEvent.click(screen.getByRole("button", { name: "提示词创作" }));
+    fireEvent.click(within(screen.getByRole("navigation", { name: "创作子导航" })).getByRole("button", { name: "提示词创作" }));
     expect(window.location.hash).toBe("#/create/generate");
     expect(screen.getByRole("heading", { name: "提示词创作" })).toBeInTheDocument();
   });
@@ -147,8 +165,8 @@ describe("WorkbenchApp", () => {
     render(<WorkbenchApp />);
 
     expect(await screen.findByRole("heading", { name: "提示词创作" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "批量洗图" })).not.toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("button", { name: "提示词创作" })).toHaveAttribute("aria-current", "page");
+    expect(within(screen.getByRole("navigation", { name: "创作子导航" })).getByRole("button", { name: "批量洗图" })).not.toHaveAttribute("aria-current", "page");
+    expect(within(screen.getByRole("navigation", { name: "创作子导航" })).getByRole("button", { name: "提示词创作" })).toHaveAttribute("aria-current", "page");
     expect(window.location.hash).toBe("#/create/generate");
   });
 });
