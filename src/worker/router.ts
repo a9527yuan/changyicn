@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { buildScenePlan, safeGroupName } from "../shared/naming";
 import type { CreateBatchJobInput, ImageJobInput, ImageJobOutput, ImageRatio, TaskKind } from "../shared/contracts";
 import { SESSION_COOKIE, clearSessionCookie, createSession, passwordMatches, readSession, revokeSession, sessionCookie } from "./auth-session";
+import { deleteOwnedTask } from "./task-deletion";
 
 export type Env = {
   DB: D1Database;
@@ -370,6 +371,17 @@ export function createApp() {
   app.use("/api/tasks", async (c, next) => {
     const denied = await authenticate(c); if (denied) return denied;
     await next();
+  });
+  app.use("/api/tasks/*", async (c, next) => {
+    const denied = await authenticate(c); if (denied) return denied;
+    await next();
+  });
+
+  app.delete("/api/tasks/:id", async (c) => {
+    const result = await deleteOwnedTask(c.env, c.req.param("id"), c.get("owner"));
+    if (result.kind === "not-found") return c.json({ error: "not-found" }, 404);
+    if (result.kind === "asset-cleanup-failed") return c.json({ error: "asset-cleanup-failed" }, 503);
+    return c.json(result);
   });
 
   app.get("/api/tasks", async (c) => {

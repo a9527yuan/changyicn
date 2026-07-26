@@ -31,6 +31,8 @@ const NUMBER: Record<StepKind, string> = {
   front: "01",
   left45: "02",
   right45: "03",
+  side: "02",
+  close: "03",
   wide: "04",
 };
 

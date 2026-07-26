@@ -155,6 +155,14 @@ describe("owner task summaries", () => {
     expect(JSON.stringify(body)).not.toContain("不得泄露");
   });
 
+  it("authenticates task deletion routes and hides missing tasks", async () => {
+    const context = setup();
+    const anonymous = await context.app.request("/api/tasks/missing", { method: "DELETE" }, context.env);
+    const owned = await context.app.request("/api/tasks/missing", { method: "DELETE", headers: { Authorization: "Bearer owner" } }, context.env);
+    expect(anonymous.status).toBe(401);
+    expect(owned.status).toBe(404);
+  });
+
   it("accepts unified cookies and legacy owner auth with the same owner semantics", async () => {
     const context = setup();
     context.DB.sessionOwner = "owner";
