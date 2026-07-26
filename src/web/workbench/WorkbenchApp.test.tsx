@@ -89,4 +89,5 @@ describe("WorkbenchApp two-page shell", () => {
     expect(mainSource).not.toMatch(/LiveWorkbench|from ["']\.\/App["']|legacy/);
     expect(sources).not.toMatch(/localStorage\.setItem|sessionStorage\.setItem/);
   });
+
 });

@@ -94,9 +94,7 @@ function AuthStartup() {
   return (
     <main className="auth-screen auth-startup" aria-busy="true">
       <div className="auth-card auth-startup-card">
-        <span className="brand-mark" aria-hidden="true">CY</span>
-        <p className="auth-eyebrow">畅易图像工作台</p>
-        <p className="auth-status" role="status">正在恢复工作台</p>
+        <p className="auth-status" role="status">正在恢复会话</p>
       </div>
     </main>
   );
@@ -137,14 +135,9 @@ function LoginScreen({
   return (
     <main className="auth-screen">
       <section className="auth-card" aria-labelledby="login-title">
-        <div className="auth-brand">
-          <span className="brand-mark" aria-hidden="true">CY</span>
-          <div>
-            <p className="auth-eyebrow">CHANGYI CREATIVE SUITE</p>
-            <h1 id="login-title">畅易图像工作台</h1>
-          </div>
-        </div>
-        <p className="auth-intro">使用工作台密码继续。已登录设备将通过安全 Cookie 自动恢复会话。</p>
+        <p className="auth-eyebrow">SECURE ACCESS</p>
+        <h1 id="login-title">登录</h1>
+        <p className="auth-intro">输入密码继续。已登录设备会通过安全 Cookie 自动恢复会话。</p>
         <form className="auth-form" onSubmit={submit}>
           <label htmlFor="workbench-password">密码</label>
           <div className="password-field">

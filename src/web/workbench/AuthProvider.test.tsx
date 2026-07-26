@@ -44,7 +44,7 @@ describe("AuthProvider", () => {
 
     render(<AuthProvider><SessionProbe /></AuthProvider>);
 
-    expect(screen.getByText("正在恢复工作台")).toBeInTheDocument();
+    expect(screen.getByText("正在恢复会话")).toBeInTheDocument();
     expect(await screen.findByText("会话：admin")).toBeInTheDocument();
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledWith("/api/auth/me", {
@@ -58,7 +58,7 @@ describe("AuthProvider", () => {
 
     render(<AuthProvider><SessionProbe /></AuthProvider>);
 
-    expect(await screen.findByRole("heading", { name: "畅易图像工作台" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "登录" })).toBeInTheDocument();
     expect(screen.getByLabelText("密码")).toHaveAttribute("type", "password");
     expect(screen.queryByText("管理员")).not.toBeInTheDocument();
     expect(screen.queryByText("员工")).not.toBeInTheDocument();
@@ -106,7 +106,7 @@ describe("AuthProvider", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
 
-    expect(await screen.findByRole("heading", { name: "畅易图像工作台" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "登录" })).toBeInTheDocument();
     expect(fetch).toHaveBeenLastCalledWith("/api/auth/logout", {
       credentials: "same-origin",
       headers: { "X-Changyi-Request": "workbench" },
@@ -132,7 +132,7 @@ describe("AuthProvider", () => {
     fireEvent.click(screen.getByRole("button", { name: "读取任务" }));
 
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "畅易图像工作台" })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "登录" })).toBeInTheDocument();
     });
   });
 
@@ -180,7 +180,7 @@ describe("AuthProvider", () => {
     const failed = render(
       <AuthProvider api={retryApi}><NamedSessionProbe name="retry" /></AuthProvider>,
     );
-    await screen.findByRole("heading", { name: "畅易图像工作台" });
+    await screen.findByRole("heading", { name: "登录" });
     failed.unmount();
 
     render(<AuthProvider api={retryApi}><NamedSessionProbe name="retry" /></AuthProvider>);

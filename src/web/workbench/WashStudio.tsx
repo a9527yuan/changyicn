@@ -190,7 +190,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       if (active && restored && !dirtyRef.current) {
         draftRef.current = restored;
         setDraft(restored);
-        if (restored.jobId) setStatus(restored.confirmed ? "任务已提交，可前往任务中心查看" : "已恢复本机草稿，可继续上传缺失文件");
+        if (restored.jobId) setStatus(restored.confirmed ? "任务已提交，可前往结果查看" : "已恢复本机草稿，可继续上传缺失文件");
       }
       if (active) setReady(true);
     })();
@@ -453,7 +453,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       if (!isCurrentExecution(execution)) return;
       await commit({ ...draftRef.current, confirmed: true }, execution);
       if (!isCurrentExecution(execution)) return;
-      setCurrentStatus("任务已提交，正在前往任务中心");
+      setCurrentStatus("任务已提交，正在前往结果");
       onOpenTask?.(jobId);
     } catch (error) {
       if (isCurrentExecution(execution) && !execution.controller.signal.aborted) {
@@ -512,7 +512,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
         {!contractLocked ? <button className="primary-action" type="button" disabled={busy || hashConflicts.length > 0} onClick={() => void execute()}>{busy ? "正在上传…" : "确认执行"}</button> : null}
       </section> : null}
       {draft.jobId && !draft.confirmed ? <button className="primary-action" type="button" disabled={busy || hashConflicts.length > 0} onClick={() => void execute()}>{busy ? "正在上传…" : "继续上传缺失文件"}</button> : null}
-      {draft.jobId && draft.confirmed ? <button className="primary-action" type="button" onClick={() => onOpenTask?.(draft.jobId!)}>查看任务中心</button> : null}
+      {draft.jobId && draft.confirmed ? <button className="primary-action" type="button" onClick={() => onOpenTask?.(draft.jobId!)}>查看结果</button> : null}
       {status ? <p className="wash-status" aria-live="polite">{status}</p> : null}
     </section>
   </div>;
