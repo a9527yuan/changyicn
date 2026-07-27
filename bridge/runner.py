@@ -2,7 +2,7 @@ from __future__ import annotations
 import json,os,re,threading,time
 from .client import BridgeClient,ImageResultError,MAX_REFERENCE_BYTES
 from .prompts import ANGLE_PROMPTS,REPLACE_PROMPT,build_sofa_prompt
-from .concurrency import AdaptiveConcurrencyController
+from .concurrency import AdaptiveConcurrencyController,failure_details
 from .scheduler import BridgeScheduler
 RATIOS={'auto','square','landscape','wide','portrait','source'}
 def required(name):
@@ -204,6 +204,7 @@ def run(
     print("Changyi local image bridge started; waiting for confirmed tasks...")
     next_heartbeat = 0.0
     cached_models = []
+    model_probe_auth_blocked = False
     try:
         while True:
             now = monotonic()
@@ -212,20 +213,31 @@ def run(
                 try:
                     if hasattr(client, "models"):
                         cached_models = client.models()
-                        if runtime.get("authBlocked"):
+                        if model_probe_auth_blocked:
                             controller.clear_auth_block()
+                            model_probe_auth_blocked = False
                             runtime = controller.snapshot(scheduler.active_workers)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    controller.record_failure(exc)
+                    _, error_kind = failure_details(exc)
+                    if error_kind == "authentication":
+                        model_probe_auth_blocked = True
+                    runtime = controller.snapshot(scheduler.active_workers)
                 try:
                     client.heartbeat(cached_models, runtime=runtime)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    controller.record_failure(exc)
+                    _, error_kind = failure_details(exc)
+                    if error_kind == "authentication":
+                        model_probe_auth_blocked = False
                 next_heartbeat = now + 10
             try:
                 scheduler.tick()
             except Exception as exc:
                 controller.record_failure(exc)
+                _, error_kind = failure_details(exc)
+                if error_kind == "authentication":
+                    model_probe_auth_blocked = False
             sleep(1 if scheduler.active_workers else 3)
     except KeyboardInterrupt:
         scheduler.stop_claiming()

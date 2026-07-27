@@ -3,6 +3,7 @@ import threading
 import time
 import unittest
 
+from bridge.concurrency import AdaptiveConcurrencyController
 from bridge.scheduler import BridgeScheduler
 
 
@@ -320,6 +321,116 @@ class BridgeSchedulerTests(unittest.TestCase):
         self.assertEqual(0, scheduler.active_workers)
         self.assertEqual([coordinator_thread], controller.record_threads)
 
+
+    def test_duplicate_active_step_id_is_not_started_or_overwritten(self):
+        release = threading.Event()
+        started = queue.Queue()
+
+        def process(client, claimed_step, model):
+            started.put(claimed_step["id"])
+            release.wait()
+
+        scheduler, coordinator, _ = self.make_scheduler(
+            [step("same"), step("same"), step("third")], process
+        )
+        try:
+            scheduler.tick()
+            self.assertEqual("same", started.get(timeout=1))
+            time.sleep(0.02)
+            self.assertEqual(2, coordinator.claim_calls)
+            self.assertEqual(1, scheduler.active_workers)
+            self.assertTrue(started.empty())
+            scheduler.tick()
+            self.assertEqual("third", started.get(timeout=1))
+            self.assertEqual(2, scheduler.active_workers)
+        finally:
+            release.set()
+            scheduler.close(0.2)
+
+    def test_base_exception_posts_outcome_and_frees_slot(self):
+        finished = threading.Event()
+
+        def process(client, claimed_step, model):
+            finished.set()
+            raise SystemExit("worker stopped")
+
+        scheduler, _, controller = self.make_scheduler([step("one")], process, capacity=1)
+        scheduler.tick()
+        finished.wait(1)
+        wait_for(lambda: all(not thread.is_alive() for thread in scheduler._in_flight.values()))
+        scheduler.stop_claiming()
+        scheduler.tick()
+
+        self.assertEqual(0, scheduler.active_workers)
+        self.assertIsInstance(controller.failures[0], SystemExit)
+
+    def test_thread_start_failure_removes_phantom_and_stops_claim_loop(self):
+        class StartFailure(RuntimeError):
+            pass
+
+        class BrokenThread:
+            def start(self):
+                raise StartFailure("cannot start")
+
+        coordinator = FakeCoordinator([step("one"), step("two")])
+        controller = FakeController()
+        scheduler = BridgeScheduler(
+            coordinator=coordinator,
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=lambda client, claimed_step, model: None,
+            thread_factory=lambda **kwargs: BrokenThread(),
+        )
+
+        scheduler.tick()
+        scheduler.close(grace_seconds=0)
+
+        self.assertEqual(1, coordinator.claim_calls)
+        self.assertEqual(0, scheduler.active_workers)
+        self.assertIsInstance(controller.failures[0], StartFailure)
+
+    def test_real_controller_rate_limit_outcome_enters_protection(self):
+        controller = AdaptiveConcurrencyController(2)
+
+        def process(client, claimed_step, model):
+            raise TaggedError(429)
+
+        scheduler = BridgeScheduler(
+            coordinator=FakeCoordinator([step("one")]),
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=process,
+        )
+        scheduler.tick()
+        wait_for(lambda: all(not thread.is_alive() for thread in scheduler._in_flight.values()))
+        scheduler.stop_claiming()
+        scheduler.tick()
+
+        self.assertEqual(1, controller.capacity)
+        self.assertEqual("single_protection", controller.snapshot(0)["mode"])
+
+    def test_real_controller_auth_outcome_blocks_capacity(self):
+        controller = AdaptiveConcurrencyController(2)
+
+        def process(client, claimed_step, model):
+            raise TaggedError(401)
+
+        scheduler = BridgeScheduler(
+            coordinator=FakeCoordinator([step("one")]),
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=process,
+        )
+        scheduler.tick()
+        wait_for(lambda: all(not thread.is_alive() for thread in scheduler._in_flight.values()))
+        scheduler.stop_claiming()
+        scheduler.tick()
+
+        self.assertEqual(0, controller.capacity)
+        self.assertEqual("auth_blocked", controller.snapshot(0)["mode"])
 
 if __name__ == "__main__":
     unittest.main()

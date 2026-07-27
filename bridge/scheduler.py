@@ -3,13 +3,12 @@ import queue
 import threading
 import time
 
-from .concurrency import failure_details
 
 
 @dataclass(frozen=True)
 class WorkerOutcome:
     step_id: str
-    error: Exception | None
+    error: BaseException | None
 
 
 class BridgeScheduler:
@@ -21,6 +20,7 @@ class BridgeScheduler:
         model,
         process,
         sleep=time.sleep,
+        thread_factory=threading.Thread,
     ):
         self.coordinator = coordinator
         self.worker_factory = worker_factory
@@ -28,6 +28,7 @@ class BridgeScheduler:
         self.model = model
         self.process = process
         self.sleep = sleep
+        self.thread_factory = thread_factory
         self._outcomes = queue.SimpleQueue()
         self._in_flight = {}
         self._claiming = True
@@ -43,14 +44,21 @@ class BridgeScheduler:
             if step is None:
                 break
             step_id = self._step_id(step)
-            thread = threading.Thread(
-                target=self._run_worker,
-                args=(step_id, step),
-                daemon=True,
-                name=f"bridge-worker-{step_id}",
-            )
-            self._in_flight[step_id] = thread
-            thread.start()
+            if step_id in self._in_flight:
+                break
+            try:
+                thread = self.thread_factory(
+                    target=self._run_worker,
+                    args=(step_id, step),
+                    daemon=True,
+                    name=f"bridge-worker-{step_id}",
+                )
+                self._in_flight[step_id] = thread
+                thread.start()
+            except Exception as exc:
+                self._in_flight.pop(step_id, None)
+                self.controller.record_failure(exc)
+                break
 
     def stop_claiming(self):
         self._claiming = False
@@ -72,9 +80,10 @@ class BridgeScheduler:
         error = None
         try:
             self.process(self.worker_factory(), step, self.model)
-        except Exception as exc:
+        except BaseException as exc:
             error = exc
-        self._outcomes.put(WorkerOutcome(step_id, error))
+        finally:
+            self._outcomes.put(WorkerOutcome(step_id, error))
 
     def _drain_outcomes(self):
         while True:
@@ -86,7 +95,6 @@ class BridgeScheduler:
             if outcome.error is None:
                 self.controller.record_success()
             else:
-                failure_details(outcome.error)
                 self.controller.record_failure(outcome.error)
 
     @staticmethod

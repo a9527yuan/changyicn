@@ -11,7 +11,7 @@ from email.message import Message
 from unittest.mock import patch
 
 from bridge.client import BridgeClient, ImageResultError, UrlTransport, validate_public_https_url
-from bridge.concurrency import failure_details
+from bridge.concurrency import AdaptiveConcurrencyController, failure_details
 from bridge.runner import (
     bounded_int_env,
     process_step,
@@ -260,6 +260,10 @@ class EnvironmentTests(unittest.TestCase):
                     parse()
 
 
+class StatusError(RuntimeError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"HTTP {status}")
 class RunTests(unittest.TestCase):
     def test_runner_composes_coordinator_and_fresh_workers_with_same_timeout(self):
         created = []
@@ -342,7 +346,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual([0, 1], controller.snapshots)
         self.assertEqual(1, client.heartbeats[1][1]["activeWorkers"])
 
-    def test_auth_block_clears_only_after_successful_model_discovery(self):
+    def test_non_auth_model_failure_does_not_authorize_clearing_auth_block(self):
         clock = FakeClock()
         scheduler = FakeScheduler(active_sequence=(0,), interrupt_after=5)
         controller = FakeRuntimeController(auth_blocked=True)
@@ -363,10 +367,10 @@ class RunTests(unittest.TestCase):
             monotonic=clock.monotonic,
         )
 
-        self.assertEqual(1, controller.clears)
+        self.assertEqual(0, controller.clears)
         self.assertEqual(2, len(client.heartbeats))
         self.assertTrue(client.heartbeats[0][1]["authBlocked"])
-        self.assertFalse(client.heartbeats[1][1]["authBlocked"])
+        self.assertTrue(client.heartbeats[1][1]["authBlocked"])
 
     def test_runner_has_no_serial_global_circuit_state_or_fixed_backoffs(self):
         source = inspect.getsource(run)
@@ -406,6 +410,95 @@ class RunTests(unittest.TestCase):
 
         self.assertEqual(1, scheduler.stop_calls)
         self.assertEqual([10], scheduler.close_calls)
+
+    def test_runner_tick_rate_limit_is_recorded_by_real_controller(self):
+        class RateLimitScheduler(FakeScheduler):
+            def tick(self):
+                self.ticks += 1
+                if self.ticks == 1:
+                    raise StatusError(429)
+                raise KeyboardInterrupt
+
+        controller = AdaptiveConcurrencyController(2)
+        run(
+            client=RuntimeClient(([],)),
+            worker_factory=lambda: object(),
+            controller=controller,
+            scheduler_factory=lambda **kwargs: RateLimitScheduler(),
+            model="image-model",
+            sleep=lambda seconds: None,
+            monotonic=lambda: 0.0,
+        )
+
+        self.assertEqual(1, controller.capacity)
+        self.assertEqual("single_protection", controller.snapshot(0)["mode"])
+
+    def test_model_probe_auth_failure_blocks_claim_capacity(self):
+        controller = AdaptiveConcurrencyController(2)
+        scheduler = FakeScheduler(interrupt_after=2)
+        run(
+            client=RuntimeClient((StatusError(401),)),
+            worker_factory=lambda: object(),
+            controller=controller,
+            scheduler_factory=lambda **kwargs: scheduler,
+            model="image-model",
+            sleep=lambda seconds: None,
+            monotonic=lambda: 0.0,
+        )
+
+        self.assertEqual(0, controller.capacity)
+        self.assertEqual("auth_blocked", controller.snapshot(0)["mode"])
+
+    def test_successful_probe_clears_only_its_own_prior_auth_block(self):
+        clock = FakeClock()
+        controller = AdaptiveConcurrencyController(2)
+        scheduler = FakeScheduler(interrupt_after=5)
+
+        def sleep_and_check(seconds):
+            clock.sleep(3)
+            if len(clock.sleeps) == 1:
+                self.assertEqual(0, controller.capacity)
+
+        run(
+            client=RuntimeClient((StatusError(401), ["model-a"])),
+            worker_factory=lambda: object(),
+            controller=controller,
+            scheduler_factory=lambda **kwargs: scheduler,
+            model="image-model",
+            sleep=sleep_and_check,
+            monotonic=clock.monotonic,
+        )
+
+        self.assertEqual(2, controller.capacity)
+        self.assertEqual("dual", controller.snapshot(0)["mode"])
+
+    def test_heartbeat_auth_block_is_not_cleared_by_model_discovery(self):
+        class HeartbeatAuthClient(RuntimeClient):
+            def __init__(self):
+                super().__init__((["model-a"], ["model-b"]))
+                self.attempts = 0
+
+            def heartbeat(self, models, runtime=None):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise StatusError(401)
+                super().heartbeat(models, runtime)
+
+        clock = FakeClock()
+        controller = AdaptiveConcurrencyController(2)
+        scheduler = FakeScheduler(interrupt_after=5)
+        run(
+            client=HeartbeatAuthClient(),
+            worker_factory=lambda: object(),
+            controller=controller,
+            scheduler_factory=lambda **kwargs: scheduler,
+            model="image-model",
+            sleep=lambda seconds: clock.sleep(3),
+            monotonic=clock.monotonic,
+        )
+
+        self.assertEqual(0, controller.capacity)
+        self.assertEqual("auth_blocked", controller.snapshot(0)["mode"])
 
     def test_network_timeout_is_classified_as_transient_upstream(self):
         status, error_kind = failure_details(TimeoutError("image request timed out"))
