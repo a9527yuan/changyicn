@@ -185,6 +185,15 @@ def run(
         max_workers, adaptive=adaptive
     )
     model = model or required("CLI_PROXY_IMAGE_MODEL")
+    initial_runtime = controller.snapshot(0)
+    model_probe_auth_blocked = False
+    non_model_auth_blocked = bool(initial_runtime.get("authBlocked"))
+
+    def record_non_model_auth(error):
+        nonlocal non_model_auth_blocked
+        _, error_kind = failure_details(error)
+        if error_kind == "authentication":
+            non_model_auth_blocked = True
 
     def scheduled_process(worker, step, selected_model):
         _process_with_heartbeat(worker, step, selected_model, process)
@@ -200,44 +209,43 @@ def run(
         model=model,
         process=scheduled_process,
         sleep=sleep,
+        on_failure=record_non_model_auth,
     )
     print("Changyi local image bridge started; waiting for confirmed tasks...")
     next_heartbeat = 0.0
     cached_models = []
-    model_probe_auth_blocked = False
     try:
         while True:
             now = monotonic()
             if now >= next_heartbeat and hasattr(client, "heartbeat"):
                 runtime = controller.snapshot(scheduler.active_workers)
+                was_auth_blocked = bool(runtime.get("authBlocked"))
                 try:
                     if hasattr(client, "models"):
                         cached_models = client.models()
-                        if model_probe_auth_blocked:
+                        if model_probe_auth_blocked and not non_model_auth_blocked:
                             controller.clear_auth_block()
                             model_probe_auth_blocked = False
                             runtime = controller.snapshot(scheduler.active_workers)
                 except Exception as exc:
                     controller.record_failure(exc)
                     _, error_kind = failure_details(exc)
-                    if error_kind == "authentication":
+                    if error_kind == "authentication" and (
+                        not was_auth_blocked or model_probe_auth_blocked
+                    ):
                         model_probe_auth_blocked = True
                     runtime = controller.snapshot(scheduler.active_workers)
                 try:
                     client.heartbeat(cached_models, runtime=runtime)
                 except Exception as exc:
                     controller.record_failure(exc)
-                    _, error_kind = failure_details(exc)
-                    if error_kind == "authentication":
-                        model_probe_auth_blocked = False
+                    record_non_model_auth(exc)
                 next_heartbeat = now + 10
             try:
                 scheduler.tick()
             except Exception as exc:
                 controller.record_failure(exc)
-                _, error_kind = failure_details(exc)
-                if error_kind == "authentication":
-                    model_probe_auth_blocked = False
+                record_non_model_auth(exc)
             sleep(1 if scheduler.active_workers else 3)
     except KeyboardInterrupt:
         scheduler.stop_claiming()

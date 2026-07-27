@@ -21,6 +21,7 @@ class BridgeScheduler:
         process,
         sleep=time.sleep,
         thread_factory=threading.Thread,
+        on_failure=None,
     ):
         self.coordinator = coordinator
         self.worker_factory = worker_factory
@@ -29,6 +30,7 @@ class BridgeScheduler:
         self.process = process
         self.sleep = sleep
         self.thread_factory = thread_factory
+        self.on_failure = on_failure if on_failure is not None else (lambda error: None)
         self._outcomes = queue.SimpleQueue()
         self._in_flight = {}
         self._claiming = True
@@ -57,7 +59,7 @@ class BridgeScheduler:
                 thread.start()
             except Exception as exc:
                 self._in_flight.pop(step_id, None)
-                self.controller.record_failure(exc)
+                self._record_failure(exc)
                 break
 
     def stop_claiming(self):
@@ -95,7 +97,13 @@ class BridgeScheduler:
             if outcome.error is None:
                 self.controller.record_success()
             else:
-                self.controller.record_failure(outcome.error)
+                self._record_failure(outcome.error)
+
+    def _record_failure(self, error):
+        try:
+            self.controller.record_failure(error)
+        finally:
+            self.on_failure(error)
 
     @staticmethod
     def _step_id(step):

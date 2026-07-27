@@ -374,6 +374,7 @@ class BridgeSchedulerTests(unittest.TestCase):
 
         coordinator = FakeCoordinator([step("one"), step("two")])
         controller = FakeController()
+        reported = []
         scheduler = BridgeScheduler(
             coordinator=coordinator,
             worker_factory=lambda: object(),
@@ -381,6 +382,7 @@ class BridgeSchedulerTests(unittest.TestCase):
             model="model-a",
             process=lambda client, claimed_step, model: None,
             thread_factory=lambda **kwargs: BrokenThread(),
+            on_failure=reported.append,
         )
 
         scheduler.tick()
@@ -389,6 +391,7 @@ class BridgeSchedulerTests(unittest.TestCase):
         self.assertEqual(1, coordinator.claim_calls)
         self.assertEqual(0, scheduler.active_workers)
         self.assertIsInstance(controller.failures[0], StartFailure)
+        self.assertIs(reported[0], controller.failures[0])
 
     def test_real_controller_rate_limit_outcome_enters_protection(self):
         controller = AdaptiveConcurrencyController(2)
@@ -431,6 +434,42 @@ class BridgeSchedulerTests(unittest.TestCase):
 
         self.assertEqual(0, controller.capacity)
         self.assertEqual("auth_blocked", controller.snapshot(0)["mode"])
+
+    def test_on_failure_reports_worker_auth_and_remains_optional(self):
+        reported = []
+        controller = FakeController(capacity=1)
+        scheduler = BridgeScheduler(
+            coordinator=FakeCoordinator([step("one")]),
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=lambda client, claimed_step, model: (_ for _ in ()).throw(
+                TaggedError(401)
+            ),
+            on_failure=reported.append,
+        )
+        scheduler.tick()
+        wait_for(lambda: all(not thread.is_alive() for thread in scheduler._in_flight.values()))
+        scheduler.stop_claiming()
+        scheduler.tick()
+
+        self.assertEqual(1, len(reported))
+        self.assertIs(reported[0], controller.failures[0])
+
+        optional = BridgeScheduler(
+            coordinator=FakeCoordinator([step("two")]),
+            worker_factory=lambda: object(),
+            controller=FakeController(capacity=1),
+            model="model-a",
+            process=lambda client, claimed_step, model: (_ for _ in ()).throw(
+                TaggedError(401)
+            ),
+        )
+        optional.tick()
+        wait_for(lambda: all(not thread.is_alive() for thread in optional._in_flight.values()))
+        optional.stop_claiming()
+        optional.tick()
+        self.assertEqual(0, optional.active_workers)
 
 if __name__ == "__main__":
     unittest.main()

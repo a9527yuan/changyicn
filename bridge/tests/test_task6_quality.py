@@ -343,7 +343,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(2, len(client.heartbeats))
         self.assertEqual(["model-a"], client.heartbeats[0][0])
         self.assertEqual(["model-b"], client.heartbeats[1][0])
-        self.assertEqual([0, 1], controller.snapshots)
+        self.assertEqual([0, 0, 1], controller.snapshots)
         self.assertEqual(1, client.heartbeats[1][1]["activeWorkers"])
 
     def test_non_auth_model_failure_does_not_authorize_clearing_auth_block(self):
@@ -492,6 +492,56 @@ class RunTests(unittest.TestCase):
             worker_factory=lambda: object(),
             controller=controller,
             scheduler_factory=lambda **kwargs: scheduler,
+            model="image-model",
+            sleep=lambda seconds: clock.sleep(3),
+            monotonic=clock.monotonic,
+        )
+
+        self.assertEqual(0, controller.capacity)
+        self.assertEqual("auth_blocked", controller.snapshot(0)["mode"])
+
+    def test_preblocked_controller_is_not_reowned_by_model_probe_auth(self):
+        clock = FakeClock()
+        controller = AdaptiveConcurrencyController(2)
+        controller.record_failure(StatusError(401))
+        scheduler = FakeScheduler(interrupt_after=5)
+
+        run(
+            client=RuntimeClient((StatusError(401), ["model-a"])),
+            worker_factory=lambda: object(),
+            controller=controller,
+            scheduler_factory=lambda **kwargs: scheduler,
+            model="image-model",
+            sleep=lambda seconds: clock.sleep(3),
+            monotonic=clock.monotonic,
+        )
+
+        self.assertEqual(0, controller.capacity)
+        self.assertEqual("auth_blocked", controller.snapshot(0)["mode"])
+
+    def test_worker_auth_after_model_auth_prevents_model_probe_clear(self):
+        class WorkerAuthScheduler(FakeScheduler):
+            def __init__(self, on_failure):
+                super().__init__(interrupt_after=5)
+                self.on_failure = on_failure
+
+            def tick(self):
+                self.ticks += 1
+                if self.ticks == 1:
+                    self.on_failure(StatusError(401))
+                if self.ticks >= self.interrupt_after:
+                    raise KeyboardInterrupt
+
+        clock = FakeClock()
+        controller = AdaptiveConcurrencyController(2)
+
+        run(
+            client=RuntimeClient((StatusError(401), ["model-a"])),
+            worker_factory=lambda: object(),
+            controller=controller,
+            scheduler_factory=lambda **kwargs: WorkerAuthScheduler(
+                kwargs["on_failure"]
+            ),
             model="image-model",
             sleep=lambda seconds: clock.sleep(3),
             monotonic=clock.monotonic,
