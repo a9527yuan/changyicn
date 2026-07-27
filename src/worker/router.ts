@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { buildScenePlan, safeGroupName } from "../shared/naming";
 import type { CreateBatchJobInput, ImageJobInput, ImageJobOutput, ImageRatio, TaskKind } from "../shared/contracts";
 import { SESSION_COOKIE, clearSessionCookie, createSession, passwordMatches, readSession, revokeSession, sessionCookie } from "./auth-session";
+import { parseBridgeRuntime } from "./bridge-runtime";
 import { deleteOwnedTask } from "./task-deletion";
 
 export type Env = {
@@ -314,11 +315,13 @@ export function createApp() {
     const value = body as { models?: unknown; timestamp?: unknown; claimToken?: unknown };
     if (!Array.isArray(value.models) || value.models.length > 500 || value.models.some((id) => typeof id !== "string" || !id || id.length > 128)) return c.json({ error: "invalid-models" }, 400);
     if (!Number.isFinite(value.timestamp) || !Number.isInteger(value.timestamp) || Math.abs(Number(value.timestamp) * 1000 - Date.now()) > 86_400_000) return c.json({ error: "invalid-timestamp" }, 400);
+    const runtime = parseBridgeRuntime(value as Record<string, unknown>);
+    if (!runtime) return c.json({ error: "invalid-runtime" }, 400);
     if (value.claimToken !== null && value.claimToken !== undefined && (typeof value.claimToken !== "string" || value.claimToken.length > 128)) return c.json({ error: "invalid-claim-token" }, 400);
     const modelsJson = JSON.stringify(value.models);
     if (modelsJson.length > 65536) return c.json({ error: "payload-too-large" }, 413);
     const now = new Date().toISOString();
-    await c.env.DB.prepare("INSERT INTO bridge_status(singleton,heartbeat_at,reported_at,models_json) VALUES(1,?,?,?) ON CONFLICT(singleton) DO UPDATE SET heartbeat_at=excluded.heartbeat_at,reported_at=excluded.reported_at,models_json=excluded.models_json").bind(now, new Date(Number(value.timestamp) * 1000).toISOString(), modelsJson).run();
+    await c.env.DB.prepare("INSERT INTO bridge_status(singleton,heartbeat_at,reported_at,models_json,mode,max_workers,active_workers,degraded_until,degrade_reason,auth_blocked) VALUES(1,?,?,?,?,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET heartbeat_at=excluded.heartbeat_at,reported_at=excluded.reported_at,models_json=excluded.models_json,mode=excluded.mode,max_workers=excluded.max_workers,active_workers=excluded.active_workers,degraded_until=excluded.degraded_until,degrade_reason=excluded.degrade_reason,auth_blocked=excluded.auth_blocked").bind(now, new Date(Number(value.timestamp) * 1000).toISOString(), modelsJson, runtime.mode, runtime.maxWorkers, runtime.activeWorkers, runtime.degradedUntil, runtime.degradeReason, runtime.authBlocked ? 1 : 0).run();
     if (value.claimToken) await c.env.DB.prepare("UPDATE steps SET lease_until=? WHERE claim_token=? AND status='claimed'").bind(new Date(Date.now() + 60_000).toISOString(), value.claimToken).run();
     return c.json({ ok: true });
   });
@@ -335,11 +338,19 @@ export function createApp() {
     return c.json({ ok: true });
   });  app.get("/api/bridge/status", async (c) => {
     const denied = await authenticate(c); if (denied) return denied;
-    const row = await c.env.DB.prepare("SELECT heartbeat_at,models_json FROM bridge_status WHERE singleton=1").first<{ heartbeat_at: string; models_json: string }>();
+    const row = await c.env.DB.prepare("SELECT heartbeat_at,models_json,mode,max_workers,active_workers,degraded_until,degrade_reason,auth_blocked FROM bridge_status WHERE singleton=1").first<{ heartbeat_at: string; models_json: string; mode: string; max_workers: 1 | 2; active_workers: number; degraded_until: string | null; degrade_reason: string | null; auth_blocked: number }>();
     const models = row ? JSON.parse(row.models_json) as string[] : [];
     const imageModels = models.filter((id) => id.toLowerCase().includes("image"));
     const online = !!row && Date.now() - Date.parse(row.heartbeat_at) < 20_000;
-    return c.json({ online, lastHeartbeat: row?.heartbeat_at ?? null, models: imageModels });
+    const runtime = row ? {
+      mode: row.mode,
+      maxWorkers: row.max_workers,
+      activeWorkers: row.active_workers,
+      degradedUntil: row.degraded_until,
+      degradeReason: row.degrade_reason,
+      authBlocked: !!row.auth_blocked,
+    } : parseBridgeRuntime({})!;
+    return c.json({ online, lastHeartbeat: row?.heartbeat_at ?? null, models: imageModels, ...runtime });
   });
 
   app.get("/api/image-models", async (c) => {

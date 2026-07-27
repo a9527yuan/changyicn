@@ -137,6 +137,7 @@ const digest = async (value: string) => [...new Uint8Array(
 
 class AuthSessionDb {
   sessions = new Map<string, StoredAuthSession>();
+  bridgeStatus: Record<string, unknown> | null = null;
   legacyActor: "staff" | "customer" | null = null;
   failRevoke = false;
 
@@ -148,6 +149,7 @@ class AuthSessionDb {
         return this;
       },
       first: async () => {
+        if (sql.includes("FROM bridge_status")) return this.bridgeStatus;
         if (sql.includes("FROM auth_sessions")) {
           const [tokenHash, now] = statement.args.map(String);
           const session = this.sessions.get(tokenHash);
@@ -178,6 +180,11 @@ class AuthSessionDb {
         return null;
       },
       run: async () => {
+        if (sql.startsWith("INSERT INTO bridge_status")) {
+          const [heartbeat_at, _reported_at, models_json, mode, max_workers, active_workers, degraded_until, degrade_reason, auth_blocked] = statement.args;
+          this.bridgeStatus = { heartbeat_at, models_json, mode, max_workers, active_workers, degraded_until, degrade_reason, auth_blocked };
+          return { meta: { changes: 1 } };
+        }
         if (sql.startsWith("INSERT INTO auth_sessions")) {
           const [id, tokenHash, ownerId, expiresAt, createdAt, lastSeenAt] = statement.args.map(String);
           this.sessions.set(tokenHash, {
@@ -345,10 +352,35 @@ describe("unified web sessions", () => {
     const loggedIn = await login(context);
     const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
 
+    const heartbeat = await context.app.request("/api/bridge/heartbeat", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Bridge-Key": "bridge" },
+      body: JSON.stringify({
+        models: ["gpt-image-2"],
+        timestamp: Math.floor(Date.now() / 1000),
+        mode: "dual",
+        maxWorkers: 2,
+        activeWorkers: 1,
+        degradedUntil: null,
+        degradeReason: null,
+        authBlocked: false,
+      }),
+    }, context.env);
+
     const bridge = await context.app.request("/api/bridge/status", { headers: { Cookie: cookie } }, context.env);
     const models = await context.app.request("/api/image-models", { headers: { Cookie: cookie } }, context.env);
 
+    expect(heartbeat.status).toBe(200);
     expect(bridge.status).toBe(200);
+    expect(await bridge.json()).toMatchObject({
+      online: true,
+      mode: "dual",
+      maxWorkers: 2,
+      activeWorkers: 1,
+      degradedUntil: null,
+      degradeReason: null,
+      authBlocked: false,
+    });
     expect(models.status).toBe(200);
   });
 
