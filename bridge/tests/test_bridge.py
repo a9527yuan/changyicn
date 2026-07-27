@@ -117,6 +117,36 @@ class BridgeClientTests(unittest.TestCase):
         self.assertEqual(transport.calls[0][2]["X-Bridge-Key"], "secret")
         self.assertNotIn("secret", repr(client))
 
+    def test_prior_positional_constructor_order_remains_compatible(self):
+        result = json.dumps(
+            {"data": [{"url": "https://cdn.example/result.png"}]}
+        ).encode()
+        transport = FakeTransport([
+            (200, result, {}),
+            (200, PNG + b"downloaded", {"content-type": "image/png"}),
+        ])
+        validated = []
+        validator = validated.append
+        hosts = ("cdn.example",)
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            transport,
+            "http://127.0.0.1:8317/v1",
+            validator,
+            hosts,
+        )
+
+        self.assertEqual(
+            client.generate("prompt", "gpt-image-2", "square"),
+            PNG + b"downloaded",
+        )
+        self.assertIs(client.result_url_validator, validator)
+        self.assertEqual(client.trusted_result_hosts, hosts)
+        self.assertEqual(client.local_api_timeout_seconds, 1800)
+        self.assertEqual(validated, ["https://cdn.example/result.png"])
+
     def test_edit_uploads_product_before_scene(self):
         payload = base64.b64encode(PNG + b"result").decode()
         transport = FakeTransport([(200, json.dumps({"data": [{"b64_json": payload}]}).encode(), {})])

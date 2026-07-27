@@ -94,7 +94,7 @@ def _multipart(fields,images):
 
 @dataclass(repr=False)
 class BridgeClient:
-    worker_url:str; bridge_key:str; api_key:str; transport:Transport=field(default_factory=UrlTransport); local_api:str='http://127.0.0.1:8317/v1'; local_api_timeout_seconds:int=1800; result_url_validator:Callable[[str],None]=validate_public_https_url; trusted_result_hosts:tuple[str,...]=field(default_factory=lambda:tuple(x.strip().lower() for x in os.environ.get('CLI_PROXY_RESULT_HOSTS','').split(',') if x.strip()))
+    worker_url:str; bridge_key:str; api_key:str; transport:Transport=field(default_factory=UrlTransport); local_api:str='http://127.0.0.1:8317/v1'; result_url_validator:Callable[[str],None]=validate_public_https_url; trusted_result_hosts:tuple[str,...]=field(default_factory=lambda:tuple(x.strip().lower() for x in os.environ.get('CLI_PROXY_RESULT_HOSTS','').split(',') if x.strip())); local_api_timeout_seconds:int=1800
     def __repr__(self):return f'BridgeClient(worker_url={self.worker_url!r}, credentials=<hidden>)'
     def _local_request(self,method,url,headers,body):
         if isinstance(self.transport,UrlTransport):
