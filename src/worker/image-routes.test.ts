@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createApp } from "./router";
 
 type Job = Record<string, unknown>;
+type Step = Job & { next_attempt_at?: string | null };
 type Ref = { id: string; job_id: string; position: number; source_name: string; asset_key: string | null };
 
 class FakeStatement {
@@ -17,7 +18,7 @@ class FakeD1 {
   jobs = new Map<string, Job>();
   refs = new Map<string, Ref>();
   scenes = new Map<string, Job>();
-  steps = new Map<string, Job>();
+  steps = new Map<string, Step>();
   prepare(sql: string) { return new FakeStatement(this, sql); }
   async batch(statements: FakeStatement[]) { for (const statement of statements) await statement.run(); return []; }
   async execute(sql: string, a: unknown[]) {
@@ -32,7 +33,7 @@ class FakeD1 {
       this.refs.set(String(id), { id: String(id), job_id: String(job_id), position: Number(position), source_name: String(source_name), asset_key: null });
     } else if (sql.startsWith("INSERT INTO steps")) {
       const [id, job_id, scene_id, step_index, kind, output_name] = a;
-      this.steps.set(String(id), { id, job_id, scene_id, step_index, kind, output_name, status: "pending" });
+      this.steps.set(String(id), { id, job_id, scene_id, step_index, kind, output_name, status: "pending", retry_count: 0, next_attempt_at: null });
     } else if (sql.startsWith("UPDATE image_references SET asset_key")) {
       const [asset_key, referenceId, jobId] = a; const ref = this.refs.get(String(referenceId)); const job = this.jobs.get(String(jobId));
       if (!ref || ref.job_id !== jobId || job?.status !== "draft") return { success: true, meta: { changes: 0 } };
@@ -44,7 +45,7 @@ class FakeD1 {
       const [stepId, jobId, ownedJobId, ownerId] = a;
       const step = this.steps.get(String(stepId)); const job = this.jobs.get(String(jobId));
       if (!step || step.job_id !== jobId || step.status !== "failed" || ownedJobId !== jobId || job?.owner_id !== ownerId || !["image_generation", "image_reference_edit"].includes(String(job?.task_type))) return { success: true, meta: { changes: 0 } };
-      step.status = "pending"; step.error = null; step.finished_at = null; step.lease_until = null; step.claim_token = null; step.terminal_token = null; step.terminal_outcome = null;
+      step.status = "pending"; step.error = null; step.finished_at = null; step.lease_until = null; step.claim_token = null; step.terminal_token = null; step.terminal_outcome = null; step.next_attempt_at = null;
       return { success: true, meta: { changes: 1 } };
     } else if (sql.startsWith("UPDATE steps SET status='claimed'")) {
       const step = this.steps.get(String(a[1])); if (step?.status === "pending") step.status = "claimed";
@@ -57,21 +58,22 @@ class FakeD1 {
       const hasResultExpiry = sql.includes("result_expires_at");
       const step = this.steps.get(String(hasResultExpiry ? a[4] : a.length >= 5 ? a[3] : a[2]));
       if (step?.status !== "claimed") return { success: true, meta: { changes: 0 } };
-      step.status = "succeeded"; step.result_asset_key = a[0]; step.result_expires_at = hasResultExpiry ? a[1] : null; step.terminal_token = hasResultExpiry ? a[3] : a[2]; step.terminal_outcome = "succeeded";
+      step.status = "succeeded"; step.result_asset_key = a[0]; step.result_expires_at = hasResultExpiry ? a[1] : null; step.terminal_token = hasResultExpiry ? a[3] : a[2]; step.terminal_outcome = "succeeded"; step.next_attempt_at = null;
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE steps SET status='skipped'")) {
       for (const step of this.steps.values()) if (step.scene_id === a[1] && step.status === "pending") { step.status = "skipped"; step.error = "prerequisite-replace-failed"; }
       return { success: true, meta: { changes: 1 } };
     }    if (sql.startsWith("UPDATE steps SET status=?")) {
-      const step = this.steps.get(String(a[5]));
-      if (step?.status !== "claimed" || step.claim_token !== a[6]) return { success: true, meta: { changes: 0 } };
+      const step = this.steps.get(String(a[6]));
+      if (step?.status !== "claimed" || step.claim_token !== a[7]) return { success: true, meta: { changes: 0 } };
       step.status = a[0];
       step.retry_count = Number(step.retry_count ?? 0) + 1;
       step.error = a[1];
       step.finished_at = a[2];
       step.terminal_token = a[3];
       step.terminal_outcome = a[4];
+      step.next_attempt_at = a[5] as string | null;
       return { success: true, meta: { changes: 1 } };
     }
     return { success: true, meta: { changes: 1 } };
@@ -88,9 +90,10 @@ class FakeD1 {
       return { count: [...this.refs.values()].filter((ref) => ref.job_id === a[0] && !ref.asset_key).length };
     }
     if (sql.startsWith("UPDATE steps SET status='claimed'") && sql.includes("RETURNING")) {
-      const candidate = [...this.steps.values()].find((step) => step.status === "pending" && ["queued", "running"].includes(String(this.jobs.get(String(step.job_id))?.status)));
+      const nowIso = String(a[5]);
+      const candidate = [...this.steps.values()].find((step) => step.status === "pending" && (step.next_attempt_at == null || String(step.next_attempt_at) <= nowIso) && ["queued", "running"].includes(String(this.jobs.get(String(step.job_id))?.status)));
       if (!candidate) return null;
-      candidate.status = "claimed"; candidate.claim_token = a[3]; candidate.lease_until = a[2];
+      candidate.status = "claimed"; candidate.claim_token = a[3]; candidate.lease_until = a[2]; candidate.next_attempt_at = null;
       return { id: candidate.id, job_id: candidate.job_id };
     }
     if (sql.includes("FROM image_references") && sql.includes("WHERE id=?") && sql.includes("job_id=?")) {
@@ -212,11 +215,13 @@ describe("image job routes", () => {
     const [failed, succeeded] = [...c.DB.steps.values()];
     failed.status = "failed";
     failed.error = "upstream";
+    failed.next_attempt_at = "2999-01-01T00:00:00.000Z";
     succeeded.status = "succeeded";
 
     const retried = await c.app.request(`/api/image-jobs/${created.id}/steps/${failed.id}/retry`, { method: "POST", headers: c.owner }, c.env);
     expect(retried.status).toBe(200);
     expect(failed.status).toBe("pending");
+    expect(failed.next_attempt_at).toBeNull();
     expect(succeeded.status).toBe("succeeded");
 
     const rejected = await c.app.request(`/api/image-jobs/${created.id}/steps/${succeeded.id}/retry`, { method: "POST", headers: c.owner }, c.env);
@@ -277,6 +282,26 @@ describe("image job routes", () => {
     expect(new Set(claims.map((claim) => claim.outputName)).size).toBe(3);
   });
 
+  it("does not claim a retry before next_attempt_at", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-07-27T00:00:00.000Z"));
+      const c = setup();
+      c.DB.jobs.set("job-retry", { id: "job-retry", status: "running", task_type: "image_generation" });
+      c.DB.scenes.set("scene-retry", { id: "scene-retry", job_id: "job-retry", position: 0 });
+      c.DB.steps.set("step-retry", { id: "step-retry", job_id: "job-retry", scene_id: "scene-retry", kind: "replace", status: "pending", next_attempt_at: "2026-07-27T00:01:00.000Z" });
+
+      const blocked = await c.app.request("/api/bridge/claim", { method: "POST", headers: { "X-Bridge-Key": "bridge" } }, c.env);
+      expect((await blocked.json() as { step: unknown }).step).toBeNull();
+
+      vi.advanceTimersByTime(60_000);
+      const ready = await c.app.request("/api/bridge/claim", { method: "POST", headers: { "X-Bridge-Key": "bridge" } }, c.env);
+      expect((await ready.json() as { step: { id: string } }).step.id).toBe("step-retry");
+      expect(c.DB.steps.get("step-retry")?.next_attempt_at).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("claims discriminated image payloads without public asset URLs", async () => {
     const c = setup(); const created = await (await createImageJob(c, { prompt: "edit", model: "m", ratio: "source", references: ["z.png", "a.png"] })).json() as any;
     for (const ref of created.references) await c.app.request(`/api/image-jobs/${created.id}/references/${ref.id}`, { method: "PUT", headers: { ...c.owner, "content-type": "image/png" }, body: "x" }, c.env);
@@ -337,6 +362,7 @@ describe("bridge callback idempotency", () => {
     await c.app.request("/api/image-jobs/" + created.id + "/confirm", { method: "POST", headers: c.owner }, c.env);
     const claim = await (await c.app.request("/api/bridge/claim", { method: "POST", headers: { "X-Bridge-Key": "bridge" } }, c.env)).json() as any;
     expect(c.DB.steps.get(claim.step.id)?.status).toBe("claimed");
+    c.DB.steps.get(claim.step.id)!.next_attempt_at = "2999-01-01T00:00:00.000Z";
     const path = "/api/bridge/steps/" + claim.step.id + "/result";
     const first = await c.app.request(path, { method: "PUT", headers: { "X-Bridge-Key": "bridge", "X-Claim-Token": claim.step.claimToken, "content-type": "image/png" }, body: "png" }, c.env);
     const duplicate = await c.app.request(path, { method: "PUT", headers: { "X-Bridge-Key": "bridge", "X-Claim-Token": claim.step.claimToken, "content-type": "image/png" }, body: "png" }, c.env);
@@ -346,6 +372,7 @@ describe("bridge callback idempotency", () => {
     expect(lateFail.status).toBe(409);
     expect(new Set(c.ASSETS_KV.puts.map((put) => put.key)).size).toBe(1);
     expect(c.DB.steps.get(claim.step.id)?.status).toBe("succeeded");
+    expect(c.DB.steps.get(claim.step.id)?.next_attempt_at).toBeNull();
     expect(c.DB.jobs.get(created.id)?.status).toBe("completed");
   });
 });
@@ -404,7 +431,7 @@ describe("terminal replace crash-window repair", () => {
 });
 
 describe("structured bridge failure retry classification", () => {
-  const claimedStep = () => ({ id: "step", job_id: "job", scene_id: "scene", kind: "front", status: "claimed", claim_token: "token", retry_count: 0 });
+  const claimedStep = () => ({ id: "step", job_id: "job", scene_id: "scene", kind: "front", status: "claimed", claim_token: "token", retry_count: 0, next_attempt_at: "2999-01-01T00:00:00.000Z" });
 
   it.each([401, 403])("does not retry authentication HTTP %s", async (status) => {
     const c = setup(); c.DB.jobs.set("job", { id: "job", status: "running" }); c.DB.steps.set("step", claimedStep());
@@ -412,6 +439,7 @@ describe("structured bridge failure retry classification", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ accepted: true, retryable: false });
     expect(c.DB.steps.get("step")?.status).toBe("failed");
+    expect(c.DB.steps.get("step")?.next_attempt_at).toBeNull();
   });
 
   it.each([429, 500, 503])("retries recoverable HTTP %s once", async (status) => {
@@ -422,6 +450,37 @@ describe("structured bridge failure retry classification", () => {
     expect(c.DB.steps.get("step")?.status).toBe("pending");
   });
 
+  it("delays a retryable failure without blocking later claim eligibility", async () => {
+    vi.useFakeTimers();
+    try {
+      const callbackTime = new Date("2026-07-27T00:00:00.000Z");
+      vi.setSystemTime(callbackTime);
+      const c = setup();
+      const created = await (await createImageJob(c, { prompt: "draw", model: "m", ratio: "square", references: [] })).json() as any;
+      await c.app.request(`/api/image-jobs/${created.id}/confirm`, { method: "POST", headers: c.owner }, c.env);
+      const claim = await (await c.app.request("/api/bridge/claim", { method: "POST", headers: { "X-Bridge-Key": "bridge" } }, c.env)).json() as any;
+
+      const failed = await c.app.request(`/api/bridge/steps/${claim.step.id}/fail`, {
+        method: "POST",
+        headers: { "X-Bridge-Key": "bridge", "X-Claim-Token": claim.step.claimToken, "content-type": "application/json" },
+        body: JSON.stringify({ error: "temporary", status: 500, errorKind: "upstream" }),
+      }, c.env);
+      expect(failed.status).toBe(200);
+      const scheduledAt = Date.parse(String(c.DB.steps.get(claim.step.id)?.next_attempt_at));
+      expect(scheduledAt - callbackTime.getTime()).toBeGreaterThanOrEqual(24_000);
+      expect(scheduledAt - callbackTime.getTime()).toBeLessThanOrEqual(36_000);
+
+      const blocked = await c.app.request("/api/bridge/claim", { method: "POST", headers: { "X-Bridge-Key": "bridge" } }, c.env);
+      expect((await blocked.json() as { step: unknown }).step).toBeNull();
+
+      vi.setSystemTime(scheduledAt);
+      const ready = await c.app.request("/api/bridge/claim", { method: "POST", headers: { "X-Bridge-Key": "bridge" } }, c.env);
+      expect((await ready.json() as { step: { id: string } }).step.id).toBe(claim.step.id);
+      expect(c.DB.steps.get(claim.step.id)?.next_attempt_at).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("keeps upstream EOF and recoverable HTTP failures retryable through the third retry", async () => {
     const c = setup();
     c.DB.jobs.set("job", { id: "job", status: "running" });
@@ -448,6 +507,7 @@ describe("structured bridge failure retry classification", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ accepted: true, retryable: false });
     expect(c.DB.steps.get("step")?.status).toBe("failed");
+    expect(c.DB.steps.get("step")?.next_attempt_at).toBeNull();
   });
 
   it("keeps legacy error-only callbacks retryable", async () => {
