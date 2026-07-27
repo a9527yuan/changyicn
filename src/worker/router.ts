@@ -981,7 +981,9 @@ export function createApp() {
     if(!current||current.status!=='claimed'||current.claim_token!==token)return c.json({error:"stale-or-conflicting-claim"},409);
     const error=failure.error.slice(0,1000),now=new Date().toISOString();
     const authFailure=failure.status===401||failure.status===403||failure.errorKind==="authentication"||failure.errorKind==="auth";
-    const retryable=!authFailure&&Number(current.retry_count)<1;
+    const transientFailure=[408,429,500,502,503,504].includes(Number(failure.status))||(failure.status===undefined&&(failure.errorKind==="upstream"||failure.errorKind==="rate_limit"));
+    const retryLimit=authFailure?0:transientFailure?3:1;
+    const retryable=Number(current.retry_count)<retryLimit;
     const nextStatus=retryable?"pending":"failed";
     const update=await c.env.DB.prepare("UPDATE steps SET status=?,retry_count=retry_count+1,error=?,finished_at=?,terminal_token=?,terminal_outcome=?,lease_until=NULL WHERE id=? AND status='claimed' AND claim_token=?").bind(nextStatus,error,retryable?null:now,token,nextStatus,id,token).run();
     if((update.meta?.changes??0)!==1)return c.json({error:"stale-or-conflicting-claim"},409);if(!retryable&&current.kind==="replace")await skipBlockedSceneSteps(c.env,current.scene_id,now);await reconcileJob(c.env,current.job_id,retryable);return c.json({accepted:true,retryable});

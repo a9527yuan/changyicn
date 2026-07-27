@@ -422,6 +422,34 @@ describe("structured bridge failure retry classification", () => {
     expect(c.DB.steps.get("step")?.status).toBe("pending");
   });
 
+  it("keeps upstream EOF and recoverable HTTP failures retryable through the third retry", async () => {
+    const c = setup();
+    c.DB.jobs.set("job", { id: "job", status: "running" });
+    c.DB.steps.set("step", { ...claimedStep(), retry_count: 2 });
+    const response = await c.app.request("/api/bridge/steps/step/fail", {
+      method: "POST",
+      headers: { "X-Bridge-Key": "bridge", "X-Claim-Token": "token", "content-type": "application/json" },
+      body: JSON.stringify({ error: "unexpected EOF", status: 500, errorKind: "upstream" }),
+    }, c.env);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ accepted: true, retryable: true });
+    expect(c.DB.steps.get("step")?.status).toBe("pending");
+  });
+
+  it("stops upstream retries after four total attempts", async () => {
+    const c = setup();
+    c.DB.jobs.set("job", { id: "job", status: "running" });
+    c.DB.steps.set("step", { ...claimedStep(), retry_count: 3 });
+    const response = await c.app.request("/api/bridge/steps/step/fail", {
+      method: "POST",
+      headers: { "X-Bridge-Key": "bridge", "X-Claim-Token": "token", "content-type": "application/json" },
+      body: JSON.stringify({ error: "unexpected EOF", status: 500, errorKind: "upstream" }),
+    }, c.env);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ accepted: true, retryable: false });
+    expect(c.DB.steps.get("step")?.status).toBe("failed");
+  });
+
   it("keeps legacy error-only callbacks retryable", async () => {
     const c = setup(); c.DB.jobs.set("job", { id: "job", status: "running" }); c.DB.steps.set("step", claimedStep());
     const response = await c.app.request("/api/bridge/steps/step/fail", { method: "POST", headers: { "X-Bridge-Key": "bridge", "X-Claim-Token": "token", "content-type": "application/json" }, body: JSON.stringify({ error: "legacy" }) }, c.env);
