@@ -1,0 +1,325 @@
+import queue
+import threading
+import time
+import unittest
+
+from bridge.scheduler import BridgeScheduler
+
+
+class FakeCoordinator:
+    def __init__(self, steps=()):
+        self.steps = queue.Queue()
+        for step in steps:
+            self.steps.put(step)
+        self.claim_calls = 0
+
+    def claim(self):
+        self.claim_calls += 1
+        try:
+            return self.steps.get_nowait()
+        except queue.Empty:
+            return None
+
+
+class FakeController:
+    def __init__(self, capacity=2):
+        self.capacity = capacity
+        self.successes = []
+        self.failures = []
+        self.record_threads = []
+
+    def record_success(self):
+        self.record_threads.append(threading.get_ident())
+        self.successes.append(True)
+
+    def record_failure(self, error):
+        self.record_threads.append(threading.get_ident())
+        self.failures.append(error)
+        if getattr(error, "status", None) == 429:
+            self.capacity = 1
+        elif getattr(error, "status", None) == 401:
+            self.capacity = 0
+
+
+class TaggedError(RuntimeError):
+    def __init__(self, status):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
+def step(step_id):
+    return {"id": step_id}
+
+
+def wait_for(predicate, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.005)
+    raise AssertionError("condition was not reached before timeout")
+
+
+class BridgeSchedulerTests(unittest.TestCase):
+    def make_scheduler(self, steps, process, capacity=2, worker_factory=None):
+        coordinator = FakeCoordinator(steps)
+        controller = FakeController(capacity)
+        factory = worker_factory or (lambda: object())
+        scheduler = BridgeScheduler(
+            coordinator=coordinator,
+            worker_factory=factory,
+            controller=controller,
+            model="model-a",
+            process=process,
+            sleep=lambda seconds: time.sleep(min(seconds, 0.005)),
+        )
+        return scheduler, coordinator, controller
+
+    def test_dual_mode_starts_two_and_does_not_claim_third_while_both_active(self):
+        release = threading.Event()
+        started = queue.Queue()
+
+        def process(client, claimed_step, model):
+            started.put(claimed_step["id"])
+            release.wait()
+
+        scheduler, coordinator, _ = self.make_scheduler(
+            [step("one"), step("two"), step("three")], process
+        )
+        try:
+            scheduler.tick()
+            self.assertEqual({"one", "two"}, {started.get(timeout=1), started.get(timeout=1)})
+            scheduler.tick()
+            self.assertEqual(2, coordinator.claim_calls)
+            self.assertEqual(2, scheduler.active_workers)
+        finally:
+            release.set()
+            scheduler.close(0.2)
+
+    def test_finished_worker_is_drained_before_one_replacement_is_claimed(self):
+        releases = {
+            "one": threading.Event(),
+            "two": threading.Event(),
+            "three": threading.Event(),
+        }
+        started = queue.Queue()
+
+        def process(client, claimed_step, model):
+            step_id = claimed_step["id"]
+            started.put(step_id)
+            releases[step_id].wait()
+
+        scheduler, coordinator, controller = self.make_scheduler(
+            [step("one"), step("two"), step("three")], process
+        )
+        try:
+            scheduler.tick()
+            self.assertEqual({"one", "two"}, {started.get(timeout=1), started.get(timeout=1)})
+            releases["one"].set()
+            wait_for(lambda: any(not thread.is_alive() for thread in scheduler._in_flight.values()))
+            scheduler.tick()
+            self.assertEqual("three", started.get(timeout=1))
+            self.assertEqual(3, coordinator.claim_calls)
+            self.assertEqual(2, scheduler.active_workers)
+            self.assertEqual(1, len(controller.successes))
+        finally:
+            for gate in releases.values():
+                gate.set()
+            scheduler.close(0.2)
+
+    def test_protection_mode_starts_only_one(self):
+        release = threading.Event()
+        started = queue.Queue()
+
+        def process(client, claimed_step, model):
+            started.put(claimed_step["id"])
+            release.wait()
+
+        scheduler, coordinator, _ = self.make_scheduler(
+            [step("one"), step("two")], process, capacity=1
+        )
+        try:
+            scheduler.tick()
+            self.assertEqual("one", started.get(timeout=1))
+            scheduler.tick()
+            self.assertEqual(1, coordinator.claim_calls)
+            self.assertEqual(1, scheduler.active_workers)
+        finally:
+            release.set()
+            scheduler.close(0.2)
+
+    def test_worker_exception_does_not_stop_other_worker_or_scheduler(self):
+        keep_second_active = threading.Event()
+        keep_third_active = threading.Event()
+        failed = threading.Event()
+        started = queue.Queue()
+
+        def process(client, claimed_step, model):
+            step_id = claimed_step["id"]
+            started.put(step_id)
+            if step_id == "one":
+                failed.set()
+                raise TaggedError(500)
+            if step_id == "two":
+                keep_second_active.wait()
+            else:
+                keep_third_active.wait()
+
+        scheduler, _, controller = self.make_scheduler(
+            [step("one"), step("two"), step("three")], process
+        )
+        try:
+            scheduler.tick()
+            self.assertEqual({"one", "two"}, {started.get(timeout=1), started.get(timeout=1)})
+            failed.wait(1)
+            wait_for(lambda: scheduler.active_workers == 2)
+            scheduler.tick()
+            wait_for(lambda: bool(controller.failures))
+            self.assertEqual(500, controller.failures[0].status)
+            self.assertEqual("three", started.get(timeout=1))
+            self.assertEqual(2, scheduler.active_workers)
+        finally:
+            keep_second_active.set()
+            keep_third_active.set()
+            scheduler.close(0.2)
+
+    def test_rate_limit_lowers_future_capacity_but_active_peer_may_finish(self):
+        second_release = threading.Event()
+        third_release = threading.Event()
+        first_failed = threading.Event()
+        started = queue.Queue()
+
+        def process(client, claimed_step, model):
+            step_id = claimed_step["id"]
+            started.put(step_id)
+            if step_id == "one":
+                first_failed.set()
+                raise TaggedError(429)
+            if step_id == "two":
+                second_release.wait()
+            else:
+                third_release.wait()
+
+        scheduler, coordinator, controller = self.make_scheduler(
+            [step("one"), step("two"), step("three")], process
+        )
+        try:
+            scheduler.tick()
+            self.assertEqual({"one", "two"}, {started.get(timeout=1), started.get(timeout=1)})
+            first_failed.wait(1)
+            scheduler.tick()
+            self.assertEqual(1, controller.capacity)
+            self.assertEqual(2, coordinator.claim_calls)
+            self.assertEqual(1, scheduler.active_workers)
+            second_release.set()
+            wait_for(lambda: all(not thread.is_alive() for thread in scheduler._in_flight.values()))
+            scheduler.tick()
+            self.assertEqual(3, coordinator.claim_calls)
+            self.assertEqual(1, scheduler.active_workers)
+        finally:
+            second_release.set()
+            third_release.set()
+            scheduler.close(0.2)
+
+    def test_auth_failure_sets_zero_capacity_and_stops_new_claims(self):
+        failed = threading.Event()
+
+        def process(client, claimed_step, model):
+            failed.set()
+            raise TaggedError(401)
+
+        scheduler, coordinator, controller = self.make_scheduler(
+            [step("one"), step("two")], process, capacity=1
+        )
+        try:
+            scheduler.tick()
+            failed.wait(1)
+            scheduler.tick()
+            self.assertEqual(0, controller.capacity)
+            self.assertEqual(1, coordinator.claim_calls)
+            scheduler.tick()
+            self.assertEqual(1, coordinator.claim_calls)
+        finally:
+            scheduler.close(0.2)
+
+    def test_each_work_item_gets_a_fresh_worker_client(self):
+        clients = []
+        processed = []
+
+        def factory():
+            client = object()
+            clients.append(client)
+            return client
+
+        def process(client, claimed_step, model):
+            processed.append((client, claimed_step["id"], model))
+
+        scheduler, coordinator, _ = self.make_scheduler(
+            [step("one"), step("two")], process, worker_factory=factory
+        )
+        scheduler.tick()
+        wait_for(lambda: len(processed) == 2)
+        scheduler.tick()
+
+        self.assertEqual(2, len(clients))
+        self.assertIsNot(clients[0], clients[1])
+        self.assertEqual({"one", "two"}, {item[1] for item in processed})
+        self.assertTrue(all(item[2] == "model-a" for item in processed))
+        self.assertEqual(3, coordinator.claim_calls)
+
+    def test_stop_claiming_prevents_new_work(self):
+        scheduler, coordinator, _ = self.make_scheduler(
+            [step("one")], lambda client, claimed_step, model: None
+        )
+        scheduler.stop_claiming()
+        scheduler.tick()
+
+        self.assertEqual(0, coordinator.claim_calls)
+        self.assertEqual(0, scheduler.active_workers)
+
+    def test_close_returns_within_grace_when_daemon_worker_is_blocked(self):
+        release = threading.Event()
+        started = threading.Event()
+
+        def process(client, claimed_step, model):
+            started.set()
+            release.wait()
+
+        scheduler, _, _ = self.make_scheduler([step("one")], process)
+        scheduler.tick()
+        started.wait(1)
+
+        before = time.monotonic()
+        scheduler.close(grace_seconds=0.03)
+        elapsed = time.monotonic() - before
+
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual(1, scheduler.active_workers)
+        release.set()
+
+    def test_active_workers_tracks_in_flight_and_outcomes_drain_on_tick_thread(self):
+        release = threading.Event()
+        worker_done = threading.Event()
+        coordinator_thread = threading.get_ident()
+
+        def process(client, claimed_step, model):
+            release.wait()
+            worker_done.set()
+
+        scheduler, _, controller = self.make_scheduler([step("one")], process, capacity=1)
+        scheduler.tick()
+        self.assertEqual(1, scheduler.active_workers)
+        release.set()
+        worker_done.wait(1)
+        wait_for(lambda: all(not thread.is_alive() for thread in scheduler._in_flight.values()))
+
+        self.assertEqual([], controller.record_threads)
+        scheduler.stop_claiming()
+        scheduler.tick()
+
+        self.assertEqual(0, scheduler.active_workers)
+        self.assertEqual([coordinator_thread], controller.record_threads)
+
+
+if __name__ == "__main__":
+    unittest.main()

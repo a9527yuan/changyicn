@@ -2,6 +2,8 @@ import base64
 import email
 import email.policy
 import http.client
+import inspect
+import os
 import json
 import unittest
 import urllib.error
@@ -10,7 +12,13 @@ from unittest.mock import patch
 
 from bridge.client import BridgeClient, ImageResultError, UrlTransport, validate_public_https_url
 from bridge.concurrency import failure_details
-from bridge.runner import process_step, run, validate_step
+from bridge.runner import (
+    bounded_int_env,
+    process_step,
+    run,
+    strict_bool_env,
+    validate_step,
+)
 
 class T:
     def __init__(self, responses): self.responses=list(responses); self.calls=[]
@@ -105,31 +113,304 @@ class CumulativeTests(unittest.TestCase):
         with self.assertRaises(ImageResultError): process_step(c,{'id':'r','taskType':'image_reference_edit','prompt':'p','model':'m','ratio':'source','referenceAssetKeys':['a','b','c']},'m')
         self.assertEqual([x[0] for x in c.calls[:2]],['a','b'])
         self.assertNotIn('c',[x[0] for x in c.calls])
-class FakeRunClient:
-    def __init__(self, errors): self.errors=iter(errors)
-    def claim(self):
-        value=next(self.errors)
-        if isinstance(value,BaseException): raise value
-        return value
+class FakeScheduler:
+    def __init__(self, active_sequence=(0,), interrupt_after=None):
+        self.active_sequence = list(active_sequence)
+        self.interrupt_after = interrupt_after
+        self.ticks = 0
+        self.stop_calls = 0
+        self.close_calls = []
 
-class StatusError(RuntimeError):
-    def __init__(self,status): self.status=status; super().__init__(f'service failure {status}')
+    @property
+    def active_workers(self):
+        index = min(max(self.ticks - 1, 0), len(self.active_sequence) - 1)
+        return self.active_sequence[index]
+
+    def tick(self):
+        self.ticks += 1
+        if self.interrupt_after is not None and self.ticks >= self.interrupt_after:
+            raise KeyboardInterrupt
+
+    def stop_claiming(self):
+        self.stop_calls += 1
+
+    def close(self, grace_seconds=10):
+        self.close_calls.append(grace_seconds)
+
+
+class FakeRuntimeController:
+    def __init__(self, auth_blocked=False):
+        self.capacity = 0 if auth_blocked else 2
+        self.auth_blocked = auth_blocked
+        self.snapshots = []
+        self.clears = 0
+        self.failures = []
+
+    def snapshot(self, active_workers):
+        self.snapshots.append(active_workers)
+        return {
+            "mode": "auth_blocked" if self.auth_blocked else "dual",
+            "maxWorkers": 2,
+            "activeWorkers": active_workers,
+            "degradedUntil": None,
+            "degradeReason": None,
+            "authBlocked": self.auth_blocked,
+        }
+
+    def clear_auth_block(self):
+        self.clears += 1
+        self.auth_blocked = False
+        self.capacity = 2
+
+    def record_failure(self, error):
+        self.failures.append(error)
+
+
+class RuntimeClient:
+    def __init__(self, model_results=(["model-a"],)):
+        self.model_results = iter(model_results)
+        self.heartbeats = []
+
+    def models(self):
+        result = next(self.model_results)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def heartbeat(self, models, runtime=None):
+        self.heartbeats.append((models, runtime))
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class EnvironmentTests(unittest.TestCase):
+    def test_bridge_runtime_environment_defaults(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(2, bounded_int_env("CHANGYI_BRIDGE_MAX_WORKERS", 2, 1, 2))
+            self.assertEqual(
+                1800,
+                bounded_int_env(
+                    "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS", 1800, 60, 1800
+                ),
+            )
+            self.assertTrue(
+                strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", True)
+            )
+
+    def test_bridge_runtime_environment_accepts_bounds_and_clear_booleans(self):
+        for value, expected in (("1", 1), ("2", 2)):
+            with self.subTest(max_workers=value), patch.dict(
+                os.environ, {"MAX": value}, clear=True
+            ):
+                self.assertEqual(expected, bounded_int_env("MAX", 2, 1, 2))
+        for value, expected in (("60", 60), ("1800", 1800)):
+            with self.subTest(timeout=value), patch.dict(
+                os.environ, {"TIMEOUT": value}, clear=True
+            ):
+                self.assertEqual(
+                    expected, bounded_int_env("TIMEOUT", 1800, 60, 1800)
+                )
+        for value, expected in (
+            ("true", True),
+            ("TRUE", True),
+            ("1", True),
+            ("yes", True),
+            ("on", True),
+            ("false", False),
+            ("FALSE", False),
+            ("0", False),
+            ("no", False),
+            ("off", False),
+        ):
+            with self.subTest(boolean=value), patch.dict(
+                os.environ, {"BOOL": value}, clear=True
+            ):
+                self.assertIs(expected, strict_bool_env("BOOL", not expected))
+
+    def test_bridge_runtime_environment_rejects_invalid_values(self):
+        cases = (
+            ("MAX", "0", lambda: bounded_int_env("MAX", 2, 1, 2)),
+            ("MAX", "3", lambda: bounded_int_env("MAX", 2, 1, 2)),
+            ("MAX", "1.5", lambda: bounded_int_env("MAX", 2, 1, 2)),
+            ("TIMEOUT", "59", lambda: bounded_int_env("TIMEOUT", 1800, 60, 1800)),
+            (
+                "TIMEOUT",
+                "1801",
+                lambda: bounded_int_env("TIMEOUT", 1800, 60, 1800),
+            ),
+            ("BOOL", "sometimes", lambda: strict_bool_env("BOOL", True)),
+            ("BOOL", "", lambda: strict_bool_env("BOOL", True)),
+        )
+        for name, value, parse in cases:
+            with self.subTest(name=name, value=value), patch.dict(
+                os.environ, {name: value}, clear=True
+            ):
+                with self.assertRaises(SystemExit):
+                    parse()
+
 
 class RunTests(unittest.TestCase):
-    def test_remote_disconnect_is_retried_without_stopping_bridge(self):
-        client=FakeRunClient([http.client.RemoteDisconnected('temporary disconnect'),KeyboardInterrupt()]); sleeps=[]
-        run(client=client,model='m',sleep=sleeps.append,process=lambda *a: None)
-        self.assertEqual(sleeps,[30])
+    def test_runner_composes_coordinator_and_fresh_workers_with_same_timeout(self):
+        created = []
+        scheduler_args = {}
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                self.result_url_validator = kwargs.get("result_url_validator", object())
+                self.trusted_result_hosts = kwargs.get(
+                    "trusted_result_hosts", ("cdn.example",)
+                )
+                created.append(self)
+
+            def models(self):
+                return []
+
+            def heartbeat(self, models, runtime=None):
+                pass
+
+        scheduler = FakeScheduler(interrupt_after=1)
+
+        def scheduler_factory(**kwargs):
+            scheduler_args.update(kwargs)
+            return scheduler
+
+        env = {
+            "CHANGYI_WORKER_URL": "https://worker.example",
+            "CHANGYI_BRIDGE_KEY": "bridge-key",
+            "CLI_PROXY_API_KEY": "local-key",
+            "CLI_PROXY_BASE_URL": "http://127.0.0.1:9999/v1",
+            "CLI_PROXY_IMAGE_MODEL": "image-model",
+            "CLI_PROXY_RESULT_HOSTS": "cdn.example",
+            "CHANGYI_BRIDGE_MAX_WORKERS": "2",
+            "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS": "777",
+            "CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY": "true",
+        }
+        with patch.dict(os.environ, env, clear=True), patch(
+            "bridge.runner.BridgeClient", Client
+        ):
+            run(
+                sleep=lambda seconds: None,
+                scheduler_factory=scheduler_factory,
+                monotonic=lambda: 0.0,
+            )
+
+        worker_one = scheduler_args["worker_factory"]()
+        worker_two = scheduler_args["worker_factory"]()
+        self.assertEqual(3, len(created))
+        self.assertIs(created[0], scheduler_args["coordinator"])
+        self.assertIsNot(worker_one, worker_two)
+        for client in created:
+            self.assertEqual(
+                ("https://worker.example", "bridge-key", "local-key"), client.args
+            )
+            self.assertEqual("http://127.0.0.1:9999/v1", client.kwargs["local_api"])
+            self.assertEqual(777, client.kwargs["local_api_timeout_seconds"])
+            self.assertEqual(("cdn.example",), client.kwargs["trusted_result_hosts"])
+
+    def test_heartbeat_every_ten_seconds_includes_runtime_snapshot(self):
+        clock = FakeClock()
+        scheduler = FakeScheduler(active_sequence=(0, 1), interrupt_after=12)
+        controller = FakeRuntimeController()
+        client = RuntimeClient((["model-a"], ["model-b"]))
+
+        run(
+            client=client,
+            worker_factory=lambda: object(),
+            controller=controller,
+            scheduler_factory=lambda **kwargs: scheduler,
+            model="image-model",
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
+        )
+
+        self.assertEqual(2, len(client.heartbeats))
+        self.assertEqual(["model-a"], client.heartbeats[0][0])
+        self.assertEqual(["model-b"], client.heartbeats[1][0])
+        self.assertEqual([0, 1], controller.snapshots)
+        self.assertEqual(1, client.heartbeats[1][1]["activeWorkers"])
+
+    def test_auth_block_clears_only_after_successful_model_discovery(self):
+        clock = FakeClock()
+        scheduler = FakeScheduler(active_sequence=(0,), interrupt_after=5)
+        controller = FakeRuntimeController(auth_blocked=True)
+        client = RuntimeClient((RuntimeError("offline"), ["model-a"]))
+
+        def advance(seconds):
+            clock.sleep(3)
+            if len(clock.sleeps) == 1:
+                self.assertEqual(0, controller.clears)
+
+        run(
+            client=client,
+            worker_factory=lambda: object(),
+            controller=controller,
+            scheduler_factory=lambda **kwargs: scheduler,
+            model="image-model",
+            sleep=advance,
+            monotonic=clock.monotonic,
+        )
+
+        self.assertEqual(1, controller.clears)
+        self.assertEqual(2, len(client.heartbeats))
+        self.assertTrue(client.heartbeats[0][1]["authBlocked"])
+        self.assertFalse(client.heartbeats[1][1]["authBlocked"])
+
+    def test_runner_has_no_serial_global_circuit_state_or_fixed_backoffs(self):
+        source = inspect.getsource(run)
+        self.assertNotIn("consecutive", source)
+        self.assertNotIn("300", source)
+        self.assertNotIn("retry_delay", source)
+
+    def test_loop_sleep_is_bounded_for_active_and_idle_scheduler(self):
+        clock = FakeClock()
+        scheduler = FakeScheduler(active_sequence=(1, 0), interrupt_after=3)
+        client = RuntimeClient(([],))
+
+        run(
+            client=client,
+            worker_factory=lambda: object(),
+            controller=FakeRuntimeController(),
+            scheduler_factory=lambda **kwargs: scheduler,
+            model="image-model",
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
+        )
+
+        self.assertEqual([1, 3], clock.sleeps)
+        self.assertTrue(all(delay <= 3 for delay in clock.sleeps))
+
+    def test_keyboard_interrupt_stops_claims_and_closes_with_ten_second_grace(self):
+        scheduler = FakeScheduler(interrupt_after=1)
+        run(
+            client=RuntimeClient(([],)),
+            worker_factory=lambda: object(),
+            controller=FakeRuntimeController(),
+            scheduler_factory=lambda **kwargs: scheduler,
+            model="image-model",
+            sleep=lambda seconds: None,
+            monotonic=lambda: 0.0,
+        )
+
+        self.assertEqual(1, scheduler.stop_calls)
+        self.assertEqual([10], scheduler.close_calls)
 
     def test_network_timeout_is_classified_as_transient_upstream(self):
-        status,error_kind=failure_details(TimeoutError("image request timed out"))
+        status, error_kind = failure_details(TimeoutError("image request timed out"))
         self.assertIsNone(status)
-        self.assertEqual(error_kind,"upstream")
-
-    def test_unrelated_number_is_not_service_status(self):
-        client=FakeRunClient([RuntimeError('job 5032 failed'),KeyboardInterrupt()]); sleeps=[]
-        run(client=client,model='m',sleep=sleeps.append,process=lambda *a: None)
-        self.assertEqual(sleeps,[30])
+        self.assertEqual(error_kind, "upstream")
 
 if __name__=='__main__': unittest.main()
 
