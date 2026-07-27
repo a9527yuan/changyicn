@@ -9,6 +9,7 @@ from email.message import Message
 from unittest.mock import patch
 
 from bridge.client import BridgeClient, ImageResultError, UrlTransport, validate_public_https_url
+from bridge.concurrency import failure_details
 from bridge.runner import process_step, run, validate_step
 
 class T:
@@ -120,14 +121,11 @@ class RunTests(unittest.TestCase):
         run(client=client,model='m',sleep=sleeps.append,process=lambda *a: None)
         self.assertEqual(sleeps,[30])
 
-    def test_retry_30_then_60_and_circuit_300(self):
-        client=FakeRunClient([StatusError(503),StatusError(503),StatusError(503),KeyboardInterrupt()]); sleeps=[]
-        run(client=client,model='m',sleep=sleeps.append,process=lambda *a: None)
-        self.assertEqual(sleeps,[30,60,300])
-    def test_rate_limit_uses_retry_30_then_60_and_circuit_300(self):
-        client=FakeRunClient([StatusError(429),StatusError(429),StatusError(429),KeyboardInterrupt()]); sleeps=[]
-        run(client=client,model='m',sleep=sleeps.append,process=lambda *a: None)
-        self.assertEqual(sleeps,[30,60,300])
+    def test_network_timeout_is_classified_as_transient_upstream(self):
+        status,error_kind=failure_details(TimeoutError("image request timed out"))
+        self.assertIsNone(status)
+        self.assertEqual(error_kind,"upstream")
+
     def test_unrelated_number_is_not_service_status(self):
         client=FakeRunClient([RuntimeError('job 5032 failed'),KeyboardInterrupt()]); sleeps=[]
         run(client=client,model='m',sleep=sleeps.append,process=lambda *a: None)

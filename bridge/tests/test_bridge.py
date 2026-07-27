@@ -8,9 +8,11 @@ PNG = b"\x89PNG\r\n\x1a\n"
 from bridge.client import BridgeClient, ImageResultError, UrlTransport, retry_delay
 
 
-class FakeResponse:
-    status = 200
-    headers = {}
+class FakeUrlResponse:
+    def __init__(self, body=b'{}', status=200, headers=None):
+        self.body = body
+        self.status = status
+        self.headers = headers or {}
 
     def __enter__(self):
         return self
@@ -19,7 +21,7 @@ class FakeResponse:
         return False
 
     def read(self, _limit):
-        return b'{}'
+        return self.body
 
 
 class FakeTransport:
@@ -36,12 +38,78 @@ class FakeTransport:
 
 
 class BridgeClientTests(unittest.TestCase):
-    @patch('bridge.client.urllib.request.urlopen', return_value=FakeResponse())
+    @patch('bridge.client.urllib.request.urlopen', return_value=FakeUrlResponse())
     def test_url_transport_identifies_bridge_to_cloudflare(self, open_url):
         UrlTransport().request('POST', 'https://app.example.com/api/bridge/heartbeat', {}, b'{}')
         request = open_url.call_args.args[0]
         self.assertEqual(request.get_header('User-agent'), 'Changyi-Local-Image-Bridge/1.0')
 
+    def test_heartbeat_reports_runtime_without_serializing_credentials(self):
+        transport = FakeTransport([(200, b'{}', {})])
+        client = BridgeClient("https://worker.example", "bridge-secret", "api-secret", transport)
+        runtime = {"mode": "dual", "maxWorkers": 2, "activeWorkers": 1, "degradedUntil": None, "degradeReason": None, "authBlocked": False}
+
+        client.heartbeat(["gpt-image-2"], claim_token="claim-1", runtime=runtime)
+
+        serialized = transport.calls[0][3]
+        payload = json.loads(serialized)
+        self.assertEqual(payload["models"], ["gpt-image-2"])
+        self.assertIsInstance(payload["timestamp"], int)
+        self.assertEqual(payload["claimToken"], "claim-1")
+        self.assertEqual(payload["mode"], "dual")
+        self.assertEqual(payload["activeWorkers"], 1)
+        self.assertNotIn(b"bridge-secret", serialized)
+        self.assertNotIn(b"api-secret", serialized)
+
+    def test_heartbeat_only_merges_allowlisted_runtime_fields(self):
+        transport = FakeTransport([(200, b'{}', {})])
+        client = BridgeClient("https://worker.example", "bridge-secret", "api-secret", transport)
+        runtime = {"mode": "dual", "maxWorkers": 2, "activeWorkers": 1, "degradedUntil": None, "degradeReason": "rate_limit", "authBlocked": False, "extra": "not-for-worker", "apiKey": "credential-looking-value"}
+        original = dict(runtime)
+
+        client.heartbeat(["gpt-image-2"], runtime=runtime)
+
+        payload = json.loads(transport.calls[0][3])
+        self.assertEqual(set(payload) - {"models", "timestamp", "claimToken"}, {"mode", "maxWorkers", "activeWorkers", "degradedUntil", "degradeReason", "authBlocked"})
+        self.assertNotIn("extra", payload)
+        self.assertNotIn("apiKey", payload)
+        self.assertEqual(runtime, original)
+
+    @patch('bridge.client.urllib.request.urlopen')
+    def test_generate_uses_configured_local_api_timeout(self, open_url):
+        payload = base64.b64encode(PNG + b"generated").decode()
+        open_url.return_value = FakeUrlResponse(json.dumps({"data": [{"b64_json": payload}]}).encode())
+        client = BridgeClient("https://worker.example", "bridge-secret", "api-secret", UrlTransport(), local_api_timeout_seconds=1800)
+
+        self.assertEqual(client.generate("prompt", "gpt-image-2", "square"), PNG + b"generated")
+
+        request = open_url.call_args.args[0]
+        self.assertTrue(request.full_url.endswith("/images/generations"))
+        self.assertEqual(open_url.call_args.kwargs["timeout"], 1800)
+
+    @patch('bridge.client.urllib.request.urlopen')
+    def test_edit_uses_configured_local_api_timeout(self, open_url):
+        payload = base64.b64encode(PNG + b"edited").decode()
+        open_url.return_value = FakeUrlResponse(json.dumps({"data": [{"b64_json": payload}]}).encode())
+        client = BridgeClient("https://worker.example", "bridge-secret", "api-secret", UrlTransport(), local_api_timeout_seconds=1800)
+
+        self.assertEqual(client.edit_images([PNG + b"reference"], "prompt", "gpt-image-2"), PNG + b"edited")
+
+        request = open_url.call_args.args[0]
+        self.assertTrue(request.full_url.endswith("/images/edits"))
+        self.assertEqual(open_url.call_args.kwargs["timeout"], 1800)
+
+    @patch('bridge.client.urllib.request.urlopen')
+    def test_worker_requests_keep_transport_default_timeout(self, open_url):
+        open_url.side_effect = [FakeUrlResponse(b'{"step":null}'), FakeUrlResponse(), FakeUrlResponse(b"asset"), FakeUrlResponse()]
+        client = BridgeClient("https://worker.example", "bridge-secret", "api-secret", UrlTransport(), local_api_timeout_seconds=1800)
+
+        self.assertIsNone(client.claim())
+        client.heartbeat(["gpt-image-2"])
+        self.assertEqual(client.download_asset("asset.png"), b"asset")
+        client.complete("step-1", PNG)
+
+        self.assertEqual([call.kwargs["timeout"] for call in open_url.call_args_list], [180, 180, 180, 180])
     def test_claim_uses_bridge_key_without_logging_it(self):
         transport = FakeTransport([(200, b'{"step":null}', {})])
         client = BridgeClient("https://app.example.com", "secret", "local-api", transport, result_url_validator=lambda url: None, trusted_result_hosts=("cdn.example",))
