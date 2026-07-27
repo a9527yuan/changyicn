@@ -1,4 +1,5 @@
 import unittest
+import urllib.error
 
 from bridge.concurrency import AdaptiveConcurrencyController, failure_details
 
@@ -45,6 +46,12 @@ class AdaptiveConcurrencyControllerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     AdaptiveConcurrencyController(max_workers=invalid_value)
 
+    def test_max_workers_rejects_bool_and_float(self):
+        for invalid_value in (True, False, 1.0, 2.0):
+            with self.subTest(invalid_value=invalid_value):
+                with self.assertRaises(ValueError):
+                    AdaptiveConcurrencyController(max_workers=invalid_value)
+
     def test_rate_limit_immediately_enters_single_protection(self):
         clock = FakeClock()
         controller = AdaptiveConcurrencyController(max_workers=2, now=clock)
@@ -85,6 +92,17 @@ class AdaptiveConcurrencyControllerTests(unittest.TestCase):
 
         self.assertEqual(2, controller.capacity)
         self.assertEqual("dual", controller.snapshot(0)["mode"])
+
+    def test_transient_failures_at_exact_rolling_window_boundary_combine(self):
+        clock = FakeClock()
+        controller = AdaptiveConcurrencyController(max_workers=2, now=clock)
+
+        controller.record_failure(ErrorWithDetails(status=503))
+        clock.advance(600)
+        controller.record_failure(ErrorWithDetails(status=502))
+
+        self.assertEqual(1, controller.capacity)
+        self.assertEqual("single_protection", controller.snapshot(0)["mode"])
 
     def test_transient_failure_while_protected_resets_cooldown_and_recovery(self):
         clock = FakeClock()
@@ -185,6 +203,14 @@ class AdaptiveConcurrencyControllerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     controller.snapshot(invalid_value)
 
+    def test_snapshot_rejects_bool_and_float_active_workers(self):
+        controller = AdaptiveConcurrencyController(max_workers=2)
+
+        for invalid_value in (True, False, 0.0, 1.0, 2.0):
+            with self.subTest(invalid_value=invalid_value):
+                with self.assertRaises(ValueError):
+                    controller.snapshot(invalid_value)
+
 
 class FailureDetailsTests(unittest.TestCase):
     def test_classifies_auth_status_and_kind(self):
@@ -203,6 +229,18 @@ class FailureDetailsTests(unittest.TestCase):
             failure_details(ErrorWithDetails(code="429")),
         )
 
+    def test_explicit_authentication_kind_overrides_upstream_status_kind(self):
+        self.assertEqual(
+            (500, "authentication"),
+            failure_details(ErrorWithDetails(status=500, error_kind="authentication")),
+        )
+
+    def test_explicit_rate_limit_kind_overrides_upstream_status_kind(self):
+        self.assertEqual(
+            (503, "rate_limit"),
+            failure_details(ErrorWithDetails(status=503, error_kind="rate_limit")),
+        )
+
     def test_classifies_timeout_as_upstream(self):
         self.assertEqual((None, "upstream"), failure_details(TimeoutError("timed out")))
 
@@ -217,6 +255,28 @@ class FailureDetailsTests(unittest.TestCase):
             (503, "upstream"),
             failure_details(Exception("request failed: HTTP 503 Service Unavailable")),
         )
+
+    def test_unsupported_http_error_is_not_generic_upstream_failure(self):
+        error = urllib.error.HTTPError(
+            "https://example.test",
+            400,
+            "Bad Request",
+            hdrs=None,
+            fp=None,
+        )
+
+        self.assertEqual((None, None), failure_details(error))
+
+    def test_supported_http_error_uses_its_status(self):
+        error = urllib.error.HTTPError(
+            "https://example.test",
+            500,
+            "Internal Server Error",
+            hdrs=None,
+            fp=None,
+        )
+
+        self.assertEqual((500, "upstream"), failure_details(error))
 
     def test_ignores_unrelated_numbers_and_messages(self):
         self.assertEqual(

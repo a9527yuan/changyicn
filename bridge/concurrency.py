@@ -29,19 +29,21 @@ def failure_details(error):
     raw_kind = getattr(error, "error_kind", None)
     kind = str(raw_kind).lower() if raw_kind is not None else None
 
+    if kind in AUTH_KINDS:
+        return status, "authentication"
+    if kind == "rate_limit":
+        return status, "rate_limit"
     if status in AUTH_STATUSES:
         return status, "authentication"
     if status == 429:
         return status, "rate_limit"
     if status in TRANSIENT_STATUSES:
         return status, "upstream"
-    if kind in AUTH_KINDS:
-        return None, "authentication"
-    if kind == "rate_limit":
-        return None, "rate_limit"
     if kind == "upstream":
         return None, "upstream"
 
+    if isinstance(error, urllib.error.HTTPError):
+        return None, None
     if isinstance(
         error,
         (
@@ -72,7 +74,7 @@ def failure_details(error):
 
 class AdaptiveConcurrencyController:
     def __init__(self, max_workers=2, *, adaptive=True, now=None):
-        if max_workers not in (1, 2):
+        if type(max_workers) is not int or max_workers not in (1, 2):
             raise ValueError("max_workers must be 1 or 2")
 
         self.max_workers = max_workers
@@ -140,7 +142,7 @@ class AdaptiveConcurrencyController:
         self._auth_blocked = False
 
     def snapshot(self, active_workers):
-        if not isinstance(active_workers, int) or not 0 <= active_workers <= 2:
+        if type(active_workers) is not int or not 0 <= active_workers <= 2:
             raise ValueError("active_workers must be an integer from 0 to 2")
 
         if self._auth_blocked:
