@@ -430,7 +430,11 @@ export function createApp() {
         SUM(CASE WHEN steps.status='succeeded' THEN 1 ELSE 0 END) AS succeeded_steps,
         SUM(CASE WHEN steps.status='failed' THEN 1 ELSE 0 END) AS failed_steps,
         SUM(CASE WHEN steps.status='pending' THEN 1 ELSE 0 END) AS pending_steps,
-        SUM(CASE WHEN steps.status='claimed' THEN 1 ELSE 0 END) AS claimed_steps
+        SUM(CASE WHEN steps.status='claimed' THEN 1 ELSE 0 END) AS claimed_steps,
+        AVG(CASE
+          WHEN steps.status='succeeded' AND steps.started_at IS NOT NULL AND steps.finished_at IS NOT NULL
+          THEN (julianday(steps.finished_at)-julianday(steps.started_at))*86400
+        END) AS average_seconds
       FROM steps JOIN candidate_jobs ON candidate_jobs.id=steps.job_id
       GROUP BY steps.job_id
     ), summaries AS (
@@ -440,7 +444,8 @@ export function createApp() {
         COALESCE(step_counts.succeeded_steps,0) AS succeeded_steps,
         COALESCE(step_counts.failed_steps,0) AS failed_steps,
         COALESCE(step_counts.pending_steps,0) AS pending_steps,
-        COALESCE(step_counts.claimed_steps,0) AS claimed_steps
+        COALESCE(step_counts.claimed_steps,0) AS claimed_steps,
+        step_counts.average_seconds
       FROM candidate_jobs LEFT JOIN step_counts ON step_counts.job_id=candidate_jobs.id
     ), filtered AS (
       SELECT * FROM summaries WHERE (?='all' OR summary_status=?)
@@ -448,6 +453,14 @@ export function createApp() {
     SELECT filtered.id,filtered.display_name,filtered.task_type,filtered.status,filtered.summary_status,
       filtered.total_steps,filtered.succeeded_steps,filtered.failed_steps,filtered.pending_steps,filtered.claimed_steps,
       filtered.created_at,filtered.updated_at,filtered.expires_at,
+      (SELECT json_group_array(claimed.output_name)
+       FROM (
+         SELECT current_claim.output_name
+         FROM steps AS current_claim
+         WHERE current_claim.job_id=filtered.id AND current_claim.status='claimed' AND current_claim.output_name IS NOT NULL
+         ORDER BY current_claim.output_name ASC,current_claim.id ASC
+         LIMIT 2
+       ) AS claimed) AS claimed_output_names,
       CASE WHEN filtered.status='queued' THEN (
         SELECT COUNT(*) + 1 FROM jobs AS queue_peer
         WHERE queue_peer.status='queued' AND (
@@ -463,21 +476,38 @@ export function createApp() {
       ) ELSE NULL END AS queue_position
     FROM filtered
     ORDER BY filtered.updated_at DESC,filtered.created_at DESC,filtered.id DESC`).bind(c.get("owner"), taskType, taskType, limit, status, status).all<Record<string, unknown>>();
-    const tasks = rows.results.map((row) => ({
-      id: String(row.id),
-      displayName: String(row.display_name),
-      taskType: row.task_type,
-      status: row.summary_status,
-      total: Number(row.total_steps ?? 0),
-      succeeded: Number(row.succeeded_steps ?? 0),
-      failed: Number(row.failed_steps ?? 0),
-      pending: Number(row.pending_steps ?? 0),
-      claimed: Number(row.claimed_steps ?? 0),
-      queuePosition: row.queue_position == null ? null : Number(row.queue_position),
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      expiresAt: row.expires_at ?? null,
-    }));
+    const tasks = rows.results.map((row) => {
+      const rawAverageSeconds = row.average_seconds;
+      const averageSeconds = typeof rawAverageSeconds === "number" && Number.isFinite(rawAverageSeconds) && rawAverageSeconds >= 0
+        ? Number(rawAverageSeconds.toFixed(1))
+        : null;
+      let claimedOutputNames: string[] = [];
+      if (typeof row.claimed_output_names === "string") {
+        try {
+          const parsed = JSON.parse(row.claimed_output_names) as unknown;
+          if (Array.isArray(parsed)) claimedOutputNames = parsed.filter((name): name is string => typeof name === "string").slice(0, 2);
+        } catch {
+          claimedOutputNames = [];
+        }
+      }
+      return {
+        id: String(row.id),
+        displayName: String(row.display_name),
+        taskType: row.task_type,
+        status: row.summary_status,
+        total: Number(row.total_steps ?? 0),
+        succeeded: Number(row.succeeded_steps ?? 0),
+        failed: Number(row.failed_steps ?? 0),
+        pending: Number(row.pending_steps ?? 0),
+        claimed: Number(row.claimed_steps ?? 0),
+        averageSeconds,
+        claimedOutputNames,
+        queuePosition: row.queue_position == null ? null : Number(row.queue_position),
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        expiresAt: row.expires_at ?? null,
+      };
+    });
     return c.json({ tasks });
   });
 

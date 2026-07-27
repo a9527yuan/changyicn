@@ -6,12 +6,37 @@ describe("WorkbenchApi live task operations", () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
   it("lists owner tasks with strict filters and an abort signal", async () => {
-    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ tasks: [{ id: "j1" }] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({
+      tasks: [{
+        id: "j1",
+        averageSeconds: 420,
+        claimedOutputNames: ["客厅A_01_正面.png", "客厅B_00_替换基础图.png"],
+      }],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
     const signal = new AbortController().signal;
-    await expect(new WorkbenchApi().listTasks({ status: "running", type: "sofa_pipeline", limit: 25 }, signal)).resolves.toEqual([{ id: "j1" }]);
+    await expect(new WorkbenchApi().listTasks({ status: "running", type: "sofa_pipeline", limit: 25 }, signal)).resolves.toEqual([{
+      id: "j1",
+      averageSeconds: 420,
+      claimedOutputNames: ["客厅A_01_正面.png", "客厅B_00_替换基础图.png"],
+    }]);
     expect(fetch).toHaveBeenCalledWith("/api/tasks?status=running&type=sofa_pipeline&limit=25", { credentials: "same-origin", method: "GET", signal });
   });
 
+  it("normalizes malformed task throughput summaries at the API boundary", async () => {
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({
+      tasks: [
+        { id: "negative", averageSeconds: -1, claimedOutputNames: ["a.png", 7, "b.png", "c.png"] },
+        { id: "invalid", averageSeconds: "420", claimedOutputNames: "not-an-array" },
+        { id: "missing" },
+      ],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+
+    await expect(new WorkbenchApi().listTasks()).resolves.toEqual([
+      { id: "negative", averageSeconds: null, claimedOutputNames: ["a.png", "b.png"] },
+      { id: "invalid", averageSeconds: null, claimedOutputNames: [] },
+      { id: "missing", averageSeconds: null, claimedOutputNames: [] },
+    ]);
+  });
   it("requests enough tasks to restore the full 355-item history by default", async () => {
     vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ tasks: [] }), { status: 200, headers: { "Content-Type": "application/json" } }));
 

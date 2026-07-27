@@ -43,6 +43,8 @@ export type TaskSummary = {
   failed: number;
   pending: number;
   claimed: number;
+  averageSeconds: number | null;
+  claimedOutputNames: string[];
   queuePosition: number | null;
   createdAt: string;
   updatedAt: string;

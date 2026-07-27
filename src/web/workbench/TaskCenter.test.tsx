@@ -5,7 +5,8 @@ import type { TaskDetail, TaskSummary } from "./types";
 
 const summary = (overrides: Partial<TaskSummary> = {}): TaskSummary => ({
   id: "job-1", displayName: "客厅批次", taskType: "sofa_pipeline", status: "running",
-  total: 5, succeeded: 2, failed: 1, pending: 1, claimed: 1, queuePosition: null,
+  total: 5, succeeded: 2, failed: 1, pending: 1, claimed: 1,
+  averageSeconds: null, claimedOutputNames: [], queuePosition: null,
   createdAt: "2026-07-24T08:00:00.000Z", updatedAt: "2026-07-25T08:00:00.000Z", expiresAt: null,
   ...overrides,
 });

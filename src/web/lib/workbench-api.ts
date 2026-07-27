@@ -46,8 +46,16 @@ export class WorkbenchApi {
       limit: String(filters.limit ?? 500),
     });
     const response = await this.request(`/tasks?${query.toString()}`, { method: "GET", signal });
-    const body = await response.json() as { tasks: TaskSummary[] };
-    return Array.isArray(body.tasks) ? body.tasks : [];
+    const body = await response.json() as { tasks?: Array<TaskSummary & Record<string, unknown>> };
+    return Array.isArray(body.tasks) ? body.tasks.map((task) => ({
+      ...task,
+      averageSeconds: typeof task.averageSeconds === "number" && Number.isFinite(task.averageSeconds) && task.averageSeconds >= 0
+        ? task.averageSeconds
+        : null,
+      claimedOutputNames: Array.isArray(task.claimedOutputNames)
+        ? task.claimedOutputNames.filter((name): name is string => typeof name === "string").slice(0, 2)
+        : [],
+    })) : [];
   }
 
   async listResults(type: ResultFilter = "all", limit = 60, signal?: AbortSignal): Promise<ResultSummaryGroup[]> {
