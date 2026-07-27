@@ -433,6 +433,7 @@ export function createApp() {
         SUM(CASE WHEN steps.status='claimed' THEN 1 ELSE 0 END) AS claimed_steps,
         AVG(CASE
           WHEN steps.status='succeeded' AND steps.started_at IS NOT NULL AND steps.finished_at IS NOT NULL
+            AND julianday(steps.finished_at)>=julianday(steps.started_at)
           THEN (julianday(steps.finished_at)-julianday(steps.started_at))*86400
         END) AS average_seconds
       FROM steps JOIN candidate_jobs ON candidate_jobs.id=steps.job_id

@@ -20,6 +20,7 @@ type JobFixture = {
     started_at?: string | null;
     finished_at?: string | null;
     output_name?: unknown;
+    id?: string;
     position?: number;
   }>;
   fakeAverageSeconds?: unknown;
@@ -75,15 +76,14 @@ class Task5Db {
               const failed = job.steps.filter((step) => stepStatus(step) === "failed").length;
               const validDurations = job.steps.flatMap((step) => {
                 if (typeof step === "string" || step.status !== "succeeded" || !step.started_at || !step.finished_at) return [];
-                return [(Date.parse(step.finished_at) - Date.parse(step.started_at)) / 1000].filter(Number.isFinite);
+                return [(Date.parse(step.finished_at) - Date.parse(step.started_at)) / 1000].filter((duration) => Number.isFinite(duration) && duration >= 0);
               });
               const claimedOutputNames = job.steps
-                .flatMap((step, index) => typeof step === "string" || step.status !== "claimed"
+                .flatMap((step, index) => typeof step === "string" || step.status !== "claimed" || step.output_name == null
                   ? []
-                  : [{ value: step.output_name, position: step.position ?? index }])
-                .sort((a, b) => a.position - b.position)
+                  : [{ value: step.output_name, id: step.id ?? String(index) }])
+                .sort((a, b) => String(a.value).localeCompare(String(b.value)) || a.id.localeCompare(b.id))
                 .map(({ value }) => value)
-                .filter((value) => value != null)
                 .slice(0, 2);
               return {
                 ...job,
@@ -143,10 +143,12 @@ const fixtures = (): JobFixture[] => [
     steps: [
       { status: "succeeded", started_at: "2026-07-25T09:00:00.000Z", finished_at: "2026-07-25T09:05:00.000Z" },
       { status: "succeeded", started_at: "2026-07-25T09:10:00.000Z", finished_at: "2026-07-25T09:19:00.000Z" },
-      ...steps(338, "succeeded"), ...steps(5, "failed"), ...steps(7, "pending"),
-      { status: "claimed", output_name: "客厅B_00_替换基础图.png", position: 2 },
-      { status: "claimed", output_name: "客厅A_01_正面.png", position: 1 },
-      { status: "claimed", output_name: "客厅C_02_侧面.png", position: 3 },
+      { status: "succeeded", started_at: "2026-07-25T09:20:00.000Z", finished_at: "2026-07-25T09:27:00.000Z" },
+      { status: "succeeded", started_at: "2026-07-25T09:35:00.000Z", finished_at: "2026-07-25T09:30:00.000Z" },
+      ...steps(336, "succeeded"), ...steps(5, "failed"), ...steps(7, "pending"),
+      { status: "claimed", id: "claim-b", output_name: "客厅B_00_替换基础图.png", position: 1 },
+      { status: "claimed", id: "claim-a", output_name: "客厅A_01_正面.png", position: 2 },
+      { status: "claimed", id: "claim-c", output_name: "客厅C_02_侧面.png", position: 0 },
     ],
   },
   {
@@ -188,6 +190,7 @@ describe("owner task summaries", () => {
     expect(JSON.stringify(body)).not.toContain("foreign");
     expect(JSON.stringify(body)).not.toContain("不得泄露");
     expect(context.DB.queries[0].sql).toMatch(/AVG\s*\(\s*CASE[\s\S]*steps\.status='succeeded'[\s\S]*julianday\(steps\.finished_at\)[\s\S]*julianday\(steps\.started_at\)[\s\S]*86400/i);
+    expect(context.DB.queries[0].sql).toMatch(/julianday\(steps\.finished_at\)\s*>=\s*julianday\(steps\.started_at\)/i);
     expect(context.DB.queries[0].sql).toMatch(/json_group_array\(claimed\.output_name\)[\s\S]*status='claimed'/i);
     expect(context.DB.queries[0].sql).toMatch(/ORDER BY[\s\S]*LIMIT 2[\s\S]*AS claimed\) AS claimed_output_names/i);
     expect(context.DB.queries[0].sql).not.toContain("current_claim.position");

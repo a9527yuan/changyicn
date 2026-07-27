@@ -46,16 +46,23 @@ export class WorkbenchApi {
       limit: String(filters.limit ?? 500),
     });
     const response = await this.request(`/tasks?${query.toString()}`, { method: "GET", signal });
-    const body = await response.json() as { tasks?: Array<TaskSummary & Record<string, unknown>> };
-    return Array.isArray(body.tasks) ? body.tasks.map((task) => ({
-      ...task,
-      averageSeconds: typeof task.averageSeconds === "number" && Number.isFinite(task.averageSeconds) && task.averageSeconds >= 0
-        ? task.averageSeconds
-        : null,
-      claimedOutputNames: Array.isArray(task.claimedOutputNames)
-        ? task.claimedOutputNames.filter((name): name is string => typeof name === "string").slice(0, 2)
-        : [],
-    })) : [];
+    const body: unknown = await response.json();
+    if (body === null || typeof body !== "object" || Array.isArray(body)) return [];
+    const rawTasks = (body as Record<string, unknown>).tasks;
+    if (!Array.isArray(rawTasks)) return [];
+    return rawTasks.flatMap((task) => {
+      if (task === null || typeof task !== "object" || Array.isArray(task)) return [];
+      const row = task as Record<string, unknown>;
+      return [{
+        ...row,
+        averageSeconds: typeof row.averageSeconds === "number" && Number.isFinite(row.averageSeconds) && row.averageSeconds >= 0
+          ? row.averageSeconds
+          : null,
+        claimedOutputNames: Array.isArray(row.claimedOutputNames)
+          ? row.claimedOutputNames.filter((name): name is string => typeof name === "string").slice(0, 2)
+          : [],
+      } as TaskSummary];
+    });
   }
 
   async listResults(type: ResultFilter = "all", limit = 60, signal?: AbortSignal): Promise<ResultSummaryGroup[]> {

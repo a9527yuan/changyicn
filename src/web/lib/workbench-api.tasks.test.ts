@@ -37,6 +37,21 @@ describe("WorkbenchApi live task operations", () => {
       { id: "missing", averageSeconds: null, claimedOutputNames: [] },
     ]);
   });
+  it("skips invalid task envelopes and rows without throwing", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response("null", { status: 200, headers: { "Content-Type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ tasks: null }), { status: 200, headers: { "Content-Type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        tasks: [null, 7, "x", { id: "valid", averageSeconds: 12, claimedOutputNames: ["one.png"] }],
+      }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    const api = new WorkbenchApi();
+
+    await expect(api.listTasks()).resolves.toEqual([]);
+    await expect(api.listTasks()).resolves.toEqual([]);
+    await expect(api.listTasks()).resolves.toEqual([
+      { id: "valid", averageSeconds: 12, claimedOutputNames: ["one.png"] },
+    ]);
+  });
   it("requests enough tasks to restore the full 355-item history by default", async () => {
     vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ tasks: [] }), { status: 200, headers: { "Content-Type": "application/json" } }));
 
