@@ -70,11 +70,26 @@ describe("BridgePerformanceStatus", () => {
   });
 
   it.each([
+    ["rate_limit", "限流保护"],
+    ["upstream", "上游异常"],
+    ["timeout", "上游异常"],
+    ["temporary_safety", "temporary_safety"],
+  ])("explains protection reason %s safely", (degradeReason, expected) => {
+    render(<BridgePerformanceStatus
+      bridge={bridge({ mode: "single_protection", degradeReason })}
+      task={task()}
+    />);
+
+    expect(screen.getByText(expected)).toHaveAttribute("data-bridge-metric", "protection-reason");
+  });
+
+  it.each([
     bridge({ mode: "auth_blocked", authBlocked: false }),
-    bridge({ mode: "single", authBlocked: true }),
+    bridge({ mode: "single", authBlocked: true, degradeReason: "rate_limit" }),
   ])("prioritizes the authorization failure state", (status) => {
     render(<BridgePerformanceStatus bridge={status} task={task()} />);
     expect(screen.getByText("授权已失效，请重新授权")).toBeInTheDocument();
+    expect(screen.queryByText("限流保护")).not.toBeInTheDocument();
   });
 
   it("omits success rate without terminal work and ETA without an average", () => {

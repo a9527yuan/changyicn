@@ -23,11 +23,17 @@ export function BridgePerformanceStatus({ bridge, task, now = Date.now, compact 
     : null;
   const outputs = task.claimedOutputNames.slice(0, 2);
   const mode = modePresentation(bridge);
+  const protectionReason = bridge
+    && bridge.mode === "single_protection"
+    && !bridge.authBlocked
+    ? formatProtectionReason(bridge.degradeReason)
+    : null;
 
   const Root = compact ? "span" : "div";
 
   return <Root className={`bridge-performance${compact ? " bridge-performance-compact" : ""}`}>
     <span className={`bridge-mode-pill ${mode.className}`}>{mode.label}</span>
+    {protectionReason === null ? null : <span data-bridge-metric="protection-reason">{protectionReason}</span>}
     {successRate === null ? null : <span data-bridge-metric="success">成功率 {successRate}%</span>}
     {eta === null ? null : <span data-bridge-metric="eta">预计剩余 {formatDuration(eta)}</span>}
     {recoverySeconds === null ? null : <span data-bridge-metric="recovery">预计 {formatDuration(recoverySeconds)}后恢复双通道</span>}
@@ -46,6 +52,14 @@ function modePresentation(bridge: BridgeStatus | null) {
     return { className: "bridge-mode-protection", label: "保护模式：单通道" };
   }
   return { className: "bridge-mode-protection", label: "标准模式：单通道" };
+}
+
+function formatProtectionReason(reason: string | null) {
+  const value = reason?.trim();
+  if (!value) return "临时保护";
+  if (value === "rate_limit") return "限流保护";
+  if (value.includes("upstream") || value.includes("timeout")) return "上游异常";
+  return value;
 }
 
 function formatDuration(value: number) {
