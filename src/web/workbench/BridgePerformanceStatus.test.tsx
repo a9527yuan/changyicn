@@ -83,6 +83,10 @@ describe("BridgePerformanceStatus", () => {
     expect(screen.queryByText(/预计剩余/)).not.toBeInTheDocument();
   });
 
+  it("uses inline phrasing markup in compact mode", () => {
+    const { container } = render(<BridgePerformanceStatus bridge={bridge()} task={task()} compact />);
+    expect(container.firstElementChild?.tagName).toBe("SPAN");
+  });
   it("renders offline and unavailable states safely without controls", () => {
     const { rerender } = render(<BridgePerformanceStatus bridge={bridge({ online: false, mode: "single", activeWorkers: 0 })} task={task()} />);
     expect(screen.getByText("桥接离线")).toBeInTheDocument();

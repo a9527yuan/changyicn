@@ -24,13 +24,15 @@ export function BridgePerformanceStatus({ bridge, task, now = Date.now, compact 
   const outputs = task.claimedOutputNames.slice(0, 2);
   const mode = modePresentation(bridge);
 
-  return <div className={`bridge-performance${compact ? " bridge-performance-compact" : ""}`}>
+  const Root = compact ? "span" : "div";
+
+  return <Root className={`bridge-performance${compact ? " bridge-performance-compact" : ""}`}>
     <span className={`bridge-mode-pill ${mode.className}`}>{mode.label}</span>
     {successRate === null ? null : <span data-bridge-metric="success">成功率 {successRate}%</span>}
     {eta === null ? null : <span data-bridge-metric="eta">预计剩余 {formatDuration(eta)}</span>}
     {recoverySeconds === null ? null : <span data-bridge-metric="recovery">预计 {formatDuration(recoverySeconds)}后恢复双通道</span>}
     {outputs.length ? <span className="bridge-current-output">正在生成：{outputs.join("、")}</span> : null}
-  </div>;
+  </Root>;
 }
 
 function modePresentation(bridge: BridgeStatus | null) {

@@ -18,12 +18,20 @@ type TaskCenterApi = {
 };
 type InFlight = { key: string; controller: AbortController; promise: Promise<void> };
 type InFlightRef = { current: InFlight | null };
+type ControllerRef = { current: AbortController | null };
 
 function abortInFlight(ref: InFlightRef, key?: string) {
   const current = ref.current;
   if (!current || (key !== undefined && current.key !== key)) return;
   ref.current = null;
   current.controller.abort();
+}
+
+function abortController(ref: ControllerRef) {
+  const current = ref.current;
+  if (!current) return;
+  ref.current = null;
+  current.abort();
 }
 
 export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _onViewResults }: {
@@ -49,6 +57,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
   const listInFlight = useRef<InFlight | null>(null);
+  const bridgeInFlight = useRef<AbortController | null>(null);
   const detailInFlight = useRef<InFlight | null>(null);
   const mutationLocks = useRef(new Map<string, symbol>());
   const alive = useRef(true);
@@ -74,28 +83,32 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
       abortInFlight(listInFlight);
     }
     if (!force && document.hidden) return Promise.resolve();
+    abortController(bridgeInFlight);
     const controller = new AbortController();
     const record: InFlight = { key, controller, promise: Promise.resolve() };
-    const taskRequest = api.listTasks({ status: "all", type: "all", limit: 500 }, controller.signal);
-    const bridgeRequest = api.getBridgeStatus(controller.signal);
-    const request = Promise.allSettled([taskRequest, bridgeRequest]).then(([taskResult, bridgeResult]) => {
-      if (controller.signal.aborted || !alive.current || listInFlight.current !== record) return;
-      if (taskResult.status === "fulfilled") {
-        const next = taskResult.value;
+    listInFlight.current = record;
+    bridgeInFlight.current = controller;
+
+    void api.getBridgeStatus(controller.signal).then((next) => {
+      if (!controller.signal.aborted && alive.current && bridgeInFlight.current === controller) setBridge(next);
+    }).catch(() => undefined).finally(() => {
+      if (bridgeInFlight.current === controller) bridgeInFlight.current = null;
+    });
+
+    const request = api.listTasks({ status: "all", type: "all", limit: 500 }, controller.signal).then((next) => {
+      if (!controller.signal.aborted && alive.current && listInFlight.current === record) {
         setTasks(next);
         setListError(false);
         setCheckedIds((currentIds) => currentIds.filter((id) => next.some((task) => task.id === id)));
-      } else {
-        setListError(true);
       }
-      if (bridgeResult.status === "fulfilled") setBridge(bridgeResult.value);
+    }).catch(() => {
+      if (!controller.signal.aborted && alive.current && listInFlight.current === record) setListError(true);
     }).finally(() => {
       const isCurrent = listInFlight.current === record;
       if (isCurrent) listInFlight.current = null;
       if (isCurrent && alive.current) setLoading(false);
     });
     record.promise = request;
-    listInFlight.current = record;
     return request;
   }, [api]);
   const loadDetailFor = useCallback((jobId: string, force = false) => {
@@ -128,6 +141,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     return () => {
       alive.current = false;
       abortInFlight(listInFlight);
+      abortController(bridgeInFlight);
       abortInFlight(detailInFlight);
     };
   }, []);
@@ -135,15 +149,22 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   useEffect(() => {
     void loadTasks(true);
     const timer = window.setInterval(() => { if (!document.hidden) void loadTasks(); }, 10_000);
-    const visibility = () => document.hidden ? abortInFlight(listInFlight) : void loadTasks(true);
+    const visibility = () => {
+      if (document.hidden) {
+        abortInFlight(listInFlight);
+        abortController(bridgeInFlight);
+      } else {
+        void loadTasks(true);
+      }
+    };
     document.addEventListener("visibilitychange", visibility);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", visibility);
       abortInFlight(listInFlight);
+      abortController(bridgeInFlight);
     };
   }, [loadTasks]);
-
   useEffect(() => {
     if (!selectedId) {
       abortInFlight(detailInFlight);

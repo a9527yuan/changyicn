@@ -338,6 +338,33 @@ describe("TaskCenter bridge performance integration", () => {
     expect(screen.getByText("稳定加速：双通道")).toBeInTheDocument();
   });
 
+  it("does not let a pending bridge response block task loading or the next list refresh", async () => {
+    vi.useFakeTimers();
+    const pendingBridge = deferred<BridgeStatus>();
+    const api = {
+      listTasks: vi.fn()
+        .mockResolvedValueOnce([summary({ id: "first", displayName: "First task" })])
+        .mockResolvedValueOnce([summary({ id: "second", displayName: "Second task" })]),
+      getBridgeStatus: vi.fn().mockReturnValue(pendingBridge.promise),
+      getTask: vi.fn(),
+      controlJob: vi.fn(),
+      retryStep: vi.fn(),
+    };
+
+    render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+    await act(async () => undefined);
+
+    expect(screen.getByRole("button", { name: /First task/ })).toBeInTheDocument();
+    expect(screen.queryByText("正在加载任务…")).not.toBeInTheDocument();
+    const firstSignal = api.getBridgeStatus.mock.calls[0][0] as AbortSignal;
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+
+    expect(api.listTasks).toHaveBeenCalledTimes(2);
+    expect(api.getBridgeStatus).toHaveBeenCalledTimes(2);
+    expect(firstSignal.aborted).toBe(true);
+    expect(screen.getByRole("button", { name: /Second task/ })).toBeInTheDocument();
+  });
   it("aborts bridge polling and ignores a late response after unmount", async () => {
     const pendingBridge = deferred<BridgeStatus>();
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
