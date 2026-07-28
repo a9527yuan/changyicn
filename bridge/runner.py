@@ -3,6 +3,7 @@ import json,os,re,threading,time
 from .client import BridgeClient,ImageResultError,MAX_REFERENCE_BYTES
 from .prompts import ANGLE_PROMPTS,REPLACE_PROMPT,build_sofa_prompt
 from .concurrency import AdaptiveConcurrencyController,failure_details
+from .image_routing import render_image
 from .scheduler import BridgeScheduler
 RATIOS={'auto','square','landscape','wide','portrait','source'}
 def required(name):
@@ -72,7 +73,7 @@ def process_step(client,step,sofa_model):
         client.fail(step_id,str(validation_error),step.get('claimToken')) if step.get('claimToken') else client.fail(step_id,str(validation_error)); return
     task=step['taskType']; processing_error=None; result=None
     try:
-        if task=='image_generation':result=client.generate(context_prompt(step.get('messages'),step['prompt']),step['model'],step['ratio'])
+        if task=='image_generation':result=render_image(client,[],context_prompt(step.get('messages'),step['prompt']),step['ratio'],sofa_model)
         elif task=='image_reference_edit':
             references=[]; remaining=MAX_REFERENCE_BYTES
             for key in step['referenceAssetKeys']:
@@ -80,7 +81,7 @@ def process_step(client,step,sofa_model):
                 remaining-=len(image)
                 if remaining<0:raise ImageResultError('reference assets exceed 60 MiB aggregate limit')
                 references.append(image)
-            result=client.edit_images(references,context_prompt(step.get('messages'),step['prompt']),step['model'],step['ratio'])
+            result=render_image(client,references,context_prompt(step.get('messages'),step['prompt']),step['ratio'],sofa_model)
         else:
             product=client.download_asset(step['main_asset_key'])
             support_keys=step.get('supportReferenceAssetKeys',[])
@@ -88,11 +89,7 @@ def process_step(client,step,sofa_model):
             ref_key=step['source_asset_key'] if step['kind']=='replace' else step['replacement_asset_key']
             reference=client.download_asset(ref_key)
             prompt=build_sofa_prompt(step['kind'],step.get('customInstructions',''))
-            selected_model=step.get('model') if isinstance(step.get('model'),str) and step['model'].strip() else sofa_model
-            if 'supportReferenceAssetKeys' in step or 'customInstructions' in step:
-                result=client.edit_images([product,*supports,reference],prompt,selected_model,'source')
-            else:
-                result=client.edit(product,reference,prompt,selected_model)
+            result=render_image(client,[product,*supports,reference],prompt,'source',sofa_model)
     except Exception as exc:processing_error=exc
     if processing_error is not None:
         status,error_kind=failure_details(processing_error)

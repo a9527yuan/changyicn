@@ -18,12 +18,13 @@ class FakeTransport:
         return self.responses.pop(0)
 
 class ErrorThenResponseTransport:
-    def __init__(self, error):
+    def __init__(self, error, error_count=1):
         self.error = error
+        self.error_count = error_count
         self.calls = []
     def request(self, method, url, headers=None, body=None):
         self.calls.append((method, url, headers or {}, body))
-        if len(self.calls) == 1:
+        if len(self.calls) <= self.error_count:
             raise self.error
         return 200, b'{"accepted":true}', {}
 
@@ -69,6 +70,12 @@ class FakeClient:
         self.assets, self.error, self.calls = assets or {}, error, []
         self.complete_error, self.fail_error = complete_error, fail_error
     def download_asset(self, key, max_bytes=None): self.calls.append(("download", key)); return self.assets[key]
+    def gemini_image(self, images, p, r):
+        self.calls.append(("gemini_image", images, p, r))
+        if self.error: raise self.error
+        if not images: return b"generated"
+        if images[0] == b"P": return b"sofa"
+        return b"edited"
     def generate(self, p, m, r):
         self.calls.append(("generate", p, m, r))
         if self.error: raise self.error
@@ -89,7 +96,9 @@ class FakeClient:
 
 class RunnerTask6Tests(unittest.TestCase):
     def test_timeout_failure_reports_transient_upstream_metadata(self):
-        transport = ErrorThenResponseTransport(TimeoutError("image request timed out"))
+        transport = ErrorThenResponseTransport(
+            TimeoutError("image request timed out"), error_count=2
+        )
         client = BridgeClient("https://worker", "bridge", "api", transport)
 
         with self.assertRaises(TimeoutError):
@@ -137,10 +146,11 @@ class RunnerTask6Tests(unittest.TestCase):
             (505, None),
         ):
             with self.subTest(status=status):
-                transport = FakeTransport([
-                    (status, b"error", {}),
-                    (200, b'{"accepted":true}', {}),
-                ])
+                responses = [(status, b"error", {})]
+                if status in (502, 504):
+                    responses.append((status, b"error", {}))
+                responses.append((200, b'{"accepted":true}', {}))
+                transport = FakeTransport(responses)
                 client = BridgeClient("https://worker", "bridge", "api", transport)
 
                 with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
@@ -159,11 +169,11 @@ class RunnerTask6Tests(unittest.TestCase):
 
     def test_all_three_claim_variants(self):
         g = FakeClient(); process_step(g, {"id":"g","taskType":"image_generation","prompt":"p","model":"m","ratio":"square"}, "fallback")
-        self.assertEqual(g.calls, [("generate","p","m","square"),("complete","g",b"generated")])
+        self.assertEqual(g.calls, [("gemini_image",[],"p","square"),("complete","g",b"generated")])
         r = FakeClient({"b":b"B","a":b"A"}); process_step(r, {"id":"r","taskType":"image_reference_edit","prompt":"p","model":"m","ratio":"source","referenceAssetKeys":["b","a"]}, "fallback")
-        self.assertEqual(r.calls, [("download","b"),("download","a"),("edit_images",[b"B",b"A"],"p","m","source"),("complete","r",b"edited")])
+        self.assertEqual(r.calls, [("download","b"),("download","a"),("gemini_image",[b"B",b"A"],"p","source"),("complete","r",b"edited")])
         s = FakeClient({"product":b"P","scene":b"S"}); process_step(s, {"id":"s","taskType":"sofa_pipeline","kind":"replace","main_asset_key":"product","source_asset_key":"scene"}, "fallback")
-        self.assertEqual(s.calls, [("download","product"),("download","scene"),("edit",b"P",b"S",REPLACE_PROMPT,"fallback"),("complete","s",b"sofa")])
+        self.assertEqual(s.calls, [("download","product"),("download","scene"),("gemini_image",[b"P",b"S"],REPLACE_PROMPT,"source"),("complete","s",b"sofa")])
 
     def test_unknown_fails_once_without_crash(self):
         c = FakeClient(); process_step(c, {"id":"x","taskType":"unknown"}, "fallback")
