@@ -11,7 +11,12 @@ class ImageResultError(RuntimeError): pass
 class LocalApiError(RuntimeError):
     def __init__(self,status:int,message:str):
         self.status=int(status)
-        self.error_kind='authentication' if self.status in (401,403) else 'rate_limit' if self.status==429 else 'upstream'
+        self.error_kind=(
+            'authentication' if self.status in (401,403)
+            else 'rate_limit' if self.status==429
+            else 'upstream' if self.status in (408,500,502,503,504)
+            else None
+        )
         super().__init__(message)
 class Transport(Protocol):
     def request(self,method:str,url:str,headers=None,body=None): ...
@@ -42,11 +47,13 @@ def _require_trusted_host(url,trusted_hosts):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs): return None
 class UrlTransport:
-    def request(self,method,url,headers=None,body=None,max_response_bytes=MAX_JSON_BYTES):
+    def __init__(self,default_timeout_seconds=180): self.default_timeout_seconds=default_timeout_seconds
+    def request(self,method,url,headers=None,body=None,max_response_bytes=MAX_JSON_BYTES,timeout_seconds=None):
         request_headers=dict(headers or {})
         if not any(key.lower()=='user-agent' for key in request_headers): request_headers['User-Agent']='Changyi-Local-Image-Bridge/1.0'
         req=urllib.request.Request(url,data=body,headers=request_headers,method=method)
-        with urllib.request.urlopen(req,timeout=180) as response:
+        timeout=self.default_timeout_seconds if timeout_seconds is None else timeout_seconds
+        with urllib.request.urlopen(req,timeout=timeout) as response:
             data=response.read(max_response_bytes+1)
             if len(data)>max_response_bytes: raise ImageResultError("response exceeds configured size limit")
             return response.status,data,dict(response.headers)
@@ -92,8 +99,12 @@ def _multipart(fields,images):
 
 @dataclass(repr=False)
 class BridgeClient:
-    worker_url:str; bridge_key:str; api_key:str; transport:Transport=field(default_factory=UrlTransport); local_api:str='http://127.0.0.1:8317/v1'; result_url_validator:Callable[[str],None]=validate_public_https_url; trusted_result_hosts:tuple[str,...]=field(default_factory=lambda:tuple(x.strip().lower() for x in os.environ.get('CLI_PROXY_RESULT_HOSTS','').split(',') if x.strip()))
+    worker_url:str; bridge_key:str; api_key:str; transport:Transport=field(default_factory=UrlTransport); local_api:str='http://127.0.0.1:8317/v1'; result_url_validator:Callable[[str],None]=validate_public_https_url; trusted_result_hosts:tuple[str,...]=field(default_factory=lambda:tuple(x.strip().lower() for x in os.environ.get('CLI_PROXY_RESULT_HOSTS','').split(',') if x.strip())); local_api_timeout_seconds:int=1800
     def __repr__(self):return f'BridgeClient(worker_url={self.worker_url!r}, credentials=<hidden>)'
+    def _local_request(self,method,url,headers,body):
+        if isinstance(self.transport,UrlTransport):
+            return self.transport.request(method,url,headers,body,timeout_seconds=self.local_api_timeout_seconds)
+        return self.transport.request(method,url,headers,body)
     def _decode_image_result(self,raw:bytes)->bytes:
         if len(raw)>MAX_JSON_BYTES: raise ImageResultError('image API JSON exceeds 60 MiB')
         try: payload=json.loads(raw)
@@ -144,8 +155,12 @@ class BridgeClient:
             if not isinstance(ident,str) or not ident or len(ident)>128:raise RuntimeError('model discovery returned invalid model id')
             result.append(ident)
         return result
-    def heartbeat(self,models,claim_token=None):
-        body=json.dumps({'models':models,'timestamp':int(time.time()),'claimToken':claim_token},separators=(',',':')).encode()
+    def heartbeat(self,models,claim_token=None,runtime=None):
+        payload={'models':models,'timestamp':int(time.time()),'claimToken':claim_token}
+        if isinstance(runtime,dict):
+            for key in ('mode','maxWorkers','activeWorkers','degradedUntil','degradeReason','authBlocked'):
+                if key in runtime: payload[key]=runtime[key]
+        body=json.dumps(payload,separators=(',',':')).encode()
         if len(body)>65536:raise RuntimeError('heartbeat payload too large')
         status,_,_=self.transport.request('POST',f"{self.worker_url.rstrip('/')}/api/bridge/heartbeat",{'X-Bridge-Key':self.bridge_key,'Content-Type':'application/json'},body)
         if status!=200:raise RuntimeError(f'heartbeat failed: HTTP {status}')
@@ -156,9 +171,26 @@ class BridgeClient:
     def generate(self,prompt,model,ratio):
         payload={'prompt':prompt,'model':model,'n':1,'response_format':'b64_json'}
         if ratio!='auto': payload['size']=image_size(ratio,allow_source=False)
-        body=json.dumps(payload).encode(); status,raw,_=self.transport.request('POST',f"{self.local_api.rstrip('/')}/images/generations",{'Authorization':f'Bearer {self.api_key}','Content-Type':'application/json'},body)
+        body=json.dumps(payload).encode(); status,raw,_=self._local_request('POST',f"{self.local_api.rstrip('/')}/images/generations",{'Authorization':f'Bearer {self.api_key}','Content-Type':'application/json'},body)
         if status>=400:raise LocalApiError(status,f'local image API returned HTTP {status}')
         return self._decode_image_result(raw)
+    def gemini_image(self,images,prompt,ratio='source'):
+        from bridge.gemini_image import GEMINI_IMAGE_MODEL, build_request, decode_response
+        if not isinstance(images,list) or len(images)>10:raise ImageResultError('Gemini image accepts 0 to 10 references')
+        if any(not isinstance(x,bytes) for x in images):raise ImageResultError('references must be bytes')
+        if sum(map(len,images))>MAX_REFERENCE_BYTES:raise ImageResultError('references exceed 60 MiB aggregate limit')
+        body=build_request(images,prompt,ratio)
+        local_api=self.local_api.rstrip('/')
+        root=local_api[:-3] if local_api.endswith('/v1') else local_api
+        url=f"{root}/v1beta/models/{GEMINI_IMAGE_MODEL}:generateContent"
+        try:
+            status,raw,_=self._local_request('POST',url,{'x-goog-api-key':self.api_key,'Content-Type':'application/json'},body)
+        except urllib.error.HTTPError as exc:
+            try: message=exc.read(MAX_JSON_BYTES).decode(errors='replace')
+            except Exception: message=''
+            raise LocalApiError(exc.code,message or f'local Gemini API returned HTTP {exc.code}') from exc
+        if status>=400:raise LocalApiError(status,f'local Gemini API returned HTTP {status}')
+        return decode_response(raw)
     def edit_images(self,images,prompt,model,ratio='source'):
         if not isinstance(images,list) or not images:raise ImageResultError('reference edit requires 1 to 10 images')
         if len(images)>10:raise ImageResultError('reference edit accepts at most 10 images')
@@ -166,7 +198,7 @@ class BridgeClient:
         if sum(map(len,images))>MAX_REFERENCE_BYTES:raise ImageResultError('references exceed 60 MiB aggregate limit')
         size='auto' if ratio in ('auto','source') else image_size(ratio,allow_source=False)
         uploads=[('image[]',f'{i:02d}_reference.png',x) for i,x in enumerate(images,1)]; body,ctype=_multipart({'prompt':prompt,'model':model,'size':size,'response_format':'b64_json'},uploads)
-        status,raw,_=self.transport.request('POST',f"{self.local_api.rstrip('/')}/images/edits",{'Authorization':f'Bearer {self.api_key}','Content-Type':ctype},body)
+        status,raw,_=self._local_request('POST',f"{self.local_api.rstrip('/')}/images/edits",{'Authorization':f'Bearer {self.api_key}','Content-Type':ctype},body)
         if status>=400:raise LocalApiError(status,f'local image API returned HTTP {status}')
         return self._decode_image_result(raw)
     def edit(self,product,scene,prompt,model):return self.edit_images([product,scene],prompt,model,'source')

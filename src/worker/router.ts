@@ -2,6 +2,8 @@ import { Hono } from "hono";
 import { buildScenePlan, safeGroupName } from "../shared/naming";
 import type { CreateBatchJobInput, ImageJobInput, ImageJobOutput, ImageRatio, TaskKind } from "../shared/contracts";
 import { SESSION_COOKIE, clearSessionCookie, createSession, passwordMatches, readSession, revokeSession, sessionCookie } from "./auth-session";
+import { parseBridgeRuntime } from "./bridge-runtime";
+import { bridgeRetryDecision } from "./retry-policy";
 import { deleteOwnedTask } from "./task-deletion";
 
 export type Env = {
@@ -314,11 +316,13 @@ export function createApp() {
     const value = body as { models?: unknown; timestamp?: unknown; claimToken?: unknown };
     if (!Array.isArray(value.models) || value.models.length > 500 || value.models.some((id) => typeof id !== "string" || !id || id.length > 128)) return c.json({ error: "invalid-models" }, 400);
     if (!Number.isFinite(value.timestamp) || !Number.isInteger(value.timestamp) || Math.abs(Number(value.timestamp) * 1000 - Date.now()) > 86_400_000) return c.json({ error: "invalid-timestamp" }, 400);
+    const runtime = parseBridgeRuntime(value as Record<string, unknown>);
+    if (!runtime) return c.json({ error: "invalid-runtime" }, 400);
     if (value.claimToken !== null && value.claimToken !== undefined && (typeof value.claimToken !== "string" || value.claimToken.length > 128)) return c.json({ error: "invalid-claim-token" }, 400);
     const modelsJson = JSON.stringify(value.models);
     if (modelsJson.length > 65536) return c.json({ error: "payload-too-large" }, 413);
     const now = new Date().toISOString();
-    await c.env.DB.prepare("INSERT INTO bridge_status(singleton,heartbeat_at,reported_at,models_json) VALUES(1,?,?,?) ON CONFLICT(singleton) DO UPDATE SET heartbeat_at=excluded.heartbeat_at,reported_at=excluded.reported_at,models_json=excluded.models_json").bind(now, new Date(Number(value.timestamp) * 1000).toISOString(), modelsJson).run();
+    await c.env.DB.prepare("INSERT INTO bridge_status(singleton,heartbeat_at,reported_at,models_json,mode,max_workers,active_workers,degraded_until,degrade_reason,auth_blocked) VALUES(1,?,?,?,?,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET heartbeat_at=excluded.heartbeat_at,reported_at=excluded.reported_at,models_json=excluded.models_json,mode=excluded.mode,max_workers=excluded.max_workers,active_workers=excluded.active_workers,degraded_until=excluded.degraded_until,degrade_reason=excluded.degrade_reason,auth_blocked=excluded.auth_blocked").bind(now, new Date(Number(value.timestamp) * 1000).toISOString(), modelsJson, runtime.mode, runtime.maxWorkers, runtime.activeWorkers, runtime.degradedUntil, runtime.degradeReason, runtime.authBlocked ? 1 : 0).run();
     if (value.claimToken) await c.env.DB.prepare("UPDATE steps SET lease_until=? WHERE claim_token=? AND status='claimed'").bind(new Date(Date.now() + 60_000).toISOString(), value.claimToken).run();
     return c.json({ ok: true });
   });
@@ -335,11 +339,19 @@ export function createApp() {
     return c.json({ ok: true });
   });  app.get("/api/bridge/status", async (c) => {
     const denied = await authenticate(c); if (denied) return denied;
-    const row = await c.env.DB.prepare("SELECT heartbeat_at,models_json FROM bridge_status WHERE singleton=1").first<{ heartbeat_at: string; models_json: string }>();
+    const row = await c.env.DB.prepare("SELECT heartbeat_at,models_json,mode,max_workers,active_workers,degraded_until,degrade_reason,auth_blocked FROM bridge_status WHERE singleton=1").first<{ heartbeat_at: string; models_json: string; mode: string; max_workers: 1 | 2; active_workers: number; degraded_until: string | null; degrade_reason: string | null; auth_blocked: number }>();
     const models = row ? JSON.parse(row.models_json) as string[] : [];
     const imageModels = models.filter((id) => id.toLowerCase().includes("image"));
     const online = !!row && Date.now() - Date.parse(row.heartbeat_at) < 20_000;
-    return c.json({ online, lastHeartbeat: row?.heartbeat_at ?? null, models: imageModels });
+    const runtime = row ? {
+      mode: row.mode,
+      maxWorkers: row.max_workers,
+      activeWorkers: row.active_workers,
+      degradedUntil: row.degraded_until,
+      degradeReason: row.degrade_reason,
+      authBlocked: !!row.auth_blocked,
+    } : parseBridgeRuntime({})!;
+    return c.json({ online, lastHeartbeat: row?.heartbeat_at ?? null, models: imageModels, ...runtime });
   });
 
   app.get("/api/image-models", async (c) => {
@@ -418,7 +430,12 @@ export function createApp() {
         SUM(CASE WHEN steps.status='succeeded' THEN 1 ELSE 0 END) AS succeeded_steps,
         SUM(CASE WHEN steps.status='failed' THEN 1 ELSE 0 END) AS failed_steps,
         SUM(CASE WHEN steps.status='pending' THEN 1 ELSE 0 END) AS pending_steps,
-        SUM(CASE WHEN steps.status='claimed' THEN 1 ELSE 0 END) AS claimed_steps
+        SUM(CASE WHEN steps.status='claimed' THEN 1 ELSE 0 END) AS claimed_steps,
+        AVG(CASE
+          WHEN steps.status='succeeded' AND steps.started_at IS NOT NULL AND steps.finished_at IS NOT NULL
+            AND julianday(steps.finished_at)>=julianday(steps.started_at)
+          THEN (julianday(steps.finished_at)-julianday(steps.started_at))*86400
+        END) AS average_seconds
       FROM steps JOIN candidate_jobs ON candidate_jobs.id=steps.job_id
       GROUP BY steps.job_id
     ), summaries AS (
@@ -428,7 +445,8 @@ export function createApp() {
         COALESCE(step_counts.succeeded_steps,0) AS succeeded_steps,
         COALESCE(step_counts.failed_steps,0) AS failed_steps,
         COALESCE(step_counts.pending_steps,0) AS pending_steps,
-        COALESCE(step_counts.claimed_steps,0) AS claimed_steps
+        COALESCE(step_counts.claimed_steps,0) AS claimed_steps,
+        step_counts.average_seconds
       FROM candidate_jobs LEFT JOIN step_counts ON step_counts.job_id=candidate_jobs.id
     ), filtered AS (
       SELECT * FROM summaries WHERE (?='all' OR summary_status=?)
@@ -436,6 +454,14 @@ export function createApp() {
     SELECT filtered.id,filtered.display_name,filtered.task_type,filtered.status,filtered.summary_status,
       filtered.total_steps,filtered.succeeded_steps,filtered.failed_steps,filtered.pending_steps,filtered.claimed_steps,
       filtered.created_at,filtered.updated_at,filtered.expires_at,
+      (SELECT json_group_array(claimed.output_name)
+       FROM (
+         SELECT current_claim.output_name
+         FROM steps AS current_claim
+         WHERE current_claim.job_id=filtered.id AND current_claim.status='claimed' AND current_claim.output_name IS NOT NULL
+         ORDER BY current_claim.output_name ASC,current_claim.id ASC
+         LIMIT 2
+       ) AS claimed) AS claimed_output_names,
       CASE WHEN filtered.status='queued' THEN (
         SELECT COUNT(*) + 1 FROM jobs AS queue_peer
         WHERE queue_peer.status='queued' AND (
@@ -451,21 +477,38 @@ export function createApp() {
       ) ELSE NULL END AS queue_position
     FROM filtered
     ORDER BY filtered.updated_at DESC,filtered.created_at DESC,filtered.id DESC`).bind(c.get("owner"), taskType, taskType, limit, status, status).all<Record<string, unknown>>();
-    const tasks = rows.results.map((row) => ({
-      id: String(row.id),
-      displayName: String(row.display_name),
-      taskType: row.task_type,
-      status: row.summary_status,
-      total: Number(row.total_steps ?? 0),
-      succeeded: Number(row.succeeded_steps ?? 0),
-      failed: Number(row.failed_steps ?? 0),
-      pending: Number(row.pending_steps ?? 0),
-      claimed: Number(row.claimed_steps ?? 0),
-      queuePosition: row.queue_position == null ? null : Number(row.queue_position),
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      expiresAt: row.expires_at ?? null,
-    }));
+    const tasks = rows.results.map((row) => {
+      const rawAverageSeconds = row.average_seconds;
+      const averageSeconds = typeof rawAverageSeconds === "number" && Number.isFinite(rawAverageSeconds) && rawAverageSeconds >= 0
+        ? Number(rawAverageSeconds.toFixed(1))
+        : null;
+      let claimedOutputNames: string[] = [];
+      if (typeof row.claimed_output_names === "string") {
+        try {
+          const parsed = JSON.parse(row.claimed_output_names) as unknown;
+          if (Array.isArray(parsed)) claimedOutputNames = parsed.filter((name): name is string => typeof name === "string").slice(0, 2);
+        } catch {
+          claimedOutputNames = [];
+        }
+      }
+      return {
+        id: String(row.id),
+        displayName: String(row.display_name),
+        taskType: row.task_type,
+        status: row.summary_status,
+        total: Number(row.total_steps ?? 0),
+        succeeded: Number(row.succeeded_steps ?? 0),
+        failed: Number(row.failed_steps ?? 0),
+        pending: Number(row.pending_steps ?? 0),
+        claimed: Number(row.claimed_steps ?? 0),
+        averageSeconds,
+        claimedOutputNames,
+        queuePosition: row.queue_position == null ? null : Number(row.queue_position),
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        expiresAt: row.expires_at ?? null,
+      };
+    });
     return c.json({ tasks });
   });
 
@@ -861,10 +904,10 @@ export function createApp() {
     if (step.status === "skipped" && step.kind !== "replace" && step.error === "prerequisite-replace-failed") return c.json({ error: "retry-replace-first" }, 409);
     if (step.status === "skipped" && ["job-stopped", "job-cancelled", "access-code-expired", "access-code-disabled", "staff-disabled"].includes(step.error ?? "")) return c.json({ error: "job-not-retryable", status: step.error }, 409);
     const now = new Date().toISOString();
-    const update = await c.env.DB.prepare("UPDATE steps SET status='pending',retry_count=0,error=NULL,started_at=NULL,claimed_at=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,result_asset_key=NULL,result_expires_at=NULL WHERE id=? AND job_id=? AND status IN ('failed','skipped') AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status NOT IN ('stopped','cancelled') AND (?=1 OR owner_id=?))").bind(stepId, jobId, jobId, isAdmin, c.get("owner")).run();
+    const update = await c.env.DB.prepare("UPDATE steps SET status='pending',retry_count=0,error=NULL,started_at=NULL,claimed_at=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,result_asset_key=NULL,result_expires_at=NULL,next_attempt_at=NULL WHERE id=? AND job_id=? AND status IN ('failed','skipped') AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status NOT IN ('stopped','cancelled') AND (?=1 OR owner_id=?))").bind(stepId, jobId, jobId, isAdmin, c.get("owner")).run();
     if ((update.meta?.changes ?? 0) !== 1) return c.json({ error: "not-retryable" }, 409);
     if (step.kind === "replace") {
-      await c.env.DB.prepare("UPDATE steps SET status='pending',retry_count=0,error=NULL,started_at=NULL,claimed_at=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,result_asset_key=NULL,result_expires_at=NULL WHERE scene_id=? AND kind IN ('front','left45','right45','side','close','wide') AND status='skipped' AND error='prerequisite-replace-failed'").bind(step.scene_id).run();
+      await c.env.DB.prepare("UPDATE steps SET status='pending',retry_count=0,error=NULL,started_at=NULL,claimed_at=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,result_asset_key=NULL,result_expires_at=NULL,next_attempt_at=NULL WHERE scene_id=? AND kind IN ('front','left45','right45','side','close','wide') AND status='skipped' AND error='prerequisite-replace-failed'").bind(step.scene_id).run();
     }
     await c.env.DB.prepare("UPDATE jobs SET status='queued',stopped_at=NULL,updated_at=? WHERE id=? AND status NOT IN ('stopped','cancelled')").bind(now, jobId).run();
     return c.json({ id: stepId, status: "pending" });
@@ -912,7 +955,7 @@ export function createApp() {
       if (!quota) return c.json({ error: "quota-insufficient-or-code-expired" }, 402);
       cycleNumber = quota.cycle_number;
     }
-    const update = await c.env.DB.prepare("UPDATE steps SET status='pending',error=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL WHERE id=? AND job_id=? AND status='failed' AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND owner_id=? AND task_type IN ('image_generation','image_reference_edit'))").bind(stepId, jobId, jobId, c.get("owner")).run();
+    const update = await c.env.DB.prepare("UPDATE steps SET status='pending',error=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,next_attempt_at=NULL WHERE id=? AND job_id=? AND status='failed' AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND owner_id=? AND task_type IN ('image_generation','image_reference_edit'))").bind(stepId, jobId, jobId, c.get("owner")).run();
     if ((update.meta?.changes ?? 0) !== 1) {
       if (accessCodeId) await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-1),updated_at=? WHERE id=?").bind(now, accessCodeId).run();
       return c.json({ error: "not-retryable" }, 409);
@@ -933,7 +976,7 @@ export function createApp() {
 
   app.post("/api/bridge/claim", async (c) => {
     const now = new Date(); const nowIso = now.toISOString(); const leaseUntil = new Date(now.getTime() + 60_000).toISOString(); const claimToken = crypto.randomUUID();
-    const claimed = await c.env.DB.prepare("UPDATE steps SET status='claimed',started_at=COALESCE(started_at,?),claimed_at=?,lease_until=?,claim_token=?,terminal_token=NULL,terminal_outcome=NULL WHERE id=(SELECT steps.id FROM steps JOIN scenes ON scenes.id=steps.scene_id JOIN jobs ON jobs.id=steps.job_id WHERE (steps.status='pending' OR (steps.status='claimed' AND steps.lease_until<?)) AND jobs.status IN ('queued','running') AND (jobs.expires_at IS NULL OR jobs.expires_at>?) AND (jobs.task_type IN ('image_generation','image_reference_edit') OR steps.kind='replace' OR EXISTS(SELECT 1 FROM steps replacement WHERE replacement.scene_id=steps.scene_id AND replacement.kind='replace' AND replacement.status='succeeded')) ORDER BY jobs.priority DESC,COALESCE(jobs.last_claimed_at,jobs.created_at),jobs.created_at,scenes.position,steps.step_index LIMIT 1) AND (status='pending' OR (status='claimed' AND lease_until<?)) RETURNING id,job_id").bind(nowIso,nowIso,leaseUntil,claimToken,nowIso,nowIso,nowIso).first<{ id: string; job_id: string }>();
+    const claimed = await c.env.DB.prepare("UPDATE steps SET status='claimed',started_at=COALESCE(started_at,?),claimed_at=?,lease_until=?,claim_token=?,terminal_token=NULL,terminal_outcome=NULL,next_attempt_at=NULL WHERE id=(SELECT steps.id FROM steps JOIN scenes ON scenes.id=steps.scene_id JOIN jobs ON jobs.id=steps.job_id WHERE (steps.status='pending' OR (steps.status='claimed' AND steps.lease_until<?)) AND (steps.next_attempt_at IS NULL OR steps.next_attempt_at<=?) AND jobs.status IN ('queued','running') AND (jobs.expires_at IS NULL OR jobs.expires_at>?) AND (jobs.task_type IN ('image_generation','image_reference_edit') OR steps.kind='replace' OR EXISTS(SELECT 1 FROM steps replacement WHERE replacement.scene_id=steps.scene_id AND replacement.kind='replace' AND replacement.status='succeeded')) ORDER BY jobs.priority DESC,COALESCE(jobs.last_claimed_at,jobs.created_at),jobs.created_at,scenes.position,steps.step_index LIMIT 1) AND (status='pending' OR (status='claimed' AND lease_until<?)) RETURNING id,job_id").bind(nowIso,nowIso,leaseUntil,claimToken,nowIso,nowIso,nowIso,nowIso).first<{ id: string; job_id: string }>();
     if (!claimed) return c.json({ step: null });
     const step = await c.env.DB.prepare("SELECT steps.*,scenes.position AS output_position,scenes.source_asset_key,jobs.main_asset_key,jobs.task_type,jobs.prompt,jobs.model,jobs.image_ratio,jobs.messages_json,jobs.custom_instructions,(SELECT result_asset_key FROM steps replacement WHERE replacement.scene_id=steps.scene_id AND replacement.kind='replace' AND replacement.status='succeeded') AS replacement_asset_key FROM steps JOIN scenes ON scenes.id=steps.scene_id JOIN jobs ON jobs.id=steps.job_id WHERE steps.id=?").bind(claimed.id).first<Record<string, unknown>>();
     if (!step) return c.json({ step: null });
@@ -965,7 +1008,7 @@ export function createApp() {
     const key=`jobs/${step.job_id}/results/${step.scene_id}/${token}-${step.output_name}`;
     await c.env.ASSETS_KV.put(key,bytes,{expirationTtl:86400,metadata:{contentType:"image/png"}});
     const finishedAt=new Date().toISOString(),resultExpiresAt=new Date(Date.now()+86_400_000).toISOString();
-    const update=await c.env.DB.prepare("UPDATE steps SET status='succeeded',result_asset_key=?,result_expires_at=?,error=NULL,finished_at=?,terminal_token=?,terminal_outcome='succeeded',lease_until=NULL WHERE id=? AND status='claimed' AND claim_token=?").bind(key,resultExpiresAt,finishedAt,token,id,token).run();
+    const update=await c.env.DB.prepare("UPDATE steps SET status='succeeded',result_asset_key=?,result_expires_at=?,error=NULL,finished_at=?,terminal_token=?,terminal_outcome='succeeded',lease_until=NULL,next_attempt_at=NULL WHERE id=? AND status='claimed' AND claim_token=?").bind(key,resultExpiresAt,finishedAt,token,id,token).run();
     if((update.meta?.changes??0)!==1){const stored=await c.env.DB.prepare("SELECT job_id,terminal_token,terminal_outcome,result_asset_key FROM steps WHERE id=?").bind(id).first<{job_id:string;terminal_token:string|null;terminal_outcome:string|null;result_asset_key:string|null}>();if(stored?.terminal_token===token&&stored.terminal_outcome==="succeeded"){await reconcileJob(c.env,stored.job_id);return c.json({key:stored.result_asset_key,duplicate:true})}if(stored?.result_asset_key!==key)await c.env.ASSETS_KV.delete(key);return c.json({error:"stale-or-conflicting-claim"},409)}
     await reconcileJob(c.env,step.job_id); return c.json({key});
   });  app.post("/api/bridge/steps/:id/fail", async (c) => {
@@ -980,12 +1023,11 @@ export function createApp() {
     if(current?.terminal_token===token && (current.terminal_outcome==='failed'||current.terminal_outcome==='pending')){if(current.terminal_outcome==='failed'&&current.kind==='replace')await skipBlockedSceneSteps(c.env,current.scene_id,new Date().toISOString());await reconcileJob(c.env,current.job_id,current.terminal_outcome==='pending');return c.json({accepted:true,duplicate:true})}
     if(!current||current.status!=='claimed'||current.claim_token!==token)return c.json({error:"stale-or-conflicting-claim"},409);
     const error=failure.error.slice(0,1000),now=new Date().toISOString();
-    const authFailure=failure.status===401||failure.status===403||failure.errorKind==="authentication"||failure.errorKind==="auth";
-    const transientFailure=[408,429,500,502,503,504].includes(Number(failure.status))||(failure.status===undefined&&(failure.errorKind==="upstream"||failure.errorKind==="rate_limit"));
-    const retryLimit=authFailure?0:transientFailure?3:1;
-    const retryable=Number(current.retry_count)<retryLimit;
+    const decision=bridgeRetryDecision({status:failure.status===undefined?undefined:Number(failure.status),errorKind:typeof failure.errorKind==="string"?failure.errorKind:undefined,retryCount:Number(current.retry_count)});
+    const {retryable,delayMs}=decision;
     const nextStatus=retryable?"pending":"failed";
-    const update=await c.env.DB.prepare("UPDATE steps SET status=?,retry_count=retry_count+1,error=?,finished_at=?,terminal_token=?,terminal_outcome=?,lease_until=NULL WHERE id=? AND status='claimed' AND claim_token=?").bind(nextStatus,error,retryable?null:now,token,nextStatus,id,token).run();
+    const nextAttemptAt=retryable&&delayMs!==null?new Date(Date.now()+delayMs).toISOString():null;
+    const update=await c.env.DB.prepare("UPDATE steps SET status=?,retry_count=retry_count+1,error=?,finished_at=?,terminal_token=?,terminal_outcome=?,lease_until=NULL,next_attempt_at=? WHERE id=? AND status='claimed' AND claim_token=?").bind(nextStatus,error,retryable?null:now,token,nextStatus,nextAttemptAt,id,token).run();
     if((update.meta?.changes??0)!==1)return c.json({error:"stale-or-conflicting-claim"},409);if(!retryable&&current.kind==="replace")await skipBlockedSceneSteps(c.env,current.scene_id,now);await reconcileJob(c.env,current.job_id,retryable);return c.json({accepted:true,retryable});
   });  return app;
 }

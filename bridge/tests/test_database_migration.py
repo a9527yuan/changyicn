@@ -53,5 +53,46 @@ class MultiOutputMigrationTests(unittest.TestCase):
         self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+class AdaptiveRuntimeMigrationTests(unittest.TestCase):
+    def test_adds_retry_schedule_and_safe_single_channel_defaults(self):
+        db = sqlite3.connect(":memory:")
+        db.executescript("""
+        CREATE TABLE steps (
+          id TEXT PRIMARY KEY,
+          status TEXT NOT NULL,
+          lease_until TEXT
+        );
+        CREATE TABLE bridge_status (
+          singleton INTEGER PRIMARY KEY,
+          heartbeat_at TEXT NOT NULL,
+          reported_at TEXT NOT NULL,
+          models_json TEXT NOT NULL
+        );
+        INSERT INTO steps VALUES('step-1', 'pending', NULL);
+        INSERT INTO bridge_status VALUES(1, '2026-07-27T00:00:00.000Z', '2026-07-27T00:00:00.000Z', '[]');
+        """)
+
+        migration = Path(__file__).parents[2] / "migrations" / "0010_adaptive_bridge_runtime.sql"
+        db.executescript(migration.read_text(encoding="utf-8"))
+
+        step_columns = {row[1] for row in db.execute("PRAGMA table_info(steps)")}
+        bridge_columns = {row[1] for row in db.execute("PRAGMA table_info(bridge_status)")}
+        self.assertIn("next_attempt_at", step_columns)
+        self.assertEqual(
+            {
+                "mode", "max_workers", "active_workers", "degraded_until",
+                "degrade_reason", "auth_blocked",
+            } - bridge_columns,
+            set(),
+        )
+        row = db.execute(
+            "SELECT mode,max_workers,active_workers,degraded_until,degrade_reason,auth_blocked "
+            "FROM bridge_status WHERE singleton=1"
+        ).fetchone()
+        self.assertEqual(row, ("single", 1, 0, None, None, 0))
+        indexes = {row[1] for row in db.execute("PRAGMA index_list(steps)")}
+        self.assertIn("idx_steps_retry_eligibility", indexes)
+
+
 if __name__ == "__main__":
     unittest.main()

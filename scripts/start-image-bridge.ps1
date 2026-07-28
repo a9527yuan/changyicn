@@ -11,5 +11,15 @@ if (-not (Test-Path -LiteralPath $python)) {
     throw "Python executable not found: $python"
 }
 
+if ([string]::IsNullOrWhiteSpace($env:CHANGYI_BRIDGE_MAX_WORKERS)) {
+    $env:CHANGYI_BRIDGE_MAX_WORKERS = "2"
+}
+if ([string]::IsNullOrWhiteSpace($env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS)) {
+    $env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS = "1800"
+}
+if ([string]::IsNullOrWhiteSpace($env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY)) {
+    $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "true"
+}
+
 Set-Location -LiteralPath $project
 & $python -u -m bridge.runner

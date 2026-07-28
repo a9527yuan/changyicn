@@ -1,5 +1,5 @@
 import type { CreateBatchJobInput, CreatedBatchJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, ResultFilter, ResultSummaryGroup, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
-import type { BridgeStatus } from "../workbench/service-status";
+import { parseBridgeStatus, type BridgeStatus } from "../workbench/service-status";
 
 export class WorkbenchApiError extends Error {
   constructor(
@@ -46,8 +46,23 @@ export class WorkbenchApi {
       limit: String(filters.limit ?? 500),
     });
     const response = await this.request(`/tasks?${query.toString()}`, { method: "GET", signal });
-    const body = await response.json() as { tasks: TaskSummary[] };
-    return Array.isArray(body.tasks) ? body.tasks : [];
+    const body: unknown = await response.json();
+    if (body === null || typeof body !== "object" || Array.isArray(body)) return [];
+    const rawTasks = (body as Record<string, unknown>).tasks;
+    if (!Array.isArray(rawTasks)) return [];
+    return rawTasks.flatMap((task) => {
+      if (task === null || typeof task !== "object" || Array.isArray(task)) return [];
+      const row = task as Record<string, unknown>;
+      return [{
+        ...row,
+        averageSeconds: typeof row.averageSeconds === "number" && Number.isFinite(row.averageSeconds) && row.averageSeconds >= 0
+          ? row.averageSeconds
+          : null,
+        claimedOutputNames: Array.isArray(row.claimedOutputNames)
+          ? row.claimedOutputNames.filter((name): name is string => typeof name === "string").slice(0, 2)
+          : [],
+      } as TaskSummary];
+    });
   }
 
   async listResults(type: ResultFilter = "all", limit = 60, signal?: AbortSignal): Promise<ResultSummaryGroup[]> {
@@ -134,7 +149,8 @@ export class WorkbenchApi {
 
   async getBridgeStatus(signal?: AbortSignal): Promise<BridgeStatus> {
     const response = await this.request("/bridge/status", { method: "GET", signal });
-    return response.json() as Promise<BridgeStatus>;
+    const value: unknown = await response.json();
+    return parseBridgeStatus(value);
   }
   async listImageModels(signal?: AbortSignal): Promise<string[]> {
     const response = await this.request("/image-models", { method: "GET", signal });

@@ -17,6 +17,17 @@ class FakeTransport:
         self.calls.append((method, url, headers or {}, body))
         return self.responses.pop(0)
 
+class ErrorThenResponseTransport:
+    def __init__(self, error, error_count=1):
+        self.error = error
+        self.error_count = error_count
+        self.calls = []
+    def request(self, method, url, headers=None, body=None):
+        self.calls.append((method, url, headers or {}, body))
+        if len(self.calls) <= self.error_count:
+            raise self.error
+        return 200, b'{"accepted":true}', {}
+
 
 class ClientTask6Tests(unittest.TestCase):
     def test_generate_posts_json_and_decodes_url(self):
@@ -59,6 +70,12 @@ class FakeClient:
         self.assets, self.error, self.calls = assets or {}, error, []
         self.complete_error, self.fail_error = complete_error, fail_error
     def download_asset(self, key, max_bytes=None): self.calls.append(("download", key)); return self.assets[key]
+    def gemini_image(self, images, p, r):
+        self.calls.append(("gemini_image", images, p, r))
+        if self.error: raise self.error
+        if not images: return b"generated"
+        if images[0] == b"P": return b"sofa"
+        return b"edited"
     def generate(self, p, m, r):
         self.calls.append(("generate", p, m, r))
         if self.error: raise self.error
@@ -78,13 +95,85 @@ class FakeClient:
 
 
 class RunnerTask6Tests(unittest.TestCase):
+    def test_timeout_failure_reports_transient_upstream_metadata(self):
+        transport = ErrorThenResponseTransport(
+            TimeoutError("image request timed out"), error_count=2
+        )
+        client = BridgeClient("https://worker", "bridge", "api", transport)
+
+        with self.assertRaises(TimeoutError):
+            process_step(
+                client,
+                {"id":"g","taskType":"image_generation","prompt":"p","model":"m","ratio":"square"},
+                "fallback",
+            )
+
+        self.assertEqual(
+            json.loads(transport.calls[-1][3]),
+            {
+                "error": "image request timed out",
+                "errorKind": "upstream",
+            },
+        )
+
+    def test_unexpected_eof_failure_reports_transient_upstream_metadata(self):
+        transport = ErrorThenResponseTransport(
+            RuntimeError("Unexpected EOF while reading response")
+        )
+        client = BridgeClient("https://worker", "bridge", "api", transport)
+
+        with self.assertRaises(RuntimeError):
+            process_step(
+                client,
+                {"id":"g","taskType":"image_generation","prompt":"p","model":"m","ratio":"square"},
+                "fallback",
+            )
+
+        self.assertEqual(
+            json.loads(transport.calls[-1][3]),
+            {
+                "error": "Unexpected EOF while reading response",
+                "errorKind": "upstream",
+            },
+        )
+
+    def test_http_failures_report_status_without_retrying_ordinary_client_errors(self):
+        for status, expected_kind in (
+            (502, "upstream"),
+            (504, "upstream"),
+            (413, None),
+            (501, None),
+            (505, None),
+        ):
+            with self.subTest(status=status):
+                responses = [(status, b"error", {})]
+                if status in (502, 504):
+                    responses.append((status, b"error", {}))
+                responses.append((200, b'{"accepted":true}', {}))
+                transport = FakeTransport(responses)
+                client = BridgeClient("https://worker", "bridge", "api", transport)
+
+                with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                    process_step(
+                        client,
+                        {"id":"g","taskType":"image_generation","prompt":"p","model":"m","ratio":"square"},
+                        "fallback",
+                    )
+
+                payload = json.loads(transport.calls[-1][3])
+                self.assertEqual(payload["status"], status)
+                if expected_kind is None:
+                    self.assertNotIn("errorKind", payload)
+                else:
+                    self.assertEqual(payload["errorKind"], expected_kind)
+
     def test_all_three_claim_variants(self):
         g = FakeClient(); process_step(g, {"id":"g","taskType":"image_generation","prompt":"p","model":"m","ratio":"square"}, "fallback")
-        self.assertEqual(g.calls, [("generate","p","m","square"),("complete","g",b"generated")])
+        self.assertEqual(g.calls, [("gemini_image",[],"p","square"),("complete","g",b"generated")])
         r = FakeClient({"b":b"B","a":b"A"}); process_step(r, {"id":"r","taskType":"image_reference_edit","prompt":"p","model":"m","ratio":"source","referenceAssetKeys":["b","a"]}, "fallback")
-        self.assertEqual(r.calls, [("download","b"),("download","a"),("edit_images",[b"B",b"A"],"p","m","source"),("complete","r",b"edited")])
+        self.assertEqual(r.calls, [("download","b"),("download","a"),("gemini_image",[b"B",b"A"],"p","source"),("complete","r",b"edited")])
         s = FakeClient({"product":b"P","scene":b"S"}); process_step(s, {"id":"s","taskType":"sofa_pipeline","kind":"replace","main_asset_key":"product","source_asset_key":"scene"}, "fallback")
-        self.assertEqual(s.calls, [("download","product"),("download","scene"),("edit",b"P",b"S",REPLACE_PROMPT,"fallback"),("complete","s",b"sofa")])
+        self.assertEqual(s.calls, [("download","product"),("download","scene"),("gemini_image",[b"P",b"S"],REPLACE_PROMPT,"source"),("complete","s",b"sofa")])
 
     def test_unknown_fails_once_without_crash(self):
         c = FakeClient(); process_step(c, {"id":"x","taskType":"unknown"}, "fallback")

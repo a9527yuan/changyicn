@@ -15,8 +15,19 @@ type JobFixture = {
   expires_at?: string | null;
   priority?: number;
   last_claimed_at?: string | null;
-  steps: string[];
+  steps: Array<string | {
+    status: string;
+    started_at?: string | null;
+    finished_at?: string | null;
+    output_name?: unknown;
+    id?: string;
+    position?: number;
+  }>;
+  fakeAverageSeconds?: unknown;
+  fakeClaimedOutputNames?: unknown;
 };
+
+const stepStatus = (step: JobFixture["steps"][number]) => typeof step === "string" ? step : step.status;
 
 class Task5Db {
   sessionOwner: string | null = null;
@@ -44,7 +55,7 @@ class Task5Db {
           const rawLimit = Number(statement.args[hasBoundedCandidates ? 3 : 5]);
           const ownerJobs = this.jobs.filter((job) => job.owner_id === owner && (taskType === "all" || job.task_type === taskType));
           const safeCandidate = (job: JobFixture) => {
-            const failed = job.steps.includes("failed");
+            const failed = job.steps.some((step) => stepStatus(step) === "failed");
             if (status === "all") return true;
             if (status === "failed") return job.status === "failed" || (job.status === "completed" && failed);
             if (status === "completed") return job.status === "completed" && !failed;
@@ -62,16 +73,31 @@ class Task5Db {
           const positions = new Map(queue.map((job, index) => [job.id, index + 1]));
           const results = candidateJobs
             .map((job) => {
-              const failed = job.steps.filter((stepStatus) => stepStatus === "failed").length;
+              const failed = job.steps.filter((step) => stepStatus(step) === "failed").length;
+              const validDurations = job.steps.flatMap((step) => {
+                if (typeof step === "string" || step.status !== "succeeded" || !step.started_at || !step.finished_at) return [];
+                return [(Date.parse(step.finished_at) - Date.parse(step.started_at)) / 1000].filter((duration) => Number.isFinite(duration) && duration >= 0);
+              });
+              const claimedOutputNames = job.steps
+                .flatMap((step, index) => typeof step === "string" || step.status !== "claimed" || step.output_name == null
+                  ? []
+                  : [{ value: step.output_name, id: step.id ?? String(index) }])
+                .sort((a, b) => String(a.value).localeCompare(String(b.value)) || a.id.localeCompare(b.id))
+                .map(({ value }) => value)
+                .slice(0, 2);
               return {
                 ...job,
                 display_name: job.display_name?.trim() || job.prompt?.trim() || job.source_name || job.id,
                 summary_status: job.status === "completed" && failed > 0 ? "failed" : job.status,
                 total_steps: job.steps.length,
-                succeeded_steps: job.steps.filter((stepStatus) => stepStatus === "succeeded").length,
+                succeeded_steps: job.steps.filter((step) => stepStatus(step) === "succeeded").length,
                 failed_steps: failed,
-                pending_steps: job.steps.filter((stepStatus) => stepStatus === "pending").length,
-                claimed_steps: job.steps.filter((stepStatus) => stepStatus === "claimed").length,
+                pending_steps: job.steps.filter((step) => stepStatus(step) === "pending").length,
+                claimed_steps: job.steps.filter((step) => stepStatus(step) === "claimed").length,
+                average_seconds: job.fakeAverageSeconds ?? (validDurations.length === 0
+                  ? null
+                  : validDurations.reduce((sum, duration) => sum + duration, 0) / validDurations.length),
+                claimed_output_names: job.fakeClaimedOutputNames ?? JSON.stringify(claimedOutputNames),
                 queue_position: job.status === "queued" ? positions.get(job.id) ?? null : null,
               };
             }).filter((job) => status === "all" || job.summary_status === status)
@@ -84,10 +110,10 @@ class Task5Db {
           const results = this.jobs.filter((job) => job.owner_id === statement.args[0]).map((job) => ({
             ...job,
             total_steps: job.steps.length,
-            succeeded_steps: job.steps.filter((status) => status === "succeeded").length,
-            failed_steps: job.steps.filter((status) => status === "failed").length,
-            pending_steps: job.steps.filter((status) => status === "pending").length,
-            claimed_steps: job.steps.filter((status) => status === "claimed").length,
+            succeeded_steps: job.steps.filter((step) => stepStatus(step) === "succeeded").length,
+            failed_steps: job.steps.filter((step) => stepStatus(step) === "failed").length,
+            pending_steps: job.steps.filter((step) => stepStatus(step) === "pending").length,
+            claimed_steps: job.steps.filter((step) => stepStatus(step) === "claimed").length,
           }));
           this.rowsReturned += results.length;
           return { results };
@@ -114,7 +140,16 @@ const fixtures = (): JobFixture[] => [
   {
     id: "sofa-355", owner_id: "owner", task_type: "sofa_pipeline", status: "running",
     display_name: "355组沙发批次", created_at: "2026-07-24T08:00:00.000Z", updated_at: "2026-07-25T10:00:00.000Z",
-    steps: [...steps(340, "succeeded"), ...steps(5, "failed"), ...steps(7, "pending"), ...steps(3, "claimed")],
+    steps: [
+      { status: "succeeded", started_at: "2026-07-25T09:00:00.000Z", finished_at: "2026-07-25T09:05:00.000Z" },
+      { status: "succeeded", started_at: "2026-07-25T09:10:00.000Z", finished_at: "2026-07-25T09:19:00.000Z" },
+      { status: "succeeded", started_at: "2026-07-25T09:20:00.000Z", finished_at: "2026-07-25T09:27:00.000Z" },
+      { status: "succeeded", started_at: "2026-07-25T09:35:00.000Z", finished_at: "2026-07-25T09:30:00.000Z" },
+      ...steps(336, "succeeded"), ...steps(5, "failed"), ...steps(7, "pending"),
+      { status: "claimed", id: "claim-b", output_name: "客厅B_00_替换基础图.png", position: 1 },
+      { status: "claimed", id: "claim-a", output_name: "客厅A_01_正面.png", position: 2 },
+      { status: "claimed", id: "claim-c", output_name: "客厅C_02_侧面.png", position: 0 },
+    ],
   },
   {
     id: "image-new", owner_id: "owner", task_type: "image_generation", status: "completed",
@@ -147,14 +182,48 @@ describe("owner task summaries", () => {
     expect(body.tasks.find((task) => task.id === "sofa-355")).toEqual({
       id: "sofa-355", displayName: "355组沙发批次", taskType: "sofa_pipeline", status: "running",
       total: 355, succeeded: 340, failed: 5, pending: 7, claimed: 3, queuePosition: null,
+      averageSeconds: 420, claimedOutputNames: ["客厅A_01_正面.png", "客厅B_00_替换基础图.png"],
       createdAt: "2026-07-24T08:00:00.000Z", updatedAt: "2026-07-25T10:00:00.000Z", expiresAt: null,
     });
     expect(body.tasks.find((task) => task.id === "image-new")?.displayName).toBe("奶油色客厅产品图");
     expect(body.tasks.find((task) => task.id === "edit-queued")).toMatchObject({ displayName: "参考图改色.png", queuePosition: 2 });
     expect(JSON.stringify(body)).not.toContain("foreign");
     expect(JSON.stringify(body)).not.toContain("不得泄露");
+    expect(context.DB.queries[0].sql).toMatch(/AVG\s*\(\s*CASE[\s\S]*steps\.status='succeeded'[\s\S]*julianday\(steps\.finished_at\)[\s\S]*julianday\(steps\.started_at\)[\s\S]*86400/i);
+    expect(context.DB.queries[0].sql).toMatch(/julianday\(steps\.finished_at\)\s*>=\s*julianday\(steps\.started_at\)/i);
+    expect(context.DB.queries[0].sql).toMatch(/json_group_array\(claimed\.output_name\)[\s\S]*status='claimed'/i);
+    expect(context.DB.queries[0].sql).toMatch(/ORDER BY[\s\S]*LIMIT 2[\s\S]*AS claimed\) AS claimed_output_names/i);
+    expect(context.DB.queries[0].sql).not.toContain("current_claim.position");
+    expect(context.DB.queries[0].sql).toMatch(/ORDER BY\s+current_claim\.output_name\s+ASC\s*,\s*current_claim\.id\s+ASC/i);
   });
 
+  it("normalizes invalid timing and claimed-output aggregates defensively", async () => {
+    const context = setup();
+    const sofa = context.DB.jobs.find((job) => job.id === "sofa-355")!;
+    const image = context.DB.jobs.find((job) => job.id === "image-new")!;
+    const queued = context.DB.jobs.find((job) => job.id === "edit-queued")!;
+    sofa.fakeAverageSeconds = -1;
+    sofa.fakeClaimedOutputNames = JSON.stringify(["first.png", 17, null, "second.png", "third.png"]);
+    image.fakeAverageSeconds = Number.POSITIVE_INFINITY;
+    image.fakeClaimedOutputNames = "{bad json";
+    queued.fakeClaimedOutputNames = "";
+
+    const response = await context.app.request("/api/tasks?status=all&type=all&limit=200", { headers: { Authorization: "Bearer owner" } }, context.env);
+    const body = await response.json() as { tasks: Array<Record<string, unknown>> };
+
+    expect(body.tasks.find((task) => task.id === "sofa-355")).toMatchObject({
+      averageSeconds: null,
+      claimedOutputNames: ["first.png", "second.png"],
+    });
+    expect(body.tasks.find((task) => task.id === "image-new")).toMatchObject({
+      averageSeconds: null,
+      claimedOutputNames: [],
+    });
+    expect(body.tasks.find((task) => task.id === "edit-queued")).toMatchObject({
+      averageSeconds: null,
+      claimedOutputNames: [],
+    });
+  });
   it("authenticates task deletion routes and hides missing tasks", async () => {
     const context = setup();
     const anonymous = await context.app.request("/api/tasks/missing", { method: "DELETE" }, context.env);

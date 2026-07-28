@@ -137,6 +137,7 @@ const digest = async (value: string) => [...new Uint8Array(
 
 class AuthSessionDb {
   sessions = new Map<string, StoredAuthSession>();
+  bridgeStatus: Record<string, unknown> | null = null;
   legacyActor: "staff" | "customer" | null = null;
   failRevoke = false;
 
@@ -148,6 +149,7 @@ class AuthSessionDb {
         return this;
       },
       first: async () => {
+        if (sql.includes("FROM bridge_status")) return this.bridgeStatus;
         if (sql.includes("FROM auth_sessions")) {
           const [tokenHash, now] = statement.args.map(String);
           const session = this.sessions.get(tokenHash);
@@ -178,6 +180,11 @@ class AuthSessionDb {
         return null;
       },
       run: async () => {
+        if (sql.startsWith("INSERT INTO bridge_status")) {
+          const [heartbeat_at, _reported_at, models_json, mode, max_workers, active_workers, degraded_until, degrade_reason, auth_blocked] = statement.args;
+          this.bridgeStatus = { heartbeat_at, models_json, mode, max_workers, active_workers, degraded_until, degrade_reason, auth_blocked };
+          return { meta: { changes: 1 } };
+        }
         if (sql.startsWith("INSERT INTO auth_sessions")) {
           const [id, tokenHash, ownerId, expiresAt, createdAt, lastSeenAt] = statement.args.map(String);
           this.sessions.set(tokenHash, {
@@ -345,10 +352,35 @@ describe("unified web sessions", () => {
     const loggedIn = await login(context);
     const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
 
+    const heartbeat = await context.app.request("/api/bridge/heartbeat", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Bridge-Key": "bridge" },
+      body: JSON.stringify({
+        models: ["gpt-image-2"],
+        timestamp: Math.floor(Date.now() / 1000),
+        mode: "dual",
+        maxWorkers: 2,
+        activeWorkers: 1,
+        degradedUntil: null,
+        degradeReason: null,
+        authBlocked: false,
+      }),
+    }, context.env);
+
     const bridge = await context.app.request("/api/bridge/status", { headers: { Cookie: cookie } }, context.env);
     const models = await context.app.request("/api/image-models", { headers: { Cookie: cookie } }, context.env);
 
+    expect(heartbeat.status).toBe(200);
     expect(bridge.status).toBe(200);
+    expect(await bridge.json()).toMatchObject({
+      online: true,
+      mode: "dual",
+      maxWorkers: 2,
+      activeWorkers: 1,
+      degradedUntil: null,
+      degradeReason: null,
+      authBlocked: false,
+    });
     expect(models.status).toBe(200);
   });
 
@@ -618,9 +650,19 @@ class Task3Db {
       if (!reserving && this.failSupportFinalize) throw new Error('support-finalize-failed-sensitive');
       if (!ref || ref.job_id !== jobId || ref.asset_key !== expected) return { meta: { changes: 0 } };
       ref.asset_key = assetKey; return { meta: { changes: 1 } };
+    } else if (sql.startsWith("UPDATE steps SET status='pending'") && sql.includes("error='prerequisite-replace-failed'")) {
+      for (const step of this.steps.values()) {
+        if (step.scene_id === args[0] && step.status === 'skipped' && step.error === 'prerequisite-replace-failed') {
+          step.status = 'pending';
+          if (sql.includes('next_attempt_at=NULL')) step.next_attempt_at = null;
+        }
+      }
+      return { meta: { changes: 1 } };
     } else if (sql.startsWith("UPDATE steps SET status='pending'") && this.retryStep && args.includes(this.retryStep.id)) {
       if (!['failed', 'skipped'].includes(String(this.retryStep.status))) return { meta: { changes: 0 } };
-      this.retryStep.status = 'pending'; return { meta: { changes: 1 } };
+      this.retryStep.status = 'pending';
+      if (sql.includes('next_attempt_at=NULL')) this.retryStep.next_attempt_at = null;
+      return { meta: { changes: 1 } };
     }
     return { meta: { changes: 1 } };
   }
@@ -850,10 +892,12 @@ describe('full workbench batch extensions', () => {
   });
 
   it('retries failed or skipped sofa steps, rejects success, and restores only dependency skips for replace', async () => {
-    const DB = new Task3Db(); DB.retryJob = { id: 'job', owner_id: 'owner', status: 'completed' }; DB.retryStep = { id: 'replace', job_id: 'job', scene_id: 'scene', kind: 'replace', status: 'failed' };
+    const DB = new Task3Db(); DB.retryJob = { id: 'job', owner_id: 'owner', status: 'completed' }; DB.retryStep = { id: 'replace', job_id: 'job', scene_id: 'scene', kind: 'replace', status: 'failed', next_attempt_at: '2999-01-01T00:00:00.000Z' };
+    DB.steps.set('dependent', { id: 'dependent', job_id: 'job', scene_id: 'scene', kind: 'front', status: 'skipped', error: 'prerequisite-replace-failed', next_attempt_at: '2999-01-01T00:00:00.000Z' });
     const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
     const retry = () => createApp().request('/api/jobs/job/steps/replace/retry', { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env);
     expect((await retry()).status).toBe(200); expect(DB.retryStep.status).toBe('pending');
+    expect([DB.retryStep.next_attempt_at, DB.steps.get('dependent')?.next_attempt_at]).toEqual([null, null]);
     expect(DB.statements.some(({ sql }) => sql.includes("error='prerequisite-replace-failed'") && sql.includes("status='skipped'"))).toBe(true);
     DB.retryJob.status = 'completed'; DB.retryStep = { id: 'skipped', job_id: 'job', scene_id: 'scene', kind: 'wide', status: 'skipped', error: 'prerequisite-replace-failed' };
     expect((await createApp().request('/api/jobs/job/steps/skipped/retry', { method: 'POST', headers: { Authorization: 'Bearer owner' } }, env)).status).toBe(409);

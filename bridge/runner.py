@@ -1,12 +1,30 @@
 from __future__ import annotations
-import http.client,json,os,re,threading,time,urllib.error
-from .client import BridgeClient,ImageResultError,MAX_REFERENCE_BYTES,retry_delay
+import json,os,re,threading,time
+from .client import BridgeClient,ImageResultError,MAX_REFERENCE_BYTES
 from .prompts import ANGLE_PROMPTS,REPLACE_PROMPT,build_sofa_prompt
+from .concurrency import AdaptiveConcurrencyController,failure_details
+from .image_routing import render_image
+from .scheduler import BridgeScheduler
 RATIOS={'auto','square','landscape','wide','portrait','source'}
 def required(name):
     value=os.environ.get(name,'').strip()
     if not value:raise SystemExit(f'missing environment variable: {name}')
     return value
+def bounded_int_env(name,default,minimum,maximum):
+    raw=os.environ.get(name)
+    if raw is None:return default
+    value=raw.strip()
+    if not re.fullmatch(r"[0-9]+",value):raise SystemExit(f"invalid environment variable: {name}")
+    parsed=int(value)
+    if not minimum<=parsed<=maximum:raise SystemExit(f"invalid environment variable: {name}")
+    return parsed
+def strict_bool_env(name,default):
+    raw=os.environ.get(name)
+    if raw is None:return default
+    value=raw.strip().lower()
+    if value in ("1","true","yes","on"):return True
+    if value in ("0","false","no","off"):return False
+    raise SystemExit(f"invalid environment variable: {name}")
 def _nonempty(step,key):
     value=step.get(key)
     if not isinstance(value,str) or not value.strip():raise ValueError(f'invalid or missing {key}')
@@ -55,7 +73,7 @@ def process_step(client,step,sofa_model):
         client.fail(step_id,str(validation_error),step.get('claimToken')) if step.get('claimToken') else client.fail(step_id,str(validation_error)); return
     task=step['taskType']; processing_error=None; result=None
     try:
-        if task=='image_generation':result=client.generate(context_prompt(step.get('messages'),step['prompt']),step['model'],step['ratio'])
+        if task=='image_generation':result=render_image(client,[],context_prompt(step.get('messages'),step['prompt']),step['ratio'],sofa_model)
         elif task=='image_reference_edit':
             references=[]; remaining=MAX_REFERENCE_BYTES
             for key in step['referenceAssetKeys']:
@@ -63,7 +81,7 @@ def process_step(client,step,sofa_model):
                 remaining-=len(image)
                 if remaining<0:raise ImageResultError('reference assets exceed 60 MiB aggregate limit')
                 references.append(image)
-            result=client.edit_images(references,context_prompt(step.get('messages'),step['prompt']),step['model'],step['ratio'])
+            result=render_image(client,references,context_prompt(step.get('messages'),step['prompt']),step['ratio'],sofa_model)
         else:
             product=client.download_asset(step['main_asset_key'])
             support_keys=step.get('supportReferenceAssetKeys',[])
@@ -71,14 +89,10 @@ def process_step(client,step,sofa_model):
             ref_key=step['source_asset_key'] if step['kind']=='replace' else step['replacement_asset_key']
             reference=client.download_asset(ref_key)
             prompt=build_sofa_prompt(step['kind'],step.get('customInstructions',''))
-            selected_model=step.get('model') if isinstance(step.get('model'),str) and step['model'].strip() else sofa_model
-            if 'supportReferenceAssetKeys' in step or 'customInstructions' in step:
-                result=client.edit_images([product,*supports,reference],prompt,selected_model,'source')
-            else:
-                result=client.edit(product,reference,prompt,selected_model)
+            result=render_image(client,[product,*supports,reference],prompt,'source',sofa_model)
     except Exception as exc:processing_error=exc
     if processing_error is not None:
-        status=_service_status(processing_error); error_kind=getattr(processing_error,'error_kind',None)
+        status,error_kind=failure_details(processing_error)
         if isinstance(client,BridgeClient):client.fail(step_id,str(processing_error),step.get('claimToken'),status=status,error_kind=error_kind)
         else:client.fail(step_id,str(processing_error),step.get('claimToken')) if step.get('claimToken') else client.fail(step_id,str(processing_error))
         raise processing_error
@@ -94,32 +108,140 @@ def _process_with_heartbeat(client,step,model,process):
     thread=threading.Thread(target=renew,daemon=True);thread.start()
     try:return process(client,step,model)
     finally:stopped.set();thread.join(timeout=0.2)
-def _service_status(exc):
-    status=getattr(exc,'status',None) or getattr(exc,'code',None)
-    if status in (401,403,429,500,503):return int(status)
-    match=re.search(r'\bHTTP\s+(401|403|429|500|503)\b',str(exc),re.I)
-    return int(match.group(1)) if match else None
-def run(*,sleep=time.sleep,process=process_step,client=None,model=None):
-    client=client or BridgeClient(required('CHANGYI_WORKER_URL'),required('CHANGYI_BRIDGE_KEY'),required('CLI_PROXY_API_KEY'),local_api=os.environ.get('CLI_PROXY_BASE_URL','http://127.0.0.1:8317/v1')); model=model or required('CLI_PROXY_IMAGE_MODEL'); consecutive=0
-    print('Changyi local image bridge started; waiting for confirmed tasks...')
-    next_heartbeat=0.0; cached_models=[]
-    while True:
-        now=time.monotonic()
-        if now>=next_heartbeat and hasattr(client,'heartbeat'):
+def run(
+    *,
+    sleep=time.sleep,
+    process=process_step,
+    client=None,
+    worker_factory=None,
+    controller=None,
+    scheduler_factory=BridgeScheduler,
+    model=None,
+    monotonic=time.monotonic,
+):
+    max_workers = bounded_int_env("CHANGYI_BRIDGE_MAX_WORKERS", 2, 1, 2)
+    timeout = bounded_int_env(
+        "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS", 1800, 60, 1800
+    )
+    adaptive = strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", True)
+
+    if client is None:
+        client_type = BridgeClient
+        worker_url = required("CHANGYI_WORKER_URL")
+        bridge_key = required("CHANGYI_BRIDGE_KEY")
+        api_key = required("CLI_PROXY_API_KEY")
+        local_api = os.environ.get(
+            "CLI_PROXY_BASE_URL", "http://127.0.0.1:8317/v1"
+        )
+        trusted_hosts = tuple(
+            host.strip().lower()
+            for host in os.environ.get("CLI_PROXY_RESULT_HOSTS", "").split(",")
+            if host.strip()
+        )
+        client = client_type(
+            worker_url,
+            bridge_key,
+            api_key,
+            local_api=local_api,
+            trusted_result_hosts=trusted_hosts,
+            local_api_timeout_seconds=timeout,
+        )
+
+        def worker_factory():
+            return client_type(
+                worker_url,
+                bridge_key,
+                api_key,
+                local_api=local_api,
+                result_url_validator=client.result_url_validator,
+                trusted_result_hosts=client.trusted_result_hosts,
+                local_api_timeout_seconds=timeout,
+            )
+
+    elif worker_factory is None:
+        if isinstance(client, BridgeClient):
+            def worker_factory():
+                return BridgeClient(
+                    client.worker_url,
+                    client.bridge_key,
+                    client.api_key,
+                    local_api=client.local_api,
+                    result_url_validator=client.result_url_validator,
+                    trusted_result_hosts=client.trusted_result_hosts,
+                    local_api_timeout_seconds=timeout,
+                )
+        else:
+            worker_factory = lambda: client
+
+    controller = controller or AdaptiveConcurrencyController(
+        max_workers, adaptive=adaptive
+    )
+    model = model or required("CLI_PROXY_IMAGE_MODEL")
+    initial_runtime = controller.snapshot(0)
+    model_probe_auth_blocked = False
+    non_model_auth_blocked = bool(initial_runtime.get("authBlocked"))
+
+    def record_non_model_auth(error):
+        nonlocal non_model_auth_blocked
+        _, error_kind = failure_details(error)
+        if error_kind == "authentication":
+            non_model_auth_blocked = True
+
+    def scheduled_process(worker, step, selected_model):
+        _process_with_heartbeat(worker, step, selected_model, process)
+        print(
+            f"completed: "
+            f"{step.get('outputName') or step.get('output_name') or step['id']}"
+        )
+
+    scheduler = scheduler_factory(
+        coordinator=client,
+        worker_factory=worker_factory,
+        controller=controller,
+        model=model,
+        process=scheduled_process,
+        sleep=sleep,
+        on_failure=record_non_model_auth,
+    )
+    print("Changyi local image bridge started; waiting for confirmed tasks...")
+    next_heartbeat = 0.0
+    cached_models = []
+    try:
+        while True:
+            now = monotonic()
+            if now >= next_heartbeat and hasattr(client, "heartbeat"):
+                runtime = controller.snapshot(scheduler.active_workers)
+                was_auth_blocked = bool(runtime.get("authBlocked"))
+                try:
+                    if hasattr(client, "models"):
+                        cached_models = client.models()
+                        if model_probe_auth_blocked and not non_model_auth_blocked:
+                            controller.clear_auth_block()
+                            model_probe_auth_blocked = False
+                            runtime = controller.snapshot(scheduler.active_workers)
+                except Exception as exc:
+                    controller.record_failure(exc)
+                    _, error_kind = failure_details(exc)
+                    if error_kind == "authentication" and (
+                        not was_auth_blocked or model_probe_auth_blocked
+                    ):
+                        model_probe_auth_blocked = True
+                    runtime = controller.snapshot(scheduler.active_workers)
+                try:
+                    client.heartbeat(cached_models, runtime=runtime)
+                except Exception as exc:
+                    controller.record_failure(exc)
+                    record_non_model_auth(exc)
+                next_heartbeat = now + 10
             try:
-                if hasattr(client,'models'): cached_models=client.models()
-                client.heartbeat(cached_models); next_heartbeat=now+10
-            except Exception:
-                next_heartbeat=now+10
-        try:
-            step=client.claim()
-            if not step:sleep(3);continue
-            _process_with_heartbeat(client,step,model,process);consecutive=0
-            print(f"completed: {step.get('outputName') or step.get('output_name') or step['id']}")
-        except KeyboardInterrupt:print('bridge stopped');return
-        except (urllib.error.HTTPError,urllib.error.URLError,http.client.RemoteDisconnected,RuntimeError,ValueError,KeyError) as exc:
-            if _service_status(exc) is not None:consecutive+=1
-            else:consecutive=0
-            if consecutive>=3:sleep(300);consecutive=0
-            else:sleep(retry_delay(0 if consecutive<=1 else 1))
+                scheduler.tick()
+            except Exception as exc:
+                controller.record_failure(exc)
+                record_non_model_auth(exc)
+            sleep(1 if scheduler.active_workers else 3)
+    except KeyboardInterrupt:
+        scheduler.stop_claiming()
+        scheduler.close(grace_seconds=10)
+        print("bridge stopped")
+        return
 if __name__=='__main__':run()
