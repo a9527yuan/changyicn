@@ -58,8 +58,8 @@ function formatProtectionReason(reason: string | null) {
   const value = reason?.trim();
   if (!value) return "临时保护";
   if (value === "rate_limit") return "限流保护";
-  if (value.includes("upstream") || value.includes("timeout")) return "上游异常";
-  return value;
+  if (value === "upstream" || value === "timeout") return "上游异常";
+  return "临时保护";
 }
 
 function formatDuration(value: number) {

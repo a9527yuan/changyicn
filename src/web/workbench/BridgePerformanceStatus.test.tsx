@@ -73,7 +73,7 @@ describe("BridgePerformanceStatus", () => {
     ["rate_limit", "限流保护"],
     ["upstream", "上游异常"],
     ["timeout", "上游异常"],
-    ["temporary_safety", "temporary_safety"],
+    ["temporary_safety", "临时保护"],
   ])("explains protection reason %s safely", (degradeReason, expected) => {
     render(<BridgePerformanceStatus
       bridge={bridge({ mode: "single_protection", degradeReason })}
@@ -81,6 +81,9 @@ describe("BridgePerformanceStatus", () => {
     />);
 
     expect(screen.getByText(expected)).toHaveAttribute("data-bridge-metric", "protection-reason");
+    if (degradeReason === "temporary_safety") {
+      expect(screen.queryByText(degradeReason)).not.toBeInTheDocument();
+    }
   });
 
   it.each([
