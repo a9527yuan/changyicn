@@ -174,6 +174,23 @@ class BridgeClient:
         body=json.dumps(payload).encode(); status,raw,_=self._local_request('POST',f"{self.local_api.rstrip('/')}/images/generations",{'Authorization':f'Bearer {self.api_key}','Content-Type':'application/json'},body)
         if status>=400:raise LocalApiError(status,f'local image API returned HTTP {status}')
         return self._decode_image_result(raw)
+    def gemini_image(self,images,prompt,ratio='source'):
+        from bridge.gemini_image import GEMINI_IMAGE_MODEL, build_request, decode_response
+        if not isinstance(images,list) or len(images)>10:raise ImageResultError('Gemini image accepts 0 to 10 references')
+        if any(not isinstance(x,bytes) for x in images):raise ImageResultError('references must be bytes')
+        if sum(map(len,images))>MAX_REFERENCE_BYTES:raise ImageResultError('references exceed 60 MiB aggregate limit')
+        body=build_request(images,prompt,ratio)
+        local_api=self.local_api.rstrip('/')
+        root=local_api[:-3] if local_api.endswith('/v1') else local_api
+        url=f"{root}/v1beta/models/{GEMINI_IMAGE_MODEL}:generateContent"
+        try:
+            status,raw,_=self._local_request('POST',url,{'x-goog-api-key':self.api_key,'Content-Type':'application/json'},body)
+        except urllib.error.HTTPError as exc:
+            try: message=exc.read(MAX_JSON_BYTES).decode(errors='replace')
+            except Exception: message=''
+            raise LocalApiError(exc.code,message or f'local Gemini API returned HTTP {exc.code}') from exc
+        if status>=400:raise LocalApiError(status,f'local Gemini API returned HTTP {status}')
+        return decode_response(raw)
     def edit_images(self,images,prompt,model,ratio='source'):
         if not isinstance(images,list) or not images:raise ImageResultError('reference edit requires 1 to 10 images')
         if len(images)>10:raise ImageResultError('reference edit accepts at most 10 images')
