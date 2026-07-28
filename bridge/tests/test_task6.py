@@ -17,6 +17,16 @@ class FakeTransport:
         self.calls.append((method, url, headers or {}, body))
         return self.responses.pop(0)
 
+class ErrorThenResponseTransport:
+    def __init__(self, error):
+        self.error = error
+        self.calls = []
+    def request(self, method, url, headers=None, body=None):
+        self.calls.append((method, url, headers or {}, body))
+        if len(self.calls) == 1:
+            raise self.error
+        return 200, b'{"accepted":true}', {}
+
 
 class ClientTask6Tests(unittest.TestCase):
     def test_generate_posts_json_and_decodes_url(self):
@@ -78,6 +88,69 @@ class FakeClient:
 
 
 class RunnerTask6Tests(unittest.TestCase):
+    def test_timeout_failure_reports_transient_upstream_metadata(self):
+        transport = ErrorThenResponseTransport(TimeoutError("image request timed out"))
+        client = BridgeClient("https://worker", "bridge", "api", transport)
+
+        with self.assertRaises(TimeoutError):
+            process_step(
+                client,
+                {"id":"g","taskType":"image_generation","prompt":"p","model":"m","ratio":"square"},
+                "fallback",
+            )
+
+        self.assertEqual(
+            json.loads(transport.calls[-1][3]),
+            {
+                "error": "image request timed out",
+                "errorKind": "upstream",
+            },
+        )
+
+    def test_unexpected_eof_failure_reports_transient_upstream_metadata(self):
+        transport = ErrorThenResponseTransport(
+            RuntimeError("Unexpected EOF while reading response")
+        )
+        client = BridgeClient("https://worker", "bridge", "api", transport)
+
+        with self.assertRaises(RuntimeError):
+            process_step(
+                client,
+                {"id":"g","taskType":"image_generation","prompt":"p","model":"m","ratio":"square"},
+                "fallback",
+            )
+
+        self.assertEqual(
+            json.loads(transport.calls[-1][3]),
+            {
+                "error": "Unexpected EOF while reading response",
+                "errorKind": "upstream",
+            },
+        )
+
+    def test_http_failures_report_status_without_retrying_ordinary_client_errors(self):
+        for status, expected_kind in ((502, "upstream"), (504, "upstream"), (413, None)):
+            with self.subTest(status=status):
+                transport = FakeTransport([
+                    (status, b"error", {}),
+                    (200, b'{"accepted":true}', {}),
+                ])
+                client = BridgeClient("https://worker", "bridge", "api", transport)
+
+                with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                    process_step(
+                        client,
+                        {"id":"g","taskType":"image_generation","prompt":"p","model":"m","ratio":"square"},
+                        "fallback",
+                    )
+
+                payload = json.loads(transport.calls[-1][3])
+                self.assertEqual(payload["status"], status)
+                if expected_kind is None:
+                    self.assertNotIn("errorKind", payload)
+                else:
+                    self.assertEqual(payload["errorKind"], expected_kind)
+
     def test_all_three_claim_variants(self):
         g = FakeClient(); process_step(g, {"id":"g","taskType":"image_generation","prompt":"p","model":"m","ratio":"square"}, "fallback")
         self.assertEqual(g.calls, [("generate","p","m","square"),("complete","g",b"generated")])

@@ -256,7 +256,7 @@ class FailureDetailsTests(unittest.TestCase):
             failure_details(Exception("request failed: HTTP 503 Service Unavailable")),
         )
 
-    def test_unsupported_http_error_is_not_generic_upstream_failure(self):
+    def test_ordinary_http_error_preserves_status_without_transient_kind(self):
         error = urllib.error.HTTPError(
             "https://example.test",
             400,
@@ -265,7 +265,7 @@ class FailureDetailsTests(unittest.TestCase):
             fp=None,
         )
 
-        self.assertEqual((None, None), failure_details(error))
+        self.assertEqual((400, None), failure_details(error))
 
     def test_supported_http_error_uses_its_status(self):
         error = urllib.error.HTTPError(
@@ -277,6 +277,17 @@ class FailureDetailsTests(unittest.TestCase):
         )
 
         self.assertEqual((500, "upstream"), failure_details(error))
+
+    def test_all_server_http_errors_are_transient_upstream(self):
+        error = urllib.error.HTTPError(
+            "https://example.test",
+            501,
+            "Not Implemented",
+            hdrs=None,
+            fp=None,
+        )
+
+        self.assertEqual((501, "upstream"), failure_details(error))
 
     def test_ignores_unrelated_numbers_and_messages(self):
         self.assertEqual(

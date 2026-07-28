@@ -11,7 +11,12 @@ class ImageResultError(RuntimeError): pass
 class LocalApiError(RuntimeError):
     def __init__(self,status:int,message:str):
         self.status=int(status)
-        self.error_kind='authentication' if self.status in (401,403) else 'rate_limit' if self.status==429 else 'upstream'
+        self.error_kind=(
+            'authentication' if self.status in (401,403)
+            else 'rate_limit' if self.status==429
+            else 'upstream' if self.status==408 or 500<=self.status<=599
+            else None
+        )
         super().__init__(message)
 class Transport(Protocol):
     def request(self,method:str,url:str,headers=None,body=None): ...

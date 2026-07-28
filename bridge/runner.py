@@ -95,7 +95,7 @@ def process_step(client,step,sofa_model):
                 result=client.edit(product,reference,prompt,selected_model)
     except Exception as exc:processing_error=exc
     if processing_error is not None:
-        status=_service_status(processing_error); error_kind=getattr(processing_error,'error_kind',None)
+        status,error_kind=failure_details(processing_error)
         if isinstance(client,BridgeClient):client.fail(step_id,str(processing_error),step.get('claimToken'),status=status,error_kind=error_kind)
         else:client.fail(step_id,str(processing_error),step.get('claimToken')) if step.get('claimToken') else client.fail(step_id,str(processing_error))
         raise processing_error
@@ -111,11 +111,6 @@ def _process_with_heartbeat(client,step,model,process):
     thread=threading.Thread(target=renew,daemon=True);thread.start()
     try:return process(client,step,model)
     finally:stopped.set();thread.join(timeout=0.2)
-def _service_status(exc):
-    status=getattr(exc,'status',None) or getattr(exc,'code',None)
-    if status in (401,403,429,500,503):return int(status)
-    match=re.search(r'\bHTTP\s+(401|403|429|500|503)\b',str(exc),re.I)
-    return int(match.group(1)) if match else None
 def run(
     *,
     sleep=time.sleep,

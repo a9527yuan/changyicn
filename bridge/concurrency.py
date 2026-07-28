@@ -11,9 +11,8 @@ TRANSIENT_STATUSES = {408, 429, 500, 502, 503, 504}
 AUTH_KINDS = {"authentication", "auth"}
 TRANSIENT_KINDS = {"upstream", "rate_limit"}
 
-_SUPPORTED_STATUSES = AUTH_STATUSES | TRANSIENT_STATUSES
 _HTTP_STATUS_PATTERN = re.compile(
-    r"\bHTTP\s+(401|403|408|429|500|502|503|504)\b",
+    r"\bHTTP\s+([1-5][0-9]{2})\b",
     re.IGNORECASE,
 )
 
@@ -24,7 +23,7 @@ def failure_details(error):
         parsed_status = int(raw_status)
     except (TypeError, ValueError):
         parsed_status = None
-    status = parsed_status if parsed_status in _SUPPORTED_STATUSES else None
+    status = parsed_status if parsed_status is not None and 100 <= parsed_status <= 599 else None
 
     raw_kind = getattr(error, "error_kind", None)
     kind = str(raw_kind).lower() if raw_kind is not None else None
@@ -37,13 +36,13 @@ def failure_details(error):
         return status, "authentication"
     if status == 429:
         return status, "rate_limit"
-    if status in TRANSIENT_STATUSES:
+    if status == 408 or status is not None and 500 <= status <= 599:
         return status, "upstream"
     if kind == "upstream":
-        return None, "upstream"
+        return status, "upstream"
 
     if isinstance(error, urllib.error.HTTPError):
-        return None, None
+        return status, None
     if isinstance(
         error,
         (
@@ -63,13 +62,15 @@ def failure_details(error):
             return matched_status, "authentication"
         if matched_status == 429:
             return matched_status, "rate_limit"
-        return matched_status, "upstream"
+        if matched_status == 408 or 500 <= matched_status <= 599:
+            return matched_status, "upstream"
+        return matched_status, None
 
     lowered_message = message.lower()
     if "unexpected eof" in lowered_message or "remote end closed" in lowered_message:
         return None, "upstream"
 
-    return None, None
+    return status, None
 
 
 class AdaptiveConcurrencyController:
