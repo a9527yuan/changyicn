@@ -2531,3 +2531,42 @@ button:disabled {
     width: 100%;
   }
 }
+.bridge-performance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 14px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.bridge-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-weight: 700;
+}
+.bridge-mode-dual { color: #12695e; background: rgba(23, 169, 142, .13); }
+.bridge-mode-protection { color: #8a5b0a; background: rgba(220, 154, 36, .14); }
+.bridge-mode-auth { color: #a53b32; background: rgba(199, 70, 59, .12); }
+.bridge-current-output {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bridge-performance-compact {
+  flex-wrap: nowrap;
+  gap: 6px;
+  margin: 0;
+  font-size: 10px;
+  overflow: hidden;
+}
+.bridge-performance-compact .bridge-mode-pill {
+  min-height: 18px;
+  padding: 1px 6px;
+}
+.bridge-performance-compact > [data-bridge-metric="success"],
+.bridge-performance-compact > [data-bridge-metric="recovery"] { display: none; }

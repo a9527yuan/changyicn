@@ -7,6 +7,12 @@ const onlineStatus: BridgeStatus = {
   online: true,
   lastHeartbeat: "2026-07-25T08:09:10.000Z",
   models: ["bridge-reported-model"],
+  mode: "dual",
+  maxWorkers: 2,
+  activeWorkers: 2,
+  degradedUntil: null,
+  degradeReason: null,
+  authBlocked: false,
 };
 
 const createApi = (overrides: Partial<{
@@ -41,7 +47,7 @@ describe("SettingsPage", () => {
 
   it("shows truthful offline and empty-model states", async () => {
     const api = createApi({
-      getBridgeStatus: vi.fn().mockResolvedValue({ online: false, lastHeartbeat: null, models: [] }),
+      getBridgeStatus: vi.fn().mockResolvedValue({ ...onlineStatus, online: false, lastHeartbeat: null, models: [], mode: "single", activeWorkers: 0 }),
       listImageModels: vi.fn().mockResolvedValue([]),
     });
     render(<SettingsPage api={api} draftStore={{ clear: vi.fn() }} />);
@@ -54,7 +60,7 @@ describe("SettingsPage", () => {
   it("keeps successful data visible when the other service fails and refreshes both", async () => {
     const getBridgeStatus = vi.fn()
       .mockResolvedValueOnce(onlineStatus)
-      .mockResolvedValueOnce({ online: false, lastHeartbeat: null, models: [] });
+      .mockResolvedValueOnce({ ...onlineStatus, online: false, lastHeartbeat: null, models: [], mode: "single", activeWorkers: 0 });
     const listImageModels = vi.fn()
       .mockRejectedValueOnce(new Error("models offline"))
       .mockResolvedValueOnce(["recovered-model"]);

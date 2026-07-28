@@ -1,5 +1,5 @@
 import type { CreateBatchJobInput, CreatedBatchJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, ResultFilter, ResultSummaryGroup, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
-import type { BridgeStatus } from "../workbench/service-status";
+import { parseBridgeStatus, type BridgeStatus } from "../workbench/service-status";
 
 export class WorkbenchApiError extends Error {
   constructor(
@@ -149,7 +149,8 @@ export class WorkbenchApi {
 
   async getBridgeStatus(signal?: AbortSignal): Promise<BridgeStatus> {
     const response = await this.request("/bridge/status", { method: "GET", signal });
-    return response.json() as Promise<BridgeStatus>;
+    const value: unknown = await response.json();
+    return parseBridgeStatus(value);
   }
   async listImageModels(signal?: AbortSignal): Promise<string[]> {
     const response = await this.request("/image-models", { method: "GET", signal });

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskCenter } from "./TaskCenter";
+import type { BridgeStatus } from "./service-status";
 import type { TaskDetail, TaskSummary } from "./types";
 
 const summary = (overrides: Partial<TaskSummary> = {}): TaskSummary => ({
@@ -15,14 +16,24 @@ const detail = (status: TaskDetail["status"] = "running"): TaskDetail => ({
   steps: [{ id: "step-failed", outputName: "front.png", kind: "front", status: "failed", error: "生成失败" }],
 });
 const deferred = <T,>() => { let resolve!: (value: T) => void; let reject!: (reason?: unknown) => void; const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; };
-
+const defaultBridgeStatus: BridgeStatus = {
+  online: true,
+  lastHeartbeat: "2026-07-27T02:00:00.000Z",
+  models: ["gpt-image-2"],
+  mode: "dual",
+  maxWorkers: 2,
+  activeWorkers: 2,
+  degradedUntil: null,
+  degradeReason: null,
+  authBlocked: false,
+};
 beforeEach(() => { Object.defineProperty(document, "hidden", { configurable: true, value: false }); });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("TaskCenter", () => {
   it("filters real tasks, keeps terminal tasks visible, and restores selection", async () => {
     const rows = [summary(), summary({ id: "done", displayName: "已完成任务", status: "completed", taskType: "image_generation", pending: 0, claimed: 0, failed: 0, succeeded: 4, total: 4 })];
-    const api = { listTasks: vi.fn().mockResolvedValue(rows), getTask: vi.fn().mockResolvedValue(detail("completed")), controlJob: vi.fn(), retryStep: vi.fn() };
+    const api = { getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus), listTasks: vi.fn().mockResolvedValue(rows), getTask: vi.fn().mockResolvedValue(detail("completed")), controlJob: vi.fn(), retryStep: vi.fn() };
     const onSelectTask = vi.fn();
     render(<TaskCenter api={api} initialTaskId="done" onSelectTask={onSelectTask} onViewResults={vi.fn()} />);
 
@@ -50,6 +61,7 @@ describe("TaskCenter", () => {
       ],
     };
     const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
       listTasks: vi.fn().mockResolvedValue([summary({ total: 2, succeeded: 1, failed: 1, pending: 0, claimed: 0 })]),
       getTask: vi.fn().mockResolvedValue(liveDetail),
       fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })),
@@ -64,7 +76,7 @@ describe("TaskCenter", () => {
     expect(screen.getByText(/上游连接中断/)).toBeInTheDocument();
   });
   it("loads the complete 355-item task window", async () => {
-    const api = { listTasks: vi.fn().mockResolvedValue([]), getTask: vi.fn(), controlJob: vi.fn(), retryStep: vi.fn() };
+    const api = { getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus), listTasks: vi.fn().mockResolvedValue([]), getTask: vi.fn(), controlJob: vi.fn(), retryStep: vi.fn() };
     render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
 
     await waitFor(() => expect(api.listTasks).toHaveBeenCalledWith({ status: "all", type: "all", limit: 500 }, expect.any(AbortSignal)));
@@ -73,7 +85,7 @@ describe("TaskCenter", () => {
     vi.useFakeTimers();
     const first = deferred<TaskSummary[]>();
     const visible = deferred<TaskSummary[]>();
-    const api = { listTasks: vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce([]).mockReturnValueOnce(visible.promise), getTask: vi.fn(), controlJob: vi.fn(), retryStep: vi.fn() };
+    const api = { getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus), listTasks: vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce([]).mockReturnValueOnce(visible.promise), getTask: vi.fn(), controlJob: vi.fn(), retryStep: vi.fn() };
     const view = render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
     expect(api.listTasks).toHaveBeenCalledTimes(1);
     await act(async () => { vi.advanceTimersByTime(30_000); });
@@ -101,6 +113,7 @@ describe("TaskCenter", () => {
   it("uses real task and step ids for controls and retry, refreshes immediately, and blocks double clicks", async () => {
     const operation = deferred<unknown>();
     const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
       listTasks: vi.fn().mockResolvedValue([summary()]), getTask: vi.fn().mockResolvedValue(detail()),
       controlJob: vi.fn().mockReturnValue(operation.promise), retryStep: vi.fn().mockResolvedValue({ id: "step-failed", status: "pending" }),
     };
@@ -122,7 +135,7 @@ describe("TaskCenter", () => {
     ["queued", "暂停", "pause"], ["paused", "继续", "resume"], ["running", "停止", "stop"],
   ] as const)("sends %s controls through the live API", async (status, label, action) => {
     const row = summary({ status });
-    const api = { listTasks: vi.fn().mockResolvedValue([row]), getTask: vi.fn().mockResolvedValue(detail(status)), controlJob: vi.fn().mockResolvedValue({ status }), retryStep: vi.fn() };
+    const api = { getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus), listTasks: vi.fn().mockResolvedValue([row]), getTask: vi.fn().mockResolvedValue(detail(status)), controlJob: vi.fn().mockResolvedValue({ status }), retryStep: vi.fn() };
     render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
     fireEvent.click(await screen.findByRole("button", { name: label }));
     await waitFor(() => expect(api.controlJob).toHaveBeenCalledWith("job-1", action));
@@ -132,6 +145,7 @@ describe("TaskCenter", () => {
     const oldDetail = deferred<TaskDetail>();
     const rows = [summary({ id: "job-a", displayName: "任务 A" }), summary({ id: "job-b", displayName: "任务 B" })];
     const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
       listTasks: vi.fn().mockResolvedValue(rows),
       getTask: vi.fn((id: string, _signal?: AbortSignal) => id === "job-a" ? oldDetail.promise : Promise.resolve({ ...detail(), id: "job-b", displayName: "任务 B" })),
       controlJob: vi.fn(), retryStep: vi.fn(),
@@ -153,6 +167,7 @@ describe("TaskCenter", () => {
   it("serializes every write for one job, reports action errors, refreshes, and unlocks after failure or success", async () => {
     const pause = deferred<unknown>();
     const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
       listTasks: vi.fn().mockResolvedValue([summary()]), getTask: vi.fn().mockResolvedValue(detail()),
       controlJob: vi.fn().mockReturnValueOnce(pause.promise).mockResolvedValue({ status: "running" }),
       retryStep: vi.fn().mockResolvedValue({ id: "step-failed", status: "pending" }),
@@ -184,6 +199,7 @@ describe("TaskCenter permanent deletion", () => {
   it("removes one selected task only after explicit confirmation", async () => {
     const rows = [summary(), summary({ id: "job-2", displayName: "保留任务" })];
     const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
       listTasks: vi.fn().mockResolvedValue(rows),
       getTask: vi.fn().mockResolvedValue(detail()),
       controlJob: vi.fn(),
@@ -212,6 +228,7 @@ describe("TaskCenter permanent deletion", () => {
     let active = 0;
     let peak = 0;
     const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
       listTasks: vi.fn().mockResolvedValue(rows),
       getTask: vi.fn(),
       controlJob: vi.fn(),
@@ -241,6 +258,7 @@ describe("TaskCenter permanent deletion", () => {
 
   it("keeps failed deletions visible and reports the cleanup failure", async () => {
     const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
       listTasks: vi.fn().mockResolvedValue([summary()]),
       getTask: vi.fn().mockResolvedValue(detail()),
       controlJob: vi.fn(),
@@ -255,5 +273,92 @@ describe("TaskCenter permanent deletion", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("1 个任务删除失败");
     expect(screen.getByRole("button", { name: /客厅批次/ })).toBeInTheDocument();
+  });
+});
+describe("TaskCenter bridge performance integration", () => {
+  const liveBridge: BridgeStatus = {
+    online: true,
+    lastHeartbeat: "2026-07-27T02:00:00.000Z",
+    models: ["gpt-image-2"],
+    mode: "dual",
+    maxWorkers: 2,
+    activeWorkers: 2,
+    degradedUntil: null,
+    degradeReason: null,
+    authBlocked: false,
+  };
+
+  it("fetches bridge status with the task signal and renders compact active rows plus full selected detail", async () => {
+    const rows = [
+      summary({ id: "active", displayName: "Active task", status: "running" }),
+      summary({ id: "done", displayName: "Completed task", status: "completed", pending: 0, claimed: 0 }),
+    ];
+    const api = {
+      listTasks: vi.fn().mockResolvedValue(rows),
+      getBridgeStatus: vi.fn().mockResolvedValue(liveBridge),
+      getTask: vi.fn().mockResolvedValue({ ...detail(), id: "active", displayName: "Active task" }),
+      controlJob: vi.fn(),
+      retryStep: vi.fn(),
+    };
+
+    render(<TaskCenter api={api} initialTaskId="active" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    await waitFor(() => expect(api.getBridgeStatus).toHaveBeenCalledWith(expect.any(AbortSignal)));
+    expect(api.listTasks.mock.calls[0][1]).toBe(api.getBridgeStatus.mock.calls[0][0]);
+    const activeRow = await screen.findByRole("button", { name: /Active task/ });
+    const completedRow = screen.getByRole("button", { name: /Completed task/ });
+    expect(within(activeRow).getByText("稳定加速：双通道")).toBeInTheDocument();
+    expect(within(completedRow).queryByText("稳定加速：双通道")).not.toBeInTheDocument();
+
+    await screen.findByRole("heading", { name: "Active task" });
+    const detailPanel = document.querySelector(".task-detail-panel")!;
+    const fullStatus = detailPanel.querySelector(".bridge-performance:not(.bridge-performance-compact)")!;
+    const statistics = detailPanel.querySelector(".detail-stats")!;
+    expect(fullStatus).toBeInTheDocument();
+    expect(fullStatus.compareDocumentPosition(statistics) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("polls bridge status every ten seconds and preserves the last successful status on refresh failure", async () => {
+    vi.useFakeTimers();
+    const api = {
+      listTasks: vi.fn().mockResolvedValue([summary({ displayName: "Polling task" })]),
+      getBridgeStatus: vi.fn().mockResolvedValueOnce(liveBridge).mockRejectedValueOnce(new Error("offline")),
+      getTask: vi.fn(),
+      controlJob: vi.fn(),
+      retryStep: vi.fn(),
+    };
+
+    render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+    await act(async () => undefined);
+    expect(api.getBridgeStatus).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("稳定加速：双通道")).toBeInTheDocument();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(api.getBridgeStatus).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("稳定加速：双通道")).toBeInTheDocument();
+  });
+
+  it("aborts bridge polling and ignores a late response after unmount", async () => {
+    const pendingBridge = deferred<BridgeStatus>();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const api = {
+      listTasks: vi.fn().mockResolvedValue([]),
+      getBridgeStatus: vi.fn().mockReturnValue(pendingBridge.promise),
+      getTask: vi.fn(),
+      controlJob: vi.fn(),
+      retryStep: vi.fn(),
+    };
+
+    const view = render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+    await waitFor(() => expect(api.getBridgeStatus).toHaveBeenCalledTimes(1));
+    const signal = api.getBridgeStatus.mock.calls[0][0] as AbortSignal;
+    view.unmount();
+    expect(signal.aborted).toBe(true);
+
+    await act(async () => {
+      pendingBridge.resolve(liveBridge);
+      await pendingBridge.promise;
+    });
+    expect(consoleError).not.toHaveBeenCalled();
   });
 });

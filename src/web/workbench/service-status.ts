@@ -1,16 +1,48 @@
+export type BridgeMode = "single" | "dual" | "single_protection" | "auth_blocked";
+
 export type BridgeStatus = {
   online: boolean;
   lastHeartbeat: string | null;
   models: string[];
+  mode: BridgeMode;
+  maxWorkers: 1 | 2;
+  activeWorkers: number;
+  degradedUntil: string | null;
+  degradeReason: string | null;
+  authBlocked: boolean;
 };
 
-function isBridgeStatus(value: unknown): value is BridgeStatus {
-  if (!value || typeof value !== "object") return false;
+export function parseBridgeStatus(value: unknown): BridgeStatus {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("桥接状态响应无效");
+  }
   const candidate = value as Record<string, unknown>;
-  return typeof candidate.online === "boolean"
-    && (candidate.lastHeartbeat === null || typeof candidate.lastHeartbeat === "string")
-    && Array.isArray(candidate.models)
-    && candidate.models.every((model) => typeof model === "string");
+  const validMode = candidate.mode === "single"
+    || candidate.mode === "dual"
+    || candidate.mode === "single_protection"
+    || candidate.mode === "auth_blocked";
+  const validMaxWorkers = candidate.maxWorkers === 1 || candidate.maxWorkers === 2;
+  const validActiveWorkers = typeof candidate.activeWorkers === "number"
+    && Number.isInteger(candidate.activeWorkers)
+    && candidate.activeWorkers >= 0
+    && candidate.activeWorkers <= 2;
+  const validDegradeReason = candidate.degradeReason === null
+    || (typeof candidate.degradeReason === "string" && candidate.degradeReason.length <= 256);
+
+  if (typeof candidate.online !== "boolean"
+    || (candidate.lastHeartbeat !== null && typeof candidate.lastHeartbeat !== "string")
+    || !Array.isArray(candidate.models)
+    || !candidate.models.every((model) => typeof model === "string")
+    || !validMode
+    || !validMaxWorkers
+    || !validActiveWorkers
+    || (candidate.degradedUntil !== null && typeof candidate.degradedUntil !== "string")
+    || !validDegradeReason
+    || typeof candidate.authBlocked !== "boolean") {
+    throw new Error("桥接状态响应无效");
+  }
+
+  return candidate as BridgeStatus;
 }
 
 export async function getBridgeStatus(signal?: AbortSignal): Promise<BridgeStatus> {
@@ -20,6 +52,5 @@ export async function getBridgeStatus(signal?: AbortSignal): Promise<BridgeStatu
   });
   if (!response.ok) throw new Error(`桥接状态请求失败：HTTP ${response.status}`);
   const value: unknown = await response.json();
-  if (!isBridgeStatus(value)) throw new Error("桥接状态响应无效");
-  return value;
+  return parseBridgeStatus(value);
 }

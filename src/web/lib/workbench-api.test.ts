@@ -181,14 +181,44 @@ describe("WorkbenchApi conversational image generation", () => {
   });
 
   it("loads the real bridge status with the unified cookie request", async () => {
-    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ online: true, lastHeartbeat: "2026-07-25T10:00:00.000Z", models: ["gpt-image-2"] }), {
+    const status = {
+      online: true,
+      lastHeartbeat: "2026-07-27T02:00:00.000Z",
+      models: ["gpt-image-2"],
+      mode: "single_protection",
+      maxWorkers: 2,
+      activeWorkers: 1,
+      degradedUntil: "2026-07-27T02:05:00.000Z",
+      degradeReason: "rate_limit",
+      authBlocked: false,
+    };
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify(status), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     }));
     const signal = new AbortController().signal;
 
-    await expect(new WorkbenchApi().getBridgeStatus(signal)).resolves.toEqual({ online: true, lastHeartbeat: "2026-07-25T10:00:00.000Z", models: ["gpt-image-2"] });
+    await expect(new WorkbenchApi().getBridgeStatus(signal)).resolves.toEqual(status);
     expect(fetch).toHaveBeenCalledWith("/api/bridge/status", { credentials: "same-origin", method: "GET", signal });
+  });
+
+  it("rejects malformed bridge status instead of trusting a JSON assertion", async () => {
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({
+      online: true,
+      lastHeartbeat: null,
+      models: ["gpt-image-2"],
+      mode: "turbo",
+      maxWorkers: 2,
+      activeWorkers: 1,
+      degradedUntil: null,
+      degradeReason: null,
+      authBlocked: false,
+    }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+
+    await expect(new WorkbenchApi().getBridgeStatus()).rejects.toThrow("桥接状态响应无效");
   });
   it("loads real image models and creates an image draft with cookies, marker, and signal", async () => {
     const created = {

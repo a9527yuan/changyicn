@@ -1,0 +1,62 @@
+import type { BridgeStatus } from "./service-status";
+import type { TaskSummary } from "./types";
+
+export type BridgePerformanceStatusProps = {
+  bridge: BridgeStatus | null;
+  task: TaskSummary;
+  now?: () => number;
+  compact?: boolean;
+};
+
+export function BridgePerformanceStatus({ bridge, task, now = Date.now, compact = false }: BridgePerformanceStatusProps) {
+  const terminal = task.succeeded + task.failed;
+  const successRate = terminal > 0 ? Math.round((task.succeeded / terminal) * 100) : null;
+  const capacity = bridge?.online && bridge.mode === "dual" ? 2 : 1;
+  const eta = task.averageSeconds === null
+    ? null
+    : ((task.pending + task.claimed) * task.averageSeconds) / capacity;
+  const recoveryAt = bridge?.degradedUntil === null || bridge?.degradedUntil === undefined
+    ? null
+    : Date.parse(bridge.degradedUntil);
+  const recoverySeconds = recoveryAt !== null && Number.isFinite(recoveryAt)
+    ? Math.max(0, (recoveryAt - now()) / 1000)
+    : null;
+  const outputs = task.claimedOutputNames.slice(0, 2);
+  const mode = modePresentation(bridge);
+
+  return <div className={`bridge-performance${compact ? " bridge-performance-compact" : ""}`}>
+    <span className={`bridge-mode-pill ${mode.className}`}>{mode.label}</span>
+    {successRate === null ? null : <span data-bridge-metric="success">成功率 {successRate}%</span>}
+    {eta === null ? null : <span data-bridge-metric="eta">预计剩余 {formatDuration(eta)}</span>}
+    {recoverySeconds === null ? null : <span data-bridge-metric="recovery">预计 {formatDuration(recoverySeconds)}后恢复双通道</span>}
+    {outputs.length ? <span className="bridge-current-output">正在生成：{outputs.join("、")}</span> : null}
+  </div>;
+}
+
+function modePresentation(bridge: BridgeStatus | null) {
+  if (!bridge) return { className: "bridge-mode-protection", label: "桥接状态暂不可用" };
+  if (bridge.authBlocked || bridge.mode === "auth_blocked") {
+    return { className: "bridge-mode-auth", label: "授权已失效，请重新授权" };
+  }
+  if (!bridge.online) return { className: "bridge-mode-auth", label: "桥接离线" };
+  if (bridge.mode === "dual") return { className: "bridge-mode-dual", label: "稳定加速：双通道" };
+  if (bridge.mode === "single_protection") {
+    return { className: "bridge-mode-protection", label: "保护模式：单通道" };
+  }
+  return { className: "bridge-mode-protection", label: "标准模式：单通道" };
+}
+
+function formatDuration(value: number) {
+  let seconds = Math.max(0, Math.ceil(value));
+  const days = Math.floor(seconds / 86_400);
+  seconds %= 86_400;
+  const hours = Math.floor(seconds / 3_600);
+  seconds %= 3_600;
+  const minutes = Math.floor(seconds / 60);
+  seconds %= 60;
+
+  if (days > 0) return `${days}天${hours > 0 ? `${hours}小时` : ""}`;
+  if (hours > 0) return `${hours}小时${minutes > 0 ? `${minutes}分` : ""}`;
+  if (minutes > 0) return `${minutes}分${seconds > 0 ? `${seconds}秒` : ""}`;
+  return `${seconds}秒`;
+}

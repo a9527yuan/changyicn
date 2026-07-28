@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { WorkbenchApiError } from "../lib/workbench-api";
+import { BridgePerformanceStatus } from "./BridgePerformanceStatus";
 import { statusLabel, typeLabel } from "./DashboardPage";
 import { TaskDeleteDialog } from "./TaskDeleteDialog";
 import { TaskResultGallery, resultKindLabel } from "./TaskResultGallery";
+import type { BridgeStatus } from "./service-status";
 import type { TaskDetail, TaskListFilters, TaskSummary, TaskType } from "./types";
 
 type TaskCenterApi = {
   listTasks(filters: TaskListFilters, signal?: AbortSignal): Promise<TaskSummary[]>;
+  getBridgeStatus(signal?: AbortSignal): Promise<BridgeStatus>;
   getTask(id: string, signal?: AbortSignal): Promise<TaskDetail>;
   controlJob(id: string, action: "pause" | "resume" | "stop"): Promise<unknown>;
   retryStep(jobId: string, stepId: string, taskType: TaskType): Promise<unknown>;
@@ -30,6 +33,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   onViewResults: (id: string) => void;
 }) {
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  const [bridge, setBridge] = useState<BridgeStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState(false);
   const [selectedId, setSelectedId] = useState(initialTaskId ?? "");
@@ -72,14 +76,19 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     if (!force && document.hidden) return Promise.resolve();
     const controller = new AbortController();
     const record: InFlight = { key, controller, promise: Promise.resolve() };
-    const request = api.listTasks({ status: "all", type: "all", limit: 500 }, controller.signal).then((next) => {
-      if (!controller.signal.aborted && alive.current && listInFlight.current === record) {
+    const taskRequest = api.listTasks({ status: "all", type: "all", limit: 500 }, controller.signal);
+    const bridgeRequest = api.getBridgeStatus(controller.signal);
+    const request = Promise.allSettled([taskRequest, bridgeRequest]).then(([taskResult, bridgeResult]) => {
+      if (controller.signal.aborted || !alive.current || listInFlight.current !== record) return;
+      if (taskResult.status === "fulfilled") {
+        const next = taskResult.value;
         setTasks(next);
         setListError(false);
         setCheckedIds((currentIds) => currentIds.filter((id) => next.some((task) => task.id === id)));
+      } else {
+        setListError(true);
       }
-    }).catch(() => {
-      if (!controller.signal.aborted && alive.current && listInFlight.current === record) setListError(true);
+      if (bridgeResult.status === "fulfilled") setBridge(bridgeResult.value);
     }).finally(() => {
       const isCurrent = listInFlight.current === record;
       if (isCurrent) listInFlight.current = null;
@@ -89,7 +98,6 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     listInFlight.current = record;
     return request;
   }, [api]);
-
   const loadDetailFor = useCallback((jobId: string, force = false) => {
     if (!jobId) return Promise.resolve();
     const current = detailInFlight.current;
@@ -261,13 +269,14 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
         {loading ? <p role="status">正在加载任务…</p> : visibleTasks.length === 0 ? <div className="dashboard-empty"><h2>暂无任务</h2><p>请到“上传”页面提交新的图片任务。</p></div> : visibleTasks.map((task) => <article className="task-row-shell" key={task.id}>
           {api.deleteTask ? <input type="checkbox" aria-label={`选择任务 ${task.displayName}`} checked={checkedIds.includes(task.id)} onChange={() => setCheckedIds((current) => current.includes(task.id) ? current.filter((id) => id !== task.id) : [...current, task.id])} /> : null}
           <button type="button" className="task-row" aria-current={task.id === selectedId ? "true" : undefined} onClick={() => select(task.id)} aria-label={`${task.displayName}，${statusLabel(task.status)}`}>
-            <span className={`task-dot task-${task.status}`} /><span className="task-row-copy"><b>{task.displayName}</b><small>{typeLabel(task.taskType)} · {statusLabel(task.status)} · {formatTime(task.updatedAt)}</small><progress max={Math.max(1, task.total)} value={task.succeeded + task.failed} aria-label={`${task.displayName}进度`} /></span><span className="task-row-numbers"><b>{task.succeeded}/{task.total}</b>{task.queuePosition ? <small>队列第 {task.queuePosition} 位</small> : <small>失败 {task.failed}</small>}</span>
+            <span className={`task-dot task-${task.status}`} /><span className="task-row-copy"><b>{task.displayName}</b><small>{typeLabel(task.taskType)} · {statusLabel(task.status)} · {formatTime(task.updatedAt)}</small>{["queued", "running", "paused"].includes(task.status) ? <BridgePerformanceStatus bridge={bridge} task={task} compact /> : null}<progress max={Math.max(1, task.total)} value={task.succeeded + task.failed} aria-label={`${task.displayName}进度`} /></span><span className="task-row-numbers"><b>{task.succeeded}/{task.total}</b>{task.queuePosition ? <small>队列第 {task.queuePosition} 位</small> : <small>失败 {task.failed}</small>}</span>
           </button>
         </article>)}
       </section>
       <section className="task-detail-panel" aria-label="任务详情">
         {!selectedId ? <div className="dashboard-empty"><h2>选择一个任务</h2><p>查看已出图片、实时进度和任务操作。</p></div> : detailError ? <div className="connection-state compact" role="alert"><h2>详情连接中断</h2><button type="button" onClick={() => void loadDetailFor(selectedId, true)}>重试</button></div> : !detail ? <p role="status">正在读取任务详情…</p> : <>
           <header className="task-detail-header"><div><small>{typeLabel(detail.taskType)}</small><h2>{selectedSummary?.displayName ?? detail.displayName}</h2><p>{detail.id}</p></div><span className={`status-pill task-${detail.status}`}>{statusLabel(detail.status)}</span></header>
+          {selectedSummary ? <BridgePerformanceStatus bridge={bridge} task={selectedSummary} /> : null}
           {selectedSummary ? <dl className="detail-stats"><div><dt>总计</dt><dd>{selectedSummary.total}</dd></div><div><dt>成功</dt><dd>{selectedSummary.succeeded}</dd></div><div><dt>失败</dt><dd>{selectedSummary.failed}</dd></div><div><dt>处理中</dt><dd>{selectedSummary.pending + selectedSummary.claimed}</dd></div></dl> : null}
           {actionError?.jobId === detail.id ? <p className="task-action-error" role="status" aria-live="polite">{actionError.message}</p> : null}
           <div className="task-live-layout">
