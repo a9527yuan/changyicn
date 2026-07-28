@@ -20,6 +20,9 @@ if ([string]::IsNullOrWhiteSpace($env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS)) {
 if ([string]::IsNullOrWhiteSpace($env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY)) {
     $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "true"
 }
+if ([string]::IsNullOrWhiteSpace($env:CLI_PROXY_IMAGE_MODEL)) {
+    $env:CLI_PROXY_IMAGE_MODEL = "gpt-image-2"
+}
 
 Set-Location -LiteralPath $project
 & $python -u -m bridge.runner

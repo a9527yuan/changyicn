@@ -33,6 +33,13 @@ bridge\run_bridge.bat
 - `CHANGYI_BRIDGE_MAX_WORKERS=2`
 - `CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS=1800`
 - `CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY=true`
+- `CLI_PROXY_IMAGE_MODEL=gpt-image-2`（仅作为 Gemini 临时失败时的单步备用）
+
+## 图片模型路由
+
+每个图片步骤都从 `gemini-3.1-flash-image` 开始，不读取任务中旧模型作为主通道。只有 Gemini 返回 `408`、`429`、`500`、`502`、`503`、`504`、网络超时/断连，或响应没有有效图片时，才用 `gpt-image-2` 重试当前步骤一次。下一张图片仍重新从 Gemini 开始。
+
+`400`、`401`、`403`、本地输入校验失败以及文件读写失败不会切换 GPT。这样可以避免错误参数或失效授权造成双重无效调用。
 
 启动后再次执行进程检查。计数必须等于 `1`；不要通过启动两个桥接进程实现双通道。
 
