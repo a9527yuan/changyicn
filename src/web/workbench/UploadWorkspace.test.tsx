@@ -5,7 +5,7 @@ import { UploadWorkspace } from "./UploadWorkspace";
 afterEach(cleanup);
 
 const api = () => ({
-  listImageModels: vi.fn().mockResolvedValue(["gpt-image-2"]),
+  listImageModels: vi.fn().mockResolvedValue(["gpt-image-2", "gemini-3.1-flash-image"]),
   createBatchJob: vi.fn(),
   uploadBatchMain: vi.fn(),
   uploadBatchSupport: vi.fn(),
@@ -20,9 +20,23 @@ const api = () => ({
 });
 
 describe("UploadWorkspace", () => {
+  it("shows the fixed Gemini-first policy without a model selector", async () => {
+    render(<UploadWorkspace api={api() as never} onOpenTask={vi.fn()} />);
+    expect(await screen.findByText("Gemini 3.1 Flash Image")).toBeInTheDocument();
+    expect(screen.getByText(/GPT Image 2/)).toBeInTheDocument();
+    expect(document.querySelector('select[aria-label="图片模型"]')).toBeNull();
+  });
+
+  it("blocks new work when the Gemini primary model is unavailable", async () => {
+    const client = api();
+    client.listImageModels.mockResolvedValue(["gpt-image-2"]);
+    render(<UploadWorkspace api={client as never} onOpenTask={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Gemini");
+    expect(screen.queryByTestId("upload-pane-batch")).not.toBeInTheDocument();
+  });
   it("keeps three focused creation modes and preserves each mounted draft", async () => {
     render(<UploadWorkspace api={api() as never} onOpenTask={vi.fn()} />);
-    await screen.findByRole("option", { name: "gpt-image-2" });
+    await screen.findByText("Gemini 3.1 Flash Image");
     expect(screen.getByRole("button", { name: "批量处理" })).toHaveAttribute("aria-pressed", "true");
 
     fireEvent.click(screen.getByRole("button", { name: "单张改图" }));

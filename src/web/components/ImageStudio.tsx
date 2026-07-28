@@ -4,6 +4,7 @@ import { PipelineApi, type ImageCloudJob } from "../lib/api";
 import { startJobPolling } from "../lib/job-polling";
 import { CurrentRoundGrid, type OutputView } from "./CurrentRoundGrid";
 import { FreeStudioPanel } from "./FreeStudioPanel";
+import { PRIMARY_IMAGE_MODEL } from "../workbench/image-model-policy";
 
 export type ImagePipelineApi = {
   loadImageModels(): Promise<string[]>;
@@ -28,10 +29,10 @@ type StatusBody = { job?: { status?: string }; outputs?: Array<{ id: string; pos
 
 export function ImageStudio({ apiFactory = (code) => new PipelineApi(code), initialCode = "", initialModels = [], onJobCreated, onSubmissionError }: Props) {
   const [code, setCode] = useState(initialCode);
-  const [models, setModels] = useState(initialModels);
-  const [bridgeOnline, setBridgeOnline] = useState(initialModels.length > 0);
-  const [notice, setNotice] = useState(initialModels.length ? "模型已就绪" : "输入访问口令后加载模型");
-  const [draft, setDraft] = useState<ImageDraft>({ prompt: "", references: [], ratio: "auto", count: 1, model: initialModels[0] ?? "" });
+  const [models, setModels] = useState(initialModels.includes(PRIMARY_IMAGE_MODEL) ? [PRIMARY_IMAGE_MODEL] : []);
+  const [bridgeOnline, setBridgeOnline] = useState(initialModels.includes(PRIMARY_IMAGE_MODEL));
+  const [notice, setNotice] = useState(initialModels.includes(PRIMARY_IMAGE_MODEL) ? "Gemini 主通道已就绪，GPT 自动备用" : "输入访问口令后加载模型");
+  const [draft, setDraft] = useState<ImageDraft>({ prompt: "", references: [], ratio: "auto", count: 1, model: initialModels.includes(PRIMARY_IMAGE_MODEL) ? PRIMARY_IMAGE_MODEL : "" });
   const [outputs, setOutputs] = useState<OutputView[]>([]);
   const [expectedCount, setExpectedCount] = useState(0);
   const [jobId, setJobId] = useState("");
@@ -50,10 +51,11 @@ export function ImageStudio({ apiFactory = (code) => new PipelineApi(code), init
     try {
       const api = apiFactory(code);
       const [next, bridge] = await Promise.all([api.loadImageModels(), api.bridgeStatus?.() ?? Promise.resolve({ online: true })]);
-      setBridgeOnline(bridge.online);
-      setModels(next);
-      setDraft((current) => ({ ...current, model: next.includes("gpt-image-2") ? "gpt-image-2" : next[0] ?? "" }));
-      setNotice(bridge.online ? `已加载 ${next.length} 个模型` : "本地桥接器离线");
+      const primaryReady = next.includes(PRIMARY_IMAGE_MODEL);
+      setBridgeOnline(bridge.online && primaryReady);
+      setModels(primaryReady ? [PRIMARY_IMAGE_MODEL] : []);
+      setDraft((current) => ({ ...current, model: primaryReady ? PRIMARY_IMAGE_MODEL : "" }));
+      setNotice(!bridge.online ? "本地桥接器离线" : primaryReady ? "Gemini 主通道已就绪，GPT 自动备用" : `未检测到 ${PRIMARY_IMAGE_MODEL}`);
     } catch (error) {
       setBridgeOnline(false);
       setNotice(error instanceof Error ? error.message : "加载模型失败");
