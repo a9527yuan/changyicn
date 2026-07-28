@@ -129,7 +129,13 @@ class RunnerTask6Tests(unittest.TestCase):
         )
 
     def test_http_failures_report_status_without_retrying_ordinary_client_errors(self):
-        for status, expected_kind in ((502, "upstream"), (504, "upstream"), (413, None)):
+        for status, expected_kind in (
+            (502, "upstream"),
+            (504, "upstream"),
+            (413, None),
+            (501, None),
+            (505, None),
+        ):
             with self.subTest(status=status):
                 transport = FakeTransport([
                     (status, b"error", {}),

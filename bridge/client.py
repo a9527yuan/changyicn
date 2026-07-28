@@ -14,7 +14,7 @@ class LocalApiError(RuntimeError):
         self.error_kind=(
             'authentication' if self.status in (401,403)
             else 'rate_limit' if self.status==429
-            else 'upstream' if self.status==408 or 500<=self.status<=599
+            else 'upstream' if self.status in (408,500,502,503,504)
             else None
         )
         super().__init__(message)

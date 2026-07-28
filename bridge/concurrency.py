@@ -36,7 +36,7 @@ def failure_details(error):
         return status, "authentication"
     if status == 429:
         return status, "rate_limit"
-    if status == 408 or status is not None and 500 <= status <= 599:
+    if status in TRANSIENT_STATUSES:
         return status, "upstream"
     if kind == "upstream":
         return status, "upstream"
@@ -62,7 +62,7 @@ def failure_details(error):
             return matched_status, "authentication"
         if matched_status == 429:
             return matched_status, "rate_limit"
-        if matched_status == 408 or 500 <= matched_status <= 599:
+        if matched_status in TRANSIENT_STATUSES:
             return matched_status, "upstream"
         return matched_status, None
 

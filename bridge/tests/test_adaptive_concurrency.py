@@ -195,6 +195,15 @@ class AdaptiveConcurrencyControllerTests(unittest.TestCase):
         self.assertEqual(2, controller.capacity)
         self.assertEqual("dual", controller.snapshot(2)["mode"])
 
+    def test_non_retryable_server_errors_do_not_enter_protection(self):
+        controller = AdaptiveConcurrencyController(max_workers=2)
+
+        controller.record_failure(ErrorWithDetails(status=501))
+        controller.record_failure(ErrorWithDetails(status=505))
+
+        self.assertEqual(2, controller.capacity)
+        self.assertEqual("dual", controller.snapshot(0)["mode"])
+
     def test_snapshot_rejects_active_workers_outside_zero_to_two(self):
         controller = AdaptiveConcurrencyController(max_workers=2)
 
@@ -278,16 +287,18 @@ class FailureDetailsTests(unittest.TestCase):
 
         self.assertEqual((500, "upstream"), failure_details(error))
 
-    def test_all_server_http_errors_are_transient_upstream(self):
-        error = urllib.error.HTTPError(
-            "https://example.test",
-            501,
-            "Not Implemented",
-            hdrs=None,
-            fp=None,
-        )
+    def test_non_retryable_server_http_errors_preserve_status_without_kind(self):
+        for status in (501, 505):
+            with self.subTest(status=status):
+                error = urllib.error.HTTPError(
+                    "https://example.test",
+                    status,
+                    "Server Error",
+                    hdrs=None,
+                    fp=None,
+                )
 
-        self.assertEqual((501, "upstream"), failure_details(error))
+                self.assertEqual((status, None), failure_details(error))
 
     def test_ignores_unrelated_numbers_and_messages(self):
         self.assertEqual(
