@@ -16,7 +16,7 @@ describe("bridgeRetryDecision", () => {
   });
 
   it("does not retry an unclassified local failure", () => {
-    expect(bridgeRetryDecision({ status: null, errorKind: null, retryCount: 0, random: 0.5 }))
+    expect(bridgeRetryDecision({ retryCount: 0, random: 0.5 }))
       .toEqual({ retryable: false, delayMs: null });
   });
 

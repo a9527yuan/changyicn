@@ -1,6 +1,7 @@
 import base64
 import json
 import unittest
+from unittest.mock import patch
 
 PNG = b"\x89PNG\r\n\x1a\n"
 
@@ -169,11 +170,12 @@ class RunnerTask6Tests(unittest.TestCase):
 
     def test_all_three_claim_variants(self):
         g = FakeClient(); process_step(g, {"id":"g","taskType":"image_generation","prompt":"p","model":"m","ratio":"square"}, "fallback")
-        self.assertEqual(g.calls, [("gemini_image",[],"p","square"),("complete","g",b"generated")])
-        r = FakeClient({"b":b"B","a":b"A"}); process_step(r, {"id":"r","taskType":"image_reference_edit","prompt":"p","model":"m","ratio":"source","referenceAssetKeys":["b","a"]}, "fallback")
-        self.assertEqual(r.calls, [("download","b"),("download","a"),("gemini_image",[b"B",b"A"],"p","source"),("complete","r",b"edited")])
-        s = FakeClient({"product":b"P","scene":b"S"}); process_step(s, {"id":"s","taskType":"sofa_pipeline","kind":"replace","main_asset_key":"product","source_asset_key":"scene"}, "fallback")
-        self.assertEqual(s.calls, [("download","product"),("download","scene"),("gemini_image",[b"P",b"S"],REPLACE_PROMPT,"source"),("complete","s",b"sofa")])
+        self.assertEqual(g.calls, [("generate","p","gpt-image-2","square"),("complete","g",b"generated")])
+        with patch("bridge.image_routing.optimize_reference_image", side_effect=lambda image: image):
+            r = FakeClient({"b":b"B","a":b"A"}); process_step(r, {"id":"r","taskType":"image_reference_edit","prompt":"p","model":"m","ratio":"source","referenceAssetKeys":["b","a"]}, "fallback")
+            self.assertEqual(r.calls, [("download","b"),("download","a"),("edit_images",[b"B",b"A"],"p","gpt-image-2","source"),("complete","r",b"edited")])
+            s = FakeClient({"product":b"P","scene":b"S"}); process_step(s, {"id":"s","taskType":"sofa_pipeline","kind":"replace","main_asset_key":"product","source_asset_key":"scene"}, "fallback")
+            self.assertEqual(s.calls, [("download","product"),("download","scene"),("edit_images",[b"P",b"S"],REPLACE_PROMPT,"gpt-image-2","source"),("complete","s",b"edited")])
 
     def test_unknown_fails_once_without_crash(self):
         c = FakeClient(); process_step(c, {"id":"x","taskType":"unknown"}, "fallback")
