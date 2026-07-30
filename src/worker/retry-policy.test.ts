@@ -7,16 +7,16 @@ describe("bridgeRetryDecision", () => {
       .toEqual({ retryable: false, delayMs: null });
   });
 
-  it.each([[0, 30_000], [1, 60_000], [2, 120_000]])(
-    "uses bounded transient backoff for retry %s",
-    (retryCount, delayMs) => {
-      expect(bridgeRetryDecision({ status: 500, errorKind: "upstream", retryCount, random: 0.5 }))
-        .toEqual({ retryable: true, delayMs });
-    },
-  );
+  it.each([408, 429, 500, 502, 503, 504])("retries recoverable HTTP %s exactly once", (status) => {
+    const errorKind = status === 429 ? "rate_limit" : "upstream";
+    expect(bridgeRetryDecision({ status, errorKind, retryCount: 0, random: 0.5 }))
+      .toEqual({ retryable: true, delayMs: 30_000 });
+    expect(bridgeRetryDecision({ status, errorKind, retryCount: 1, random: 0.5 }))
+      .toEqual({ retryable: false, delayMs: null });
+  });
 
-  it("stops after four total transient attempts", () => {
-    expect(bridgeRetryDecision({ status: 500, errorKind: "upstream", retryCount: 3, random: 0.5 }))
+  it("does not retry an unclassified local failure", () => {
+    expect(bridgeRetryDecision({ retryCount: 0, random: 0.5 }))
       .toEqual({ retryable: false, delayMs: null });
   });
 

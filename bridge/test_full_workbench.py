@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 from bridge import prompts
 from bridge.client import BridgeClient
 from bridge.runner import process_step
@@ -59,6 +60,14 @@ class FakeSofaClient:
 
 
 class RunnerReferenceOrderTests(unittest.TestCase):
+    def setUp(self):
+        optimizer = patch(
+            "bridge.image_routing.optimize_reference_image",
+            side_effect=lambda image: image,
+        )
+        optimizer.start()
+        self.addCleanup(optimizer.stop)
+
     def test_replace_orders_product_supports_then_scene(self):
         client = FakeSofaClient({"main": b"P", "s0": b"S0", "s1": b"S1", "scene": b"SCENE"})
         process_step(client, {
@@ -70,7 +79,7 @@ class RunnerReferenceOrderTests(unittest.TestCase):
         self.assertEqual(edit[1], [b"P", b"S0", b"S1", b"SCENE"])
         self.assertIn("额外要求", edit[2])
 
-    def test_sofa_step_model_overrides_environment_fallback(self):
+    def test_sofa_step_ignores_saved_model_and_forces_gpt(self):
         client = FakeSofaClient({'main': b'P', 'scene': b'SCENE'})
         process_step(client, {
             'id': 'model-job', 'taskType': 'sofa_pipeline', 'kind': 'replace',
@@ -78,7 +87,7 @@ class RunnerReferenceOrderTests(unittest.TestCase):
             'supportReferenceAssetKeys': [], 'model': 'selected-model',
         }, 'fallback-model')
         edit = next(call for call in client.calls if call[0] == 'edit_images')
-        self.assertEqual(edit[3], 'selected-model')
+        self.assertEqual(edit[3], 'gpt-image-2')
 
     def test_angle_keeps_replacement_as_scene_reference_after_supports(self):
         client = FakeSofaClient({"main": b"P", "support": b"SUPPORT", "replacement": b"REPLACED"})
@@ -101,15 +110,16 @@ class RunnerReferenceOrderTests(unittest.TestCase):
         self.assertEqual(edit[1], [b"P", b"SCENE"])
         self.assertEqual(edit[2], prompts.REPLACE_PROMPT)
 
-    def test_legacy_sofa_claim_remains_compatible_with_edit(self):
+    def test_legacy_sofa_claim_remains_compatible_with_gpt_edit(self):
         client = FakeSofaClient({"main": b"P", "scene": b"SCENE"})
         process_step(client, {
             "id": "old", "taskType": "sofa_pipeline", "kind": "replace",
             "main_asset_key": "main", "source_asset_key": "scene",
         }, "model")
-        edit = next(call for call in client.calls if call[0] == "edit")
-        self.assertEqual(edit[1:3], (b"P", b"SCENE"))
-        self.assertEqual(edit[3], prompts.REPLACE_PROMPT)
+        edit = next(call for call in client.calls if call[0] == "edit_images")
+        self.assertEqual(edit[1], [b"P", b"SCENE"])
+        self.assertEqual(edit[2], prompts.REPLACE_PROMPT)
+        self.assertEqual(edit[3], "gpt-image-2")
 
 
 class AssetDownloadTests(unittest.TestCase):

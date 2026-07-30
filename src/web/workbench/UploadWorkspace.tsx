@@ -46,7 +46,7 @@ export function UploadWorkspace({
       if (controller.signal.aborted) return;
       setModels(next);
       if (!resolveImageModelPolicy(next).ready) {
-        setError(`未检测到 ${PRIMARY_IMAGE_MODEL}，请先连接本地 Gemini 生图通道`);
+        setError(`未检测到 ${PRIMARY_IMAGE_MODEL}，请先连接本地 GPT 生图通道`);
       }
     }).catch((reason) => {
       if (controller.signal.aborted) return;
@@ -61,7 +61,7 @@ export function UploadWorkspace({
   return <div className="upload-workspace page-stack">
     <header className="upload-workspace-heading">
       <div><p className="eyebrow">UPLOAD</p><h1>上传与创作</h1><p>选择一种工作方式，任务确认后统一到“结果”查看进度和下载。</p></div>
-      <div className="image-model-policy" aria-label="图片生成通道"><span>主通道</span><b>Gemini 3.1 Flash Image</b><small>GPT Image 2 自动备用</small></div>
+      <div className="image-model-policy" aria-label="图片生成通道"><span>生图模型</span><b>GPT Image 2</b><small>固定双通道</small></div>
     </header>
 
     <nav className="upload-mode-switcher" aria-label="上传模式">

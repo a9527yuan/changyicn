@@ -123,7 +123,7 @@ def run(
     timeout = bounded_int_env(
         "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS", 1800, 60, 1800
     )
-    adaptive = strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", True)
+    adaptive = strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", False)
 
     if client is None:
         client_type = BridgeClient

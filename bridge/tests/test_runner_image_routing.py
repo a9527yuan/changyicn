@@ -28,7 +28,7 @@ class FakeClient:
 
 class RunnerImageRoutingTests(unittest.TestCase):
     @patch("bridge.runner.render_image", return_value=PNG + b"generated")
-    def test_generation_always_uses_router_with_environment_gpt_fallback(
+    def test_generation_always_uses_router_with_environment_gpt_model(
         self, render
     ):
         client = FakeClient()

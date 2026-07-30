@@ -31,7 +31,7 @@ export function ImageStudio({ apiFactory = (code) => new PipelineApi(code), init
   const [code, setCode] = useState(initialCode);
   const [models, setModels] = useState(initialModels.includes(PRIMARY_IMAGE_MODEL) ? [PRIMARY_IMAGE_MODEL] : []);
   const [bridgeOnline, setBridgeOnline] = useState(initialModels.includes(PRIMARY_IMAGE_MODEL));
-  const [notice, setNotice] = useState(initialModels.includes(PRIMARY_IMAGE_MODEL) ? "Gemini 主通道已就绪，GPT 自动备用" : "输入访问口令后加载模型");
+  const [notice, setNotice] = useState(initialModels.includes(PRIMARY_IMAGE_MODEL) ? "GPT Image 2 固定双通道已就绪" : "输入访问口令后加载模型");
   const [draft, setDraft] = useState<ImageDraft>({ prompt: "", references: [], ratio: "auto", count: 1, model: initialModels.includes(PRIMARY_IMAGE_MODEL) ? PRIMARY_IMAGE_MODEL : "" });
   const [outputs, setOutputs] = useState<OutputView[]>([]);
   const [expectedCount, setExpectedCount] = useState(0);
@@ -55,7 +55,7 @@ export function ImageStudio({ apiFactory = (code) => new PipelineApi(code), init
       setBridgeOnline(bridge.online && primaryReady);
       setModels(primaryReady ? [PRIMARY_IMAGE_MODEL] : []);
       setDraft((current) => ({ ...current, model: primaryReady ? PRIMARY_IMAGE_MODEL : "" }));
-      setNotice(!bridge.online ? "本地桥接器离线" : primaryReady ? "Gemini 主通道已就绪，GPT 自动备用" : `未检测到 ${PRIMARY_IMAGE_MODEL}`);
+      setNotice(!bridge.online ? "本地桥接器离线" : primaryReady ? "GPT Image 2 固定双通道已就绪" : `未检测到 ${PRIMARY_IMAGE_MODEL}`);
     } catch (error) {
       setBridgeOnline(false);
       setNotice(error instanceof Error ? error.message : "加载模型失败");

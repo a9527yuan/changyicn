@@ -204,8 +204,8 @@ class EnvironmentTests(unittest.TestCase):
                     "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS", 1800, 60, 1800
                 ),
             )
-            self.assertTrue(
-                strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", True)
+            self.assertFalse(
+                strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", False)
             )
 
     def test_bridge_runtime_environment_accepts_bounds_and_clear_booleans(self):

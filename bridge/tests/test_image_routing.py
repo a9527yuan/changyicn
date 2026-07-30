@@ -1,112 +1,80 @@
+from io import BytesIO
 import unittest
 
-from bridge.client import LocalApiError
-from bridge.gemini_image import GeminiImageResultError
+from PIL import Image
+
 from bridge.image_routing import render_image
 
 
 PNG = b"\x89PNG\r\n\x1a\n"
 
 
+def reference(color):
+    stream = BytesIO()
+    Image.new("RGB", (16, 12), color).save(stream, "PNG")
+    return stream.getvalue()
+
+
 class FakeClient:
-    def __init__(self, gemini_results):
-        self.gemini_results = list(gemini_results)
+    def __init__(self):
         self.calls = []
 
-    def gemini_image(self, images, prompt, ratio):
-        self.calls.append(("gemini", images, prompt, ratio))
-        result = self.gemini_results.pop(0)
-        if isinstance(result, Exception):
-            raise result
-        return result
+    def gemini_image(self, *args):
+        raise AssertionError("Gemini must not be called")
 
     def edit_images(self, images, prompt, model, ratio):
-        self.calls.append(("gpt-edit", images, prompt, model, ratio))
-        return PNG + b"gpt-edit"
+        self.calls.append(("edit", images, prompt, model, ratio))
+        return PNG + b"edit"
 
     def generate(self, prompt, model, ratio):
-        self.calls.append(("gpt-generate", prompt, model, ratio))
-        return PNG + b"gpt-generate"
+        self.calls.append(("generate", prompt, model, ratio))
+        return PNG + b"generate"
 
 
 class ImageRoutingTests(unittest.TestCase):
-    def test_returns_gemini_result_without_calling_gpt(self):
-        client = FakeClient([PNG + b"gemini"])
+    def test_references_go_directly_to_gpt_edit_in_original_order(self):
+        client = FakeClient()
+        first = reference((255, 0, 0))
+        second = reference((0, 255, 0))
 
         result = render_image(
-            client, [PNG + b"reference"], "prompt", "source", "gpt-image-2"
+            client,
+            [first, second],
+            "replace",
+            "source",
+            "gpt-image-2",
         )
 
-        self.assertEqual(result, PNG + b"gemini")
-        self.assertEqual([call[0] for call in client.calls], ["gemini"])
-
-    def test_transient_gemini_failure_falls_back_to_gpt_edit_once(self):
-        client = FakeClient([LocalApiError(429, "rate limited")])
-        images = [PNG + b"product", PNG + b"scene"]
-
-        result = render_image(
-            client, images, "replace", "source", "gpt-image-2"
-        )
-
-        self.assertEqual(result, PNG + b"gpt-edit")
+        self.assertEqual(PNG + b"edit", result)
         self.assertEqual(
+            [("edit", [first, second], "replace", "gpt-image-2", "source")],
             client.calls,
-            [
-                ("gemini", images, "replace", "source"),
-                ("gpt-edit", images, "replace", "gpt-image-2", "source"),
-            ],
         )
 
-    def test_transient_gemini_failure_uses_generation_endpoint_without_refs(self):
-        client = FakeClient([TimeoutError("timed out")])
+    def test_prompt_goes_directly_to_gpt_generation(self):
+        client = FakeClient()
 
         result = render_image(
             client, [], "draw", "portrait", "gpt-image-2"
         )
 
-        self.assertEqual(result, PNG + b"gpt-generate")
+        self.assertEqual(PNG + b"generate", result)
         self.assertEqual(
-            [call[0] for call in client.calls],
-            ["gemini", "gpt-generate"],
+            [("generate", "draw", "gpt-image-2", "portrait")],
+            client.calls,
         )
 
-    def test_invalid_or_auth_gemini_errors_do_not_call_gpt(self):
-        for status in (400, 401, 403):
-            with self.subTest(status=status):
-                client = FakeClient([LocalApiError(status, "not retryable")])
-                with self.assertRaises(LocalApiError):
-                    render_image(
-                        client, [], "draw", "square", "gpt-image-2"
-                    )
-                self.assertEqual(
-                    [call[0] for call in client.calls], ["gemini"]
-                )
-
-    def test_missing_gemini_image_falls_back_to_gpt(self):
-        client = FakeClient(
-            [GeminiImageResultError("Gemini response contains no image")]
-        )
+    def test_saved_legacy_model_is_ignored_and_gpt_is_forced(self):
+        client = FakeClient()
 
         result = render_image(
-            client, [], "draw", "square", "gpt-image-2"
+            client, [], "draw", "square", "gemini-3.1-flash-image"
         )
 
-        self.assertEqual(result, PNG + b"gpt-generate")
-
-    def test_next_step_starts_with_gemini_again_after_fallback(self):
-        client = FakeClient(
-            [LocalApiError(500, "upstream"), PNG + b"second-gemini"]
-        )
-
-        render_image(client, [], "first", "square", "gpt-image-2")
-        second = render_image(
-            client, [], "second", "square", "gpt-image-2"
-        )
-
-        self.assertEqual(second, PNG + b"second-gemini")
+        self.assertEqual(PNG + b"generate", result)
         self.assertEqual(
-            [call[0] for call in client.calls],
-            ["gemini", "gpt-generate", "gemini"],
+            [("generate", "draw", "gpt-image-2", "square")],
+            client.calls,
         )
 
 
