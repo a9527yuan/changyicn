@@ -6,7 +6,7 @@ const file = (name: string) => new File([name], name, { type: "image/png" });
 
 function api(overrides: Partial<ImagePipelineApi> = {}): ImagePipelineApi {
   return {
-    loadImageModels: vi.fn().mockResolvedValue(["gpt-image-2", "gemini-3.1-flash-image"]),
+    loadImageModels: vi.fn().mockResolvedValue(["gpt-image-2"]),
     bridgeStatus: vi.fn().mockResolvedValue({ online: true }),
     createImageJob: vi.fn().mockResolvedValue({
       id: "job-1", status: "draft", taskType: "image_reference_edit", expiresAt: "2026-07-19T00:00:00.000Z",
@@ -31,7 +31,8 @@ describe("ImageStudio round orchestration", () => {
     const view = render(<ImageStudio apiFactory={() => client} />);
     fireEvent.change(screen.getByLabelText("网站访问口令"), { target: { value: "secret" } });
     fireEvent.click(screen.getByRole("button", { name: "加载模型" }));
-    await waitFor(() => expect(screen.getByLabelText("生成模型")).toHaveValue("gemini-3.1-flash-image"));
+    await waitFor(() => expect(screen.getByLabelText("生成模型")).toHaveValue("gpt-image-2"));
+    expect(screen.getByText("GPT Image 2 固定双通道已就绪")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("提示词"), { target: { value: "现代客厅" } });
     fireEvent.change(view.container.querySelector('input[type="file"]')!, { target: { files: [file("a.png"), file("b.png")] } });
     fireEvent.click(screen.getByRole("button", { name: "将 b.png 前移" }));
@@ -46,7 +47,7 @@ describe("ImageStudio round orchestration", () => {
 
   it("retries a failed output without regenerating successful outputs", async () => {
     const client = api({ createImageJob: vi.fn().mockResolvedValue({ id: "job-1", status: "draft", taskType: "image_generation", references: [], outputs: [{ id: "s1", position: 0, outputName: "image-result-01.png", status: "pending" }, { id: "s2", position: 1, outputName: "image-result-02.png", status: "pending" }] }), status: vi.fn().mockResolvedValue({ job: { status: "running" }, outputs: [{ id: "bad", position: 0, status: "failed", error: "失败" }, { id: "ok", position: 1, status: "succeeded", resultAvailable: false }] }) });
-    render(<ImageStudio apiFactory={() => client} initialCode="secret" initialModels={["gpt-image-2", "gemini-3.1-flash-image"]} />);
+    render(<ImageStudio apiFactory={() => client} initialCode="secret" initialModels={["gpt-image-2"]} />);
     fireEvent.change(screen.getByLabelText("提示词"), { target: { value: "测试" } });
     fireEvent.click(screen.getByRole("button", { name: "增加生成数量" }));
     fireEvent.click(screen.getByRole("button", { name: "开始自由生图" }));
