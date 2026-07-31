@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -29,6 +30,10 @@ ROUTE_FAILURE_MARKERS = (
     "timeout",
     "remote end closed",
     "connection reset",
+)
+AI_SELECTOR_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])ai(?![A-Za-z0-9])",
+    re.ASCII | re.IGNORECASE,
 )
 
 
@@ -109,7 +114,7 @@ class MihomoController:
             (name, details)
             for name, details in proxies.items()
             if details.get("type") == "Selector"
-            and "ai" in "".join(name.casefold().split())
+            and AI_SELECTOR_PATTERN.search(name)
         ]
         if len(selectors) != 1:
             raise RuntimeError(
@@ -226,8 +231,13 @@ class ImageRouteFailover:
                 self._recovering.clear()
 
     def _recover(self, now):
-        snapshot = self.controller.snapshot()
-        self.current_node = snapshot.current
+        self.blocked = True
+        try:
+            snapshot = self.controller.snapshot()
+            self.current_node = snapshot.current
+        except Exception:
+            self.current_node = None
+            return False
         available = [
             node
             for node in snapshot.candidates
@@ -247,7 +257,14 @@ class ImageRouteFailover:
             if attempted >= self.max_candidates:
                 break
             attempted += 1
-            self.controller.select(snapshot.group, node)
+            try:
+                self.controller.select(snapshot.group, node)
+            except Exception:
+                self._cooldowns[node] = now + self.cooldown
+                self.current_node = None
+                self._restore_original(snapshot, now)
+                return False
+            self.current_node = node
             try:
                 succeeded = self.probe(node)
             except Exception:
@@ -259,7 +276,15 @@ class ImageRouteFailover:
             self._cooldowns[node] = now + self.cooldown
 
         if attempted:
-            self.controller.select(snapshot.group, snapshot.current)
-            self._cooldowns[snapshot.current] = now + self.cooldown
-        self.blocked = True
+            self._restore_original(snapshot, now)
         return False
+
+    def _restore_original(self, snapshot, now):
+        try:
+            self.controller.select(snapshot.group, snapshot.current)
+        except Exception:
+            self.current_node = None
+            return False
+        self.current_node = snapshot.current
+        self._cooldowns[snapshot.current] = now + self.cooldown
+        return True

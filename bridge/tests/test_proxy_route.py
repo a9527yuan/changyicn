@@ -99,6 +99,41 @@ class MihomoControllerTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "not uniquely"):
                     controller.snapshot()
 
+    def test_matches_standalone_ascii_ai_without_matching_word_substrings(self):
+        for expected_group in ("💬 Ai平台", "AI Platform", "ai-平台"):
+            with self.subTest(expected_group=expected_group):
+                payload = {
+                    "proxies": {
+                        "Main Proxy": {
+                            "type": "Selector",
+                            "now": "node",
+                            "all": ["node"],
+                        },
+                        "AIMain": {
+                            "type": "Selector",
+                            "now": "node",
+                            "all": ["node"],
+                        },
+                        expected_group: {
+                            "type": "Selector",
+                            "now": "node",
+                            "all": ["node"],
+                        },
+                        "node": {"type": "Unknown"},
+                    }
+                }
+                controller = MihomoController(
+                    "http://127.0.0.1:9097",
+                    "secret",
+                    transport=FakeTransport(
+                        [(200, json.dumps(payload).encode("utf-8"))]
+                    ),
+                )
+
+                snapshot = controller.snapshot()
+
+                self.assertEqual(expected_group, snapshot.group)
+
     def test_delay_and_select_encode_unicode_paths_query_and_body(self):
         transport = FakeTransport([(200, b'{"delay":18}'), (204, b"")])
         controller = MihomoController(
@@ -274,6 +309,37 @@ class FakeController:
         self.selected.append((group, node))
 
 
+class TransactionController(FakeController):
+    def __init__(self):
+        super().__init__(
+            candidates=("Original", "Candidate"),
+            delays={"Candidate": 10},
+        )
+        self.snapshot_value = RouteSnapshot(
+            "AI Platform",
+            "Original",
+            ("Original", "Candidate"),
+        )
+        self.active_node = "Original"
+        self.fail_snapshot = False
+        self.fail_candidate_select = False
+        self.fail_restore = False
+
+    def snapshot(self):
+        self.snapshot_calls += 1
+        if self.fail_snapshot:
+            raise RuntimeError("controller-secret snapshot failure")
+        return self.snapshot_value
+
+    def select(self, group, node):
+        self.selected.append((group, node))
+        self.active_node = node
+        if node == "Candidate" and self.fail_candidate_select:
+            raise RuntimeError("controller-secret candidate select failure")
+        if node == "Original" and self.fail_restore:
+            raise RuntimeError("controller-secret restore failure")
+
+
 class ImageRouteFailoverTests(unittest.TestCase):
     def test_initial_snapshot_sets_current_node_and_fails_fast(self):
         controller = FakeController()
@@ -348,6 +414,74 @@ class ImageRouteFailoverTests(unittest.TestCase):
 
         self.assertFalse(recovery.is_alive())
         self.assertFalse(manager.recovering)
+
+    def test_recovery_snapshot_failure_blocks_without_escaping(self):
+        controller = TransactionController()
+        manager = ImageRouteFailover(
+            controller,
+            lambda node: True,
+            now=lambda: 1000,
+        )
+        controller.fail_snapshot = True
+
+        manager.record_failure(RuntimeError("unexpected EOF"))
+        result = manager.record_failure(RuntimeError("unexpected EOF"))
+
+        self.assertFalse(result)
+        self.assertTrue(manager.blocked)
+        self.assertIsNone(manager.current_node)
+        self.assertFalse(manager.recovering)
+        self.assertEqual([], controller.selected)
+
+    def test_failed_select_is_rolled_back_and_blocks_even_after_route_changed(self):
+        controller = TransactionController()
+        probe_calls = []
+        manager = ImageRouteFailover(
+            controller,
+            lambda node: probe_calls.append(node) or True,
+            now=lambda: 1000,
+        )
+        controller.fail_candidate_select = True
+
+        manager.record_failure(RuntimeError("unexpected EOF"))
+        result = manager.record_failure(RuntimeError("unexpected EOF"))
+
+        self.assertFalse(result)
+        self.assertTrue(manager.blocked)
+        self.assertEqual("Original", controller.active_node)
+        self.assertEqual("Original", manager.current_node)
+        self.assertEqual(
+            [
+                ("AI Platform", "Candidate"),
+                ("AI Platform", "Original"),
+            ],
+            controller.selected,
+        )
+        self.assertEqual([], probe_calls)
+
+    def test_restore_failure_blocks_and_marks_current_route_unknown(self):
+        controller = TransactionController()
+        manager = ImageRouteFailover(
+            controller,
+            lambda node: False,
+            now=lambda: 1000,
+        )
+        controller.fail_restore = True
+
+        manager.record_failure(RuntimeError("unexpected EOF"))
+        result = manager.record_failure(RuntimeError("unexpected EOF"))
+
+        self.assertFalse(result)
+        self.assertTrue(manager.blocked)
+        self.assertIsNone(manager.current_node)
+        self.assertFalse(manager.recovering)
+        self.assertEqual(
+            [
+                ("AI Platform", "Candidate"),
+                ("AI Platform", "Original"),
+            ],
+            controller.selected,
+        )
 
     def test_two_eof_failures_try_low_delay_first_then_keep_probe_success(self):
         controller = FakeController()

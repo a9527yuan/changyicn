@@ -26,6 +26,10 @@ class T:
     def __init__(self, responses): self.responses=list(responses); self.calls=[]
     def request(self, method,url,headers=None,body=None): self.calls.append((method,url,headers or {},body)); return self.responses.pop(0)
 
+class RaisingTransport:
+    def __init__(self, error): self.error=error
+    def request(self, method,url,headers=None,body=None): raise self.error
+
 class DownloadTransport(T):
     def download_result(self,url,validator,trusted_hosts): return b'not-png'
 
@@ -203,9 +207,11 @@ class FakeRouteManager:
 
     def __init__(self):
         self.failures = []
+        self.failure_objects = []
 
     def record_failure(self, error):
         self.failures.append(str(error))
+        self.failure_objects.append(error)
         return True
 
 
@@ -298,6 +304,48 @@ class StatusError(RuntimeError):
         self.status = status
         super().__init__(f"HTTP {status}")
 class RunTests(unittest.TestCase):
+    def _run_failing_scheduled_process(self, worker, process, route):
+        class FailureScheduler(FakeScheduler):
+            def __init__(self, scheduled_process):
+                super().__init__()
+                self.scheduled_process = scheduled_process
+                self.caught = None
+
+            def tick(self):
+                self.ticks += 1
+                if self.ticks == 1:
+                    try:
+                        self.scheduled_process(
+                            worker,
+                            {"id": "step-1"},
+                            "gpt-image-2",
+                        )
+                    except RuntimeError as exc:
+                        self.caught = exc
+                        return
+                raise KeyboardInterrupt
+
+        schedulers = []
+
+        def scheduler_factory(**kwargs):
+            scheduler = FailureScheduler(kwargs["process"])
+            schedulers.append(scheduler)
+            return scheduler
+
+        run(
+            client=RuntimeClient(([],)),
+            worker_factory=lambda: worker,
+            controller=FakeRuntimeController(),
+            scheduler_factory=scheduler_factory,
+            route_manager=route,
+            throughput_tracker=FakeTracker(),
+            process=process,
+            model="gpt-image-2",
+            monotonic=lambda: 0.0,
+            sleep=lambda seconds: None,
+        )
+        return schedulers[0]
+
     def test_invalid_claim_is_failed_without_throughput_success(self):
         tracker = FakeTracker()
         scheduler = FakeScheduler(interrupt_after=1)
@@ -434,45 +482,84 @@ class RunTests(unittest.TestCase):
             tracker.successes[0][1]["node"],
         )
 
-    def test_runner_sends_image_failure_to_route_manager(self):
-        route = FakeRouteManager()
-
-        class FailureScheduler(FakeScheduler):
-            def __init__(self, process):
-                super().__init__()
-                self.process = process
-
-            def tick(self):
-                self.ticks += 1
-                if self.ticks == 1:
-                    try:
-                        self.process(
-                            object(),
-                            {"id": "step-1"},
-                            "gpt-image-2",
-                        )
-                    except RuntimeError:
-                        return
-                raise KeyboardInterrupt
-
-        run(
-            client=RuntimeClient(([],)),
-            worker_factory=lambda: object(),
-            controller=FakeRuntimeController(),
-            scheduler_factory=lambda **kwargs: FailureScheduler(
-                kwargs["process"]
+    def test_runner_sends_only_generate_and_edit_transport_errors_to_route(self):
+        operations = (
+            (
+                "generate",
+                lambda worker: worker.generate(
+                    "prompt", "gpt-image-2", "square"
+                ),
             ),
-            route_manager=route,
-            throughput_tracker=FakeTracker(),
-            process=lambda worker, step, model: (_ for _ in ()).throw(
-                RuntimeError("unexpected EOF")
+            (
+                "edit",
+                lambda worker: worker.edit_images(
+                    [b"\x89PNG\r\n\x1a\nreference"],
+                    "prompt",
+                    "gpt-image-2",
+                ),
             ),
-            model="gpt-image-2",
-            monotonic=lambda: 0.0,
-            sleep=lambda seconds: None,
         )
+        for name, operation in operations:
+            with self.subTest(name=name):
+                original = RuntimeError("unexpected EOF")
+                worker = BridgeClient(
+                    "https://worker.example",
+                    "bridge-secret",
+                    "api-secret",
+                    RaisingTransport(original),
+                )
+                route = FakeRouteManager()
+                scheduler = self._run_failing_scheduled_process(
+                    worker,
+                    lambda worker, step, model: operation(worker),
+                    route,
+                )
 
-        self.assertEqual(["unexpected EOF"], route.failures)
+                self.assertIs(scheduler.caught, original)
+                self.assertEqual([original], route.failure_objects)
+                self.assertIs(worker._last_image_api_error, original)
+
+    def test_non_image_failures_never_reach_route_manager(self):
+        for operation in (
+            "custom",
+            "asset",
+            "claim",
+            "complete",
+            "fail",
+            "heartbeat",
+        ):
+            with self.subTest(operation=operation):
+                original = RuntimeError("unexpected EOF")
+                worker = BridgeClient(
+                    "https://worker.example",
+                    "bridge-secret",
+                    "api-secret",
+                    RaisingTransport(original),
+                )
+                route = FakeRouteManager()
+
+                def process(worker, _step, _model):
+                    if operation == "custom":
+                        raise original
+                    if operation == "asset":
+                        return worker.download_asset("asset.png")
+                    if operation == "claim":
+                        return worker.claim()
+                    if operation == "complete":
+                        return worker.complete("step-1", b"png")
+                    if operation == "fail":
+                        return worker.fail("step-1", "failed")
+                    return worker.heartbeat(["gpt-image-2"])
+
+                scheduler = self._run_failing_scheduled_process(
+                    worker,
+                    process,
+                    route,
+                )
+
+                self.assertIs(scheduler.caught, original)
+                self.assertEqual([], route.failure_objects)
+                self.assertIsNone(worker._last_image_api_error)
 
     def test_blocked_route_stops_new_claims_before_scheduler_tick(self):
         route = FakeRouteManager()
@@ -501,6 +588,46 @@ class RunTests(unittest.TestCase):
         )
 
         self.assertTrue(scheduler.stopped_before_tick)
+
+    def test_blocked_recovering_route_pauses_without_stopping_claims(self):
+        route = FakeRouteManager()
+        route.blocked = True
+        route.recovering = True
+
+        class RecoveryScheduler(FakeScheduler):
+            def __init__(self):
+                super().__init__()
+                self.stop_calls_before_tick = None
+
+            def tick(self):
+                self.stop_calls_before_tick = self.stop_calls
+                self.ticks += 1
+                raise KeyboardInterrupt
+
+        scheduler = RecoveryScheduler()
+        paused_states = []
+
+        def finish_recovery(_seconds):
+            paused_states.append((scheduler.stop_calls, scheduler.ticks))
+            route.blocked = False
+            route.recovering = False
+
+        run(
+            client=RuntimeClient(([],)),
+            worker_factory=lambda: object(),
+            controller=FakeRuntimeController(),
+            scheduler_factory=lambda **kwargs: scheduler,
+            route_manager=route,
+            throughput_tracker=FakeTracker(),
+            model="gpt-image-2",
+            monotonic=lambda: 0.0,
+            sleep=finish_recovery,
+        )
+
+        self.assertEqual([(0, 0)], paused_states)
+        self.assertEqual(0, scheduler.stop_calls_before_tick)
+        self.assertEqual(1, scheduler.ticks)
+        self.assertEqual(1, scheduler.stop_calls)
 
     def test_recovering_route_pauses_ticks_then_resumes_after_probe(self):
         probe_entered = threading.Event()

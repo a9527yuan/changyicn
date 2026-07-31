@@ -1,4 +1,5 @@
 import base64
+from dataclasses import fields
 import json
 import unittest
 from unittest.mock import patch
@@ -54,6 +55,7 @@ class BridgeClientTests(unittest.TestCase):
 
         self.assertEqual(events, [])
         self.assertEqual(transport.calls, [])
+        self.assertIsNone(client._last_image_api_error)
 
     def test_edit_local_validation_failures_are_not_observed_or_transported(self):
         cases = (
@@ -79,6 +81,7 @@ class BridgeClientTests(unittest.TestCase):
 
                 self.assertEqual(events, [])
                 self.assertEqual(transport.calls, [])
+                self.assertIsNone(client._last_image_api_error)
 
     @patch("bridge.client._multipart", side_effect=ValueError("cannot encode"))
     def test_edit_multipart_failure_is_not_observed_or_transported(self, _multipart):
@@ -97,6 +100,7 @@ class BridgeClientTests(unittest.TestCase):
 
         self.assertEqual(events, [])
         self.assertEqual(transport.calls, [])
+        self.assertIsNone(client._last_image_api_error)
 
     @patch("bridge.client.time.monotonic", side_effect=[10.0, 12.5])
     def test_generate_observer_receives_allowlisted_success_event(self, _clock):
@@ -144,6 +148,7 @@ class BridgeClientTests(unittest.TestCase):
             client.generate("private prompt", "gpt-image-2", "square")
 
         self.assertIs(caught.exception, original)
+        self.assertIs(client._last_image_api_error, original)
         self.assertEqual(
             events,
             [
@@ -206,6 +211,7 @@ class BridgeClientTests(unittest.TestCase):
             client.edit_images([PNG + b"reference"], "prompt", "gpt-image-2")
 
         self.assertIs(caught.exception, original)
+        self.assertIs(client._last_image_api_error, original)
         self.assertEqual(
             events,
             [
@@ -217,6 +223,47 @@ class BridgeClientTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_successful_image_call_clears_prior_image_api_error(self):
+        original = RuntimeError("unexpected EOF")
+        payload = base64.b64encode(PNG + b"generated").decode()
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            FakeTransport(
+                [
+                    original,
+                    (
+                        200,
+                        json.dumps(
+                            {"data": [{"b64_json": payload}]}
+                        ).encode(),
+                        {},
+                    ),
+                ]
+            ),
+        )
+        with self.assertRaises(RuntimeError):
+            client.generate("prompt", "gpt-image-2", "square")
+        self.assertIs(client._last_image_api_error, original)
+
+        client.generate("prompt", "gpt-image-2", "square")
+
+        self.assertIsNone(client._last_image_api_error)
+
+    def test_image_result_validation_failure_keeps_original_action_error(self):
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            FakeTransport([(200, b"not-json", {})]),
+        )
+
+        with self.assertRaises(ImageResultError) as caught:
+            client.generate("prompt", "gpt-image-2", "square")
+
+        self.assertIs(client._last_image_api_error, caught.exception)
 
     def test_observer_failure_does_not_replace_successful_result(self):
         payload = base64.b64encode(PNG + b"generated").decode()
@@ -349,6 +396,14 @@ class BridgeClientTests(unittest.TestCase):
         self.assertNotIn("uniquely_named_private_observer", repr(client))
         self.assertNotIn("image_node_provider", repr(client))
         self.assertNotIn("uniquely_named_private_provider", repr(client))
+        error_field = next(
+            item
+            for item in fields(BridgeClient)
+            if item.name == "_last_image_api_error"
+        )
+        self.assertFalse(error_field.init)
+        self.assertFalse(error_field.repr)
+        self.assertNotIn("_last_image_api_error", repr(client))
 
     @patch('bridge.client.urllib.request.urlopen', return_value=FakeUrlResponse())
     def test_url_transport_identifies_bridge_to_cloudflare(self, open_url):

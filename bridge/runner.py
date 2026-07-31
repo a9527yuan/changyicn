@@ -256,12 +256,16 @@ def run(
         )
         if isinstance(worker, BridgeClient):
             worker.last_image_node = None
+            worker._last_image_api_error = None
         try:
             process_result = _process_with_heartbeat(
                 worker, step, selected_model, process
             )
         except BaseException as exc:
-            if route_manager is not None:
+            if (
+                route_manager is not None
+                and getattr(worker, "_last_image_api_error", None) is exc
+            ):
                 try:
                     route_manager.record_failure(exc)
                 except Exception:
@@ -337,11 +341,11 @@ def run(
                 next_heartbeat = now + 10
             try:
                 if route_manager is not None:
-                    if route_manager.blocked:
-                        scheduler.stop_claiming()
                     if route_manager.recovering:
                         sleep(1)
                         continue
+                    if route_manager.blocked:
+                        scheduler.stop_claiming()
                 scheduler.tick()
             except Exception as exc:
                 controller.record_failure(exc)
