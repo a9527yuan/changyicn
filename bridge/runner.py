@@ -300,7 +300,7 @@ def run(
         )
         return process_result
 
-    scheduler = scheduler_factory(
+    scheduler_options = dict(
         coordinator=client,
         worker_factory=worker_factory,
         controller=controller,
@@ -309,6 +309,14 @@ def run(
         sleep=sleep,
         on_failure=record_non_model_auth,
     )
+    claim_gate = (
+        getattr(route_manager, "claim_guard", None)
+        if route_manager is not None
+        else None
+    )
+    if callable(claim_gate):
+        scheduler_options["claim_gate"] = claim_gate
+    scheduler = scheduler_factory(**scheduler_options)
     print("Changyi local image bridge started; waiting for confirmed tasks...")
     next_heartbeat = 0.0
     cached_models = []

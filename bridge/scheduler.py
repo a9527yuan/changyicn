@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from dataclasses import dataclass
 import queue
 import threading
@@ -22,6 +23,7 @@ class BridgeScheduler:
         sleep=time.sleep,
         thread_factory=threading.Thread,
         on_failure=None,
+        claim_gate=None,
     ):
         self.coordinator = coordinator
         self.worker_factory = worker_factory
@@ -31,6 +33,7 @@ class BridgeScheduler:
         self.sleep = sleep
         self.thread_factory = thread_factory
         self.on_failure = on_failure if on_failure is not None else (lambda error: None)
+        self.claim_gate = claim_gate or (lambda: nullcontext(True))
         self._outcomes = queue.SimpleQueue()
         self._in_flight = {}
         self._claiming = True
@@ -42,7 +45,10 @@ class BridgeScheduler:
     def tick(self):
         self._drain_outcomes()
         while self._claiming and self.active_workers < self.controller.capacity:
-            step = self.coordinator.claim()
+            with self.claim_gate() as claim_allowed:
+                if not claim_allowed:
+                    break
+                step = self.coordinator.claim()
             if step is None:
                 break
             step_id = self._step_id(step)

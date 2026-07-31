@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import unittest
 import uuid
 
@@ -276,6 +277,157 @@ $env:CHANGYI_PYTHON = $expected
                 holder.kill()
             holder.communicate(timeout=10)
 
+    def test_environment_scope_is_visible_to_child_and_restores_present_or_absent_values(self):
+        python = powershell_json(sys.executable)
+        child_code = powershell_json(
+            """
+import os
+import sys
+
+expected = {
+    'MIHOMO_CONTROLLER_URL': 'http://synthetic-controller:9090',
+    'MIHOMO_CONTROLLER_SECRET': 'synthetic-child-secret',
+    'CHANGYI_IMAGE_ROUTE_FAILOVER': 'true',
+    'CHANGYI_BRIDGE_MAX_WORKERS': '2',
+    'CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS': sys.argv[1],
+    'CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY': 'false',
+    'CLI_PROXY_IMAGE_MODEL': 'gpt-image-2',
+}
+sys.exit(0 if all(os.environ.get(key) == value for key, value in expected.items()) else 19)
+""".strip()
+        )
+        result = self.run_json(
+            f"""
+$names = @(
+    "MIHOMO_CONTROLLER_URL",
+    "MIHOMO_CONTROLLER_SECRET",
+    "CHANGYI_IMAGE_ROUTE_FAILOVER",
+    "CHANGYI_BRIDGE_MAX_WORKERS",
+    "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS",
+    "CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY",
+    "CLI_PROXY_IMAGE_MODEL"
+)
+$python = [string]({python})
+$childCode = [string]({child_code})
+
+$presentValues = @{{}}
+foreach ($name in $names) {{
+    $presentValues[$name] = "original-$name"
+    Set-Item -LiteralPath "Env:$name" -Value $presentValues[$name]
+}}
+Invoke-BridgeEnvironmentScope `
+    -ControllerUrl "http://synthetic-controller:9090" `
+    -Secret "synthetic-child-secret" `
+    -Operation {{
+        & $python "-c" $childCode $presentValues[
+            "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS"
+        ]
+        if ($LASTEXITCODE -ne 0) {{
+            throw "Child did not inherit scoped bridge environment."
+        }}
+    }}
+$presentRestored = @(
+    $names | ForEach-Object {{
+        (Get-Item -LiteralPath "Env:$_").Value -ceq $presentValues[$_]
+    }}
+) -notcontains $false
+
+foreach ($name in $names) {{
+    Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+}}
+Invoke-BridgeEnvironmentScope `
+    -ControllerUrl "http://synthetic-controller:9090" `
+    -Secret "synthetic-child-secret" `
+    -Operation {{
+        & $python "-c" $childCode "1800"
+        if ($LASTEXITCODE -ne 0) {{
+            throw "Child did not inherit scoped bridge environment."
+        }}
+    }}
+$absentRestored = @(
+    $names | ForEach-Object {{
+        -not (Test-Path -LiteralPath "Env:$_")
+    }}
+) -notcontains $false
+
+[pscustomobject]@{{
+    childSawScopedValues = $true
+    presentRestored = $presentRestored
+    absentRestored = $absentRestored
+}} | ConvertTo-Json -Compress
+"""
+        )
+
+        self.assertEqual(
+            {
+                "childSawScopedValues": True,
+                "presentRestored": True,
+                "absentRestored": True,
+            },
+            result,
+        )
+
+    def test_environment_exception_restores_values_and_restore_failure_releases_mutex(self):
+        mutex_name = f"Global\\ChangyiImageBridgeTest-{uuid.uuid4()}"
+        result = self.run_json(
+            f"""
+$env:MIHOMO_CONTROLLER_URL = "original-controller"
+Remove-Item -LiteralPath "Env:MIHOMO_CONTROLLER_SECRET" `
+    -ErrorAction SilentlyContinue
+$operationMessage = ""
+try {{
+    Invoke-BridgeEnvironmentScope `
+        -ControllerUrl "http://synthetic-controller:9090" `
+        -Secret "synthetic-child-secret" `
+        -Operation {{ throw "synthetic operation failure" }}
+}} catch {{
+    $operationMessage = $_.Exception.Message
+}}
+$operationRestored = (
+    $env:MIHOMO_CONTROLLER_URL -ceq "original-controller" -and
+    -not (Test-Path -LiteralPath "Env:MIHOMO_CONTROLLER_SECRET")
+)
+
+function Restore-BridgeEnvironment {{
+    throw "synthetic restore failure"
+}}
+$restoreMessage = ""
+try {{
+    Invoke-BridgeMutexScope -Name "{mutex_name}" -Operation {{
+        Invoke-BridgeEnvironmentScope `
+            -ControllerUrl "http://synthetic-controller:9090" `
+            -Secret "synthetic-child-secret" `
+            -Operation {{ }}
+    }}
+}} catch {{
+    $restoreMessage = $_.Exception.Message
+}}
+$reacquired = $null
+try {{
+    $reacquired = Enter-BridgeMutex -Name "{mutex_name}"
+    $mutexReleased = $true
+}} catch {{
+    $mutexReleased = $false
+}} finally {{
+    if ($null -ne $reacquired) {{
+        Exit-BridgeMutex -Mutex $reacquired
+    }}
+}}
+
+[pscustomobject]@{{
+    operationMessage = $operationMessage
+    operationRestored = $operationRestored
+    restoreMessage = $restoreMessage
+    mutexReleased = $mutexReleased
+}} | ConvertTo-Json -Compress
+"""
+        )
+
+        self.assertIn("synthetic operation failure", result["operationMessage"])
+        self.assertTrue(result["operationRestored"])
+        self.assertIn("synthetic restore failure", result["restoreMessage"])
+        self.assertTrue(result["mutexReleased"])
+
     def test_source_contracts_preserve_security_portability_and_launch(self):
         self.assertIn(ENTRYPOINT_MARKER, self.source)
         entrypoint = self.source.split(ENTRYPOINT_MARKER, 1)[1]
@@ -308,12 +460,53 @@ $env:CHANGYI_PYTHON = $expected
                     r"(?i)(MIHOMO_CONTROLLER_SECRET|\$[A-Za-z0-9_]*secret)",
                 )
 
-        acquire = entrypoint.index("$bridgeMutex = Enter-BridgeMutex")
-        outer_try = entrypoint.index("try", acquire)
-        runner = entrypoint.index("& $python -u -m bridge.runner", outer_try)
-        outer_finally = entrypoint.index("finally", runner)
-        release = entrypoint.index("Exit-BridgeMutex", outer_finally)
-        self.assertTrue(acquire < outer_try < runner < outer_finally < release)
+        environment_scope = self.functions.index(
+            "function Invoke-BridgeEnvironmentScope"
+        )
+        snapshot = self.functions.index(
+            "$environmentSnapshot = @(Save-BridgeEnvironment)",
+            environment_scope,
+        )
+        environment_try = self.functions.index("try", snapshot)
+        operation = self.functions.index("& $Operation", environment_try)
+        environment_finally = self.functions.index("finally", operation)
+        restore = self.functions.index(
+            "Restore-BridgeEnvironment", environment_finally
+        )
+        self.assertTrue(
+            environment_scope
+            < snapshot
+            < environment_try
+            < operation
+            < environment_finally
+            < restore
+        )
+
+        mutex_scope = self.functions.index("function Invoke-BridgeMutexScope")
+        acquire = self.functions.index(
+            "$bridgeMutex = Enter-BridgeMutex", mutex_scope
+        )
+        mutex_try = self.functions.index("try", acquire)
+        locked_operation = self.functions.index("& $Operation", mutex_try)
+        mutex_finally = self.functions.index("finally", locked_operation)
+        release = self.functions.index("Exit-BridgeMutex", mutex_finally)
+        self.assertTrue(
+            mutex_scope
+            < acquire
+            < mutex_try
+            < locked_operation
+            < mutex_finally
+            < release
+        )
+
+        locked_entrypoint = entrypoint.index("Invoke-BridgeMutexScope")
+        scoped_environment = entrypoint.index(
+            "Invoke-BridgeEnvironmentScope", locked_entrypoint
+        )
+        runner = entrypoint.index(
+            "& $python -u -m bridge.runner", scoped_environment
+        )
+        self.assertTrue(locked_entrypoint < scoped_environment < runner)
         for setting in (
             '$env:CHANGYI_BRIDGE_MAX_WORKERS = "2"',
             '$env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS = "1800"',

@@ -223,11 +223,103 @@ function Exit-BridgeMutex {
     }
 }
 
+function Save-BridgeEnvironment {
+    $names = @(
+        "MIHOMO_CONTROLLER_URL",
+        "MIHOMO_CONTROLLER_SECRET",
+        "CHANGYI_IMAGE_ROUTE_FAILOVER",
+        "CHANGYI_BRIDGE_MAX_WORKERS",
+        "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS",
+        "CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY",
+        "CLI_PROXY_IMAGE_MODEL"
+    )
+
+    foreach ($name in $names) {
+        $item = Get-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        [pscustomobject]@{
+            Name = $name
+            Exists = $null -ne $item
+            Value = if ($null -ne $item) { $item.Value } else { $null }
+        }
+    }
+}
+
+function Restore-BridgeEnvironment {
+    param(
+        [Parameter(Mandatory = $true)]
+        [object[]]$Snapshot
+    )
+
+    foreach ($item in $Snapshot) {
+        if ($item.Exists) {
+            Set-Item -LiteralPath "Env:$($item.Name)" -Value $item.Value
+        }
+        else {
+            Remove-Item `
+                -LiteralPath "Env:$($item.Name)" `
+                -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Invoke-BridgeEnvironmentScope {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ControllerUrl,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Secret,
+
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$Operation
+    )
+
+    $environmentSnapshot = @(Save-BridgeEnvironment)
+    try {
+        $env:MIHOMO_CONTROLLER_URL = $ControllerUrl
+        $env:MIHOMO_CONTROLLER_SECRET = $Secret
+        $env:CHANGYI_IMAGE_ROUTE_FAILOVER = "true"
+
+        $env:CHANGYI_BRIDGE_MAX_WORKERS = "2"
+        if (
+            [string]::IsNullOrWhiteSpace(
+                $env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS
+            )
+        ) {
+            $env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS = "1800"
+        }
+        $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "false"
+        $env:CLI_PROXY_IMAGE_MODEL = "gpt-image-2"
+
+        & $Operation
+    }
+    finally {
+        Restore-BridgeEnvironment -Snapshot $environmentSnapshot
+    }
+}
+
+function Invoke-BridgeMutexScope {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$Operation
+    )
+
+    $bridgeMutex = Enter-BridgeMutex -Name $Name
+    try {
+        & $Operation
+    }
+    finally {
+        Exit-BridgeMutex -Mutex $bridgeMutex
+    }
+}
+
 # STARTUP ENTRYPOINT
 $ErrorActionPreference = "Stop"
 
-$bridgeMutex = Enter-BridgeMutex -Name "Global\ChangyiImageBridge"
-try {
+Invoke-BridgeMutexScope -Name "Global\ChangyiImageBridge" -Operation {
     $project = [IO.Path]::GetFullPath(
         (Join-Path -Path $PSScriptRoot -ChildPath "..")
     )
@@ -251,24 +343,11 @@ try {
             Get-Content -Raw -LiteralPath $Path
         }
 
-    $env:MIHOMO_CONTROLLER_URL = $mihomoRuntime.ControllerUrl
-    $env:MIHOMO_CONTROLLER_SECRET = $mihomoRuntime.Secret
-    $env:CHANGYI_IMAGE_ROUTE_FAILOVER = "true"
-
-    $env:CHANGYI_BRIDGE_MAX_WORKERS = "2"
-    if (
-        [string]::IsNullOrWhiteSpace(
-            $env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS
-        )
-    ) {
-        $env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS = "1800"
+    Invoke-BridgeEnvironmentScope `
+        -ControllerUrl $mihomoRuntime.ControllerUrl `
+        -Secret $mihomoRuntime.Secret `
+        -Operation {
+            Set-Location -LiteralPath $project
+            & $python -u -m bridge.runner
+        }
     }
-    $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "false"
-    $env:CLI_PROXY_IMAGE_MODEL = "gpt-image-2"
-
-    Set-Location -LiteralPath $project
-    & $python -u -m bridge.runner
-}
-finally {
-    Exit-BridgeMutex -Mutex $bridgeMutex
-}

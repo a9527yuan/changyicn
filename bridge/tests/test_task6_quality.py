@@ -1,4 +1,5 @@
 import base64
+from contextlib import contextmanager
 import email
 import email.policy
 import http.client
@@ -213,6 +214,10 @@ class FakeRouteManager:
         self.failures.append(str(error))
         self.failure_objects.append(error)
         return True
+
+    @contextmanager
+    def claim_guard(self):
+        yield not self.recovering and not self.blocked
 
 
 class FakeTracker:
@@ -809,6 +814,7 @@ class RunTests(unittest.TestCase):
         self.assertTrue(callable(worker.image_observer))
         self.assertTrue(callable(worker.image_node_provider))
         self.assertEqual("Hong Kong 04", worker.image_node_provider())
+        self.assertIs(scheduler_args["claim_gate"].__self__, route)
 
     def test_failover_probe_client_has_no_observer_or_node_provider(self):
         created = []

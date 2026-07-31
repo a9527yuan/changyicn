@@ -4,6 +4,7 @@ import time
 import unittest
 
 from bridge.concurrency import AdaptiveConcurrencyController
+from bridge.proxy_route import ImageRouteFailover, RouteSnapshot
 from bridge.scheduler import BridgeScheduler
 
 
@@ -75,6 +76,257 @@ class BridgeSchedulerTests(unittest.TestCase):
             sleep=lambda seconds: time.sleep(min(seconds, 0.005)),
         )
         return scheduler, coordinator, controller
+
+    def test_recovery_winning_claim_gate_blocks_claim_then_reopens_after_success(self):
+        probe_entered = threading.Event()
+        release_probe = threading.Event()
+        claim_gate_entered = threading.Event()
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+
+        class RouteController:
+            def snapshot(self):
+                return RouteSnapshot(
+                    "AI",
+                    "original",
+                    ("original", "candidate"),
+                )
+
+            def delay(self, node):
+                return 1
+
+            def select(self, group, node):
+                pass
+
+        def probe(_node):
+            probe_entered.set()
+            if not release_probe.wait(timeout=2):
+                raise AssertionError("test did not release recovery")
+            return True
+
+        route = ImageRouteFailover(RouteController(), probe, now=lambda: 1000)
+        self.assertFalse(route.record_failure(RuntimeError("unexpected EOF")))
+        coordinator = FakeCoordinator([step("one")])
+        controller = FakeController(capacity=1)
+
+        def claim_gate():
+            claim_gate_entered.set()
+            return route.claim_guard()
+
+        def process(_client, _step, _model):
+            worker_started.set()
+            release_worker.wait(timeout=2)
+
+        scheduler = BridgeScheduler(
+            coordinator=coordinator,
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=process,
+            claim_gate=claim_gate,
+        )
+        recovery_result = []
+        recovery = threading.Thread(
+            target=lambda: recovery_result.append(
+                route.record_failure(RuntimeError("unexpected EOF"))
+            )
+        )
+        tick_done = threading.Event()
+        tick_errors = []
+
+        def tick():
+            try:
+                scheduler.tick()
+            except BaseException as exc:
+                tick_errors.append(exc)
+            finally:
+                tick_done.set()
+
+        recovery.start()
+        self.assertTrue(probe_entered.wait(timeout=2))
+        ticker = threading.Thread(target=tick)
+        ticker.start()
+        try:
+            self.assertTrue(claim_gate_entered.wait(timeout=2))
+            self.assertEqual(0, coordinator.claim_calls)
+            self.assertFalse(tick_done.is_set())
+
+            release_probe.set()
+            recovery.join(timeout=2)
+            self.assertTrue(worker_started.wait(timeout=2))
+            ticker.join(timeout=2)
+
+            self.assertFalse(recovery.is_alive())
+            self.assertFalse(ticker.is_alive())
+            self.assertEqual([], tick_errors)
+            self.assertEqual([True], recovery_result)
+            self.assertEqual(1, coordinator.claim_calls)
+        finally:
+            release_probe.set()
+            release_worker.set()
+            recovery.join(timeout=2)
+            ticker.join(timeout=2)
+            scheduler.close(0.2)
+
+    def test_claim_winning_gate_finishes_before_recovery_and_blocks_next_claim(self):
+        claim_entered = threading.Event()
+        release_claim = threading.Event()
+        claim_returned = threading.Event()
+        recovery_started = threading.Event()
+        probe_entered = threading.Event()
+        release_probe = threading.Event()
+        next_gate_entered = threading.Event()
+        release_workers = threading.Event()
+        started_steps = queue.Queue()
+
+        class BlockingFirstCoordinator(FakeCoordinator):
+            def claim(self):
+                self.claim_calls += 1
+                if self.claim_calls == 1:
+                    claim_entered.set()
+                    if not release_claim.wait(timeout=2):
+                        raise AssertionError("test did not release claim")
+                    claim_returned.set()
+                try:
+                    return self.steps.get_nowait()
+                except queue.Empty:
+                    return None
+
+        class RouteController:
+            def snapshot(self):
+                return RouteSnapshot(
+                    "AI",
+                    "original",
+                    ("original", "candidate"),
+                )
+
+            def delay(self, node):
+                return 1
+
+            def select(self, group, node):
+                pass
+
+        probe_saw_finished_claim = []
+
+        def probe(_node):
+            probe_saw_finished_claim.append(claim_returned.is_set())
+            probe_entered.set()
+            if not release_probe.wait(timeout=2):
+                raise AssertionError("test did not release recovery")
+            return True
+
+        route = ImageRouteFailover(RouteController(), probe, now=lambda: 1000)
+        self.assertFalse(route.record_failure(RuntimeError("unexpected EOF")))
+        coordinator = BlockingFirstCoordinator([step("one"), step("two")])
+        controller = FakeController(capacity=1)
+        gate_calls = 0
+        gate_calls_lock = threading.Lock()
+
+        def claim_gate():
+            nonlocal gate_calls
+            with gate_calls_lock:
+                gate_calls += 1
+                if gate_calls == 2:
+                    next_gate_entered.set()
+            return route.claim_guard()
+
+        def process(_client, claimed_step, _model):
+            started_steps.put(claimed_step["id"])
+            release_workers.wait(timeout=2)
+
+        scheduler = BridgeScheduler(
+            coordinator=coordinator,
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=process,
+            claim_gate=claim_gate,
+        )
+        first_tick = threading.Thread(target=scheduler.tick)
+        recovery_result = []
+
+        def recover():
+            recovery_started.set()
+            recovery_result.append(
+                route.record_failure(RuntimeError("unexpected EOF"))
+            )
+
+        recovery = threading.Thread(target=recover)
+        second_tick = threading.Thread(target=scheduler.tick)
+
+        first_tick.start()
+        self.assertTrue(claim_entered.wait(timeout=2))
+        recovery.start()
+        self.assertTrue(recovery_started.wait(timeout=2))
+        release_claim.set()
+        self.assertTrue(claim_returned.wait(timeout=2))
+        self.assertTrue(probe_entered.wait(timeout=2))
+        first_tick.join(timeout=2)
+        self.assertEqual("one", started_steps.get(timeout=2))
+
+        controller.capacity = 2
+        second_tick.start()
+        try:
+            self.assertTrue(next_gate_entered.wait(timeout=2))
+            self.assertEqual(1, coordinator.claim_calls)
+            self.assertTrue(second_tick.is_alive())
+
+            release_probe.set()
+            recovery.join(timeout=2)
+            second_tick.join(timeout=2)
+            self.assertEqual("two", started_steps.get(timeout=2))
+
+            self.assertFalse(recovery.is_alive())
+            self.assertFalse(second_tick.is_alive())
+            self.assertEqual([True], probe_saw_finished_claim)
+            self.assertEqual([True], recovery_result)
+            self.assertEqual(2, coordinator.claim_calls)
+        finally:
+            release_claim.set()
+            release_probe.set()
+            release_workers.set()
+            first_tick.join(timeout=2)
+            recovery.join(timeout=2)
+            second_tick.join(timeout=2)
+            scheduler.close(0.2)
+
+    def test_failed_recovery_keeps_claim_gate_closed(self):
+        class RouteController:
+            def snapshot(self):
+                return RouteSnapshot(
+                    "AI",
+                    "original",
+                    ("original", "candidate"),
+                )
+
+            def delay(self, node):
+                return 1
+
+            def select(self, group, node):
+                pass
+
+        route = ImageRouteFailover(
+            RouteController(),
+            lambda _node: False,
+            now=lambda: 1000,
+        )
+        route.record_failure(RuntimeError("unexpected EOF"))
+        self.assertFalse(route.record_failure(RuntimeError("unexpected EOF")))
+        coordinator = FakeCoordinator([step("one")])
+        scheduler = BridgeScheduler(
+            coordinator=coordinator,
+            worker_factory=lambda: object(),
+            controller=FakeController(capacity=1),
+            model="model-a",
+            process=lambda _client, _step, _model: None,
+            claim_gate=route.claim_guard,
+        )
+
+        scheduler.tick()
+
+        self.assertTrue(route.blocked)
+        self.assertEqual(0, coordinator.claim_calls)
+        self.assertEqual(0, scheduler.active_workers)
 
     def test_dual_mode_starts_two_and_does_not_claim_third_while_both_active(self):
         release = threading.Event()

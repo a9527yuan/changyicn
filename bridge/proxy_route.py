@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import re
@@ -209,6 +210,11 @@ class ImageRouteFailover:
     @property
     def recovering(self):
         return self._recovering.is_set()
+
+    @contextmanager
+    def claim_guard(self):
+        with self._lock:
+            yield not self._recovering.is_set() and not self.blocked
 
     def record_failure(self, error):
         if not is_route_failure(error):
