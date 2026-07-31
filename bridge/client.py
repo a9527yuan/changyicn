@@ -99,7 +99,7 @@ def _multipart(fields,images):
 
 @dataclass(repr=False)
 class BridgeClient:
-    worker_url:str; bridge_key:str; api_key:str; transport:Transport=field(default_factory=UrlTransport); local_api:str='http://127.0.0.1:8317/v1'; result_url_validator:Callable[[str],None]=validate_public_https_url; trusted_result_hosts:tuple[str,...]=field(default_factory=lambda:tuple(x.strip().lower() for x in os.environ.get('CLI_PROXY_RESULT_HOSTS','').split(',') if x.strip())); local_api_timeout_seconds:int=1800
+    worker_url:str; bridge_key:str; api_key:str; transport:Transport=field(default_factory=UrlTransport); local_api:str='http://127.0.0.1:8317/v1'; result_url_validator:Callable[[str],None]=validate_public_https_url; trusted_result_hosts:tuple[str,...]=field(default_factory=lambda:tuple(x.strip().lower() for x in os.environ.get('CLI_PROXY_RESULT_HOSTS','').split(',') if x.strip())); local_api_timeout_seconds:int=1800; image_observer:Callable[[dict],None]|None=field(default=None,repr=False)
     def __repr__(self):return f'BridgeClient(worker_url={self.worker_url!r}, credentials=<hidden>)'
     def _local_request(self,method,url,headers,body):
         if isinstance(self.transport,UrlTransport):
@@ -168,12 +168,25 @@ class BridgeClient:
         body=json.dumps({'stepId':step_id,'claimToken':claim_token},separators=(',',':')).encode()
         status,_,_=self.transport.request('POST',f"{self.worker_url.rstrip('/')}/api/bridge/renew",{'X-Bridge-Key':self.bridge_key,'Content-Type':'application/json'},body)
         if status!=200:raise RuntimeError(f'lease renewal failed: HTTP {status}')
+    def _observed_image_call(self,endpoint,action):
+        started=time.monotonic();succeeded=False
+        try:
+            result=action();succeeded=True
+            return result
+        finally:
+            if self.image_observer is not None:
+                try:
+                    self.image_observer({'endpoint':endpoint,'startedAt':started,'completedAt':time.monotonic(),'succeeded':succeeded})
+                except Exception:
+                    pass
     def generate(self,prompt,model,ratio):
-        payload={'prompt':prompt,'model':model,'n':1,'response_format':'b64_json'}
-        if ratio!='auto': payload['size']=image_size(ratio,allow_source=False)
-        body=json.dumps(payload).encode(); status,raw,_=self._local_request('POST',f"{self.local_api.rstrip('/')}/images/generations",{'Authorization':f'Bearer {self.api_key}','Content-Type':'application/json'},body)
-        if status>=400:raise LocalApiError(status,f'local image API returned HTTP {status}')
-        return self._decode_image_result(raw)
+        def action():
+            payload={'prompt':prompt,'model':model,'n':1,'response_format':'b64_json'}
+            if ratio!='auto': payload['size']=image_size(ratio,allow_source=False)
+            body=json.dumps(payload).encode(); status,raw,_=self._local_request('POST',f"{self.local_api.rstrip('/')}/images/generations",{'Authorization':f'Bearer {self.api_key}','Content-Type':'application/json'},body)
+            if status>=400:raise LocalApiError(status,f'local image API returned HTTP {status}')
+            return self._decode_image_result(raw)
+        return self._observed_image_call('images/generations',action)
     def gemini_image(self,images,prompt,ratio='source'):
         from bridge.gemini_image import GEMINI_IMAGE_MODEL, build_request, decode_response
         if not isinstance(images,list) or len(images)>10:raise ImageResultError('Gemini image accepts 0 to 10 references')
@@ -192,15 +205,17 @@ class BridgeClient:
         if status>=400:raise LocalApiError(status,f'local Gemini API returned HTTP {status}')
         return decode_response(raw)
     def edit_images(self,images,prompt,model,ratio='source'):
-        if not isinstance(images,list) or not images:raise ImageResultError('reference edit requires 1 to 10 images')
-        if len(images)>10:raise ImageResultError('reference edit accepts at most 10 images')
-        if any(not isinstance(x,bytes) for x in images):raise ImageResultError('references must be bytes')
-        if sum(map(len,images))>MAX_REFERENCE_BYTES:raise ImageResultError('references exceed 60 MiB aggregate limit')
-        size='auto' if ratio in ('auto','source') else image_size(ratio,allow_source=False)
-        uploads=[('image[]',f'{i:02d}_reference.png',x) for i,x in enumerate(images,1)]; body,ctype=_multipart({'prompt':prompt,'model':model,'size':size,'response_format':'b64_json'},uploads)
-        status,raw,_=self._local_request('POST',f"{self.local_api.rstrip('/')}/images/edits",{'Authorization':f'Bearer {self.api_key}','Content-Type':ctype},body)
-        if status>=400:raise LocalApiError(status,f'local image API returned HTTP {status}')
-        return self._decode_image_result(raw)
+        def action():
+            if not isinstance(images,list) or not images:raise ImageResultError('reference edit requires 1 to 10 images')
+            if len(images)>10:raise ImageResultError('reference edit accepts at most 10 images')
+            if any(not isinstance(x,bytes) for x in images):raise ImageResultError('references must be bytes')
+            if sum(map(len,images))>MAX_REFERENCE_BYTES:raise ImageResultError('references exceed 60 MiB aggregate limit')
+            size='auto' if ratio in ('auto','source') else image_size(ratio,allow_source=False)
+            uploads=[('image[]',f'{i:02d}_reference.png',x) for i,x in enumerate(images,1)]; body,ctype=_multipart({'prompt':prompt,'model':model,'size':size,'response_format':'b64_json'},uploads)
+            status,raw,_=self._local_request('POST',f"{self.local_api.rstrip('/')}/images/edits",{'Authorization':f'Bearer {self.api_key}','Content-Type':ctype},body)
+            if status>=400:raise LocalApiError(status,f'local image API returned HTTP {status}')
+            return self._decode_image_result(raw)
+        return self._observed_image_call('images/edits',action)
     def edit(self,product,scene,prompt,model):return self.edit_images([product,scene],prompt,model,'source')
     def download_asset(self,key,max_bytes=MAX_REFERENCE_BYTES):
         encoded=urllib.parse.quote(key,safe='/')

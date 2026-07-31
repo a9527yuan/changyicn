@@ -38,6 +38,187 @@ class FakeTransport:
 
 
 class BridgeClientTests(unittest.TestCase):
+    @patch("bridge.client.time.monotonic", side_effect=[10.0, 12.5])
+    def test_generate_observer_receives_allowlisted_success_event(self, _clock):
+        payload = base64.b64encode(PNG + b"generated").decode()
+        transport = FakeTransport(
+            [(200, json.dumps({"data": [{"b64_json": payload}]}).encode(), {})]
+        )
+        events = []
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            transport,
+            image_observer=events.append,
+        )
+
+        result = client.generate("private prompt", "gpt-image-2", "square")
+
+        self.assertEqual(result, PNG + b"generated")
+        self.assertEqual(
+            events,
+            [
+                {
+                    "endpoint": "images/generations",
+                    "startedAt": 10.0,
+                    "completedAt": 12.5,
+                    "succeeded": True,
+                }
+            ],
+        )
+
+    @patch("bridge.client.time.monotonic", side_effect=[20.0, 21.0])
+    def test_generate_observer_runs_when_the_api_call_fails(self, _clock):
+        original = RuntimeError("generation transport failed")
+        events = []
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            FakeTransport([original]),
+            image_observer=events.append,
+        )
+
+        with self.assertRaises(RuntimeError) as caught:
+            client.generate("private prompt", "gpt-image-2", "square")
+
+        self.assertIs(caught.exception, original)
+        self.assertEqual(
+            events,
+            [
+                {
+                    "endpoint": "images/generations",
+                    "startedAt": 20.0,
+                    "completedAt": 21.0,
+                    "succeeded": False,
+                }
+            ],
+        )
+
+    @patch("bridge.client.time.monotonic", side_effect=[30.0, 34.0])
+    def test_edit_observer_receives_allowlisted_success_event(self, _clock):
+        payload = base64.b64encode(PNG + b"edited").decode()
+        transport = FakeTransport(
+            [(200, json.dumps({"data": [{"b64_json": payload}]}).encode(), {})]
+        )
+        events = []
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            transport,
+            image_observer=events.append,
+        )
+
+        result = client.edit_images(
+            [PNG + b"private reference"],
+            "private prompt",
+            "gpt-image-2",
+        )
+
+        self.assertEqual(result, PNG + b"edited")
+        self.assertEqual(
+            events,
+            [
+                {
+                    "endpoint": "images/edits",
+                    "startedAt": 30.0,
+                    "completedAt": 34.0,
+                    "succeeded": True,
+                }
+            ],
+        )
+
+    @patch("bridge.client.time.monotonic", side_effect=[40.0, 41.5])
+    def test_edit_observer_runs_when_the_api_call_fails(self, _clock):
+        original = RuntimeError("edit transport failed")
+        events = []
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            FakeTransport([original]),
+            image_observer=events.append,
+        )
+
+        with self.assertRaises(RuntimeError) as caught:
+            client.edit_images([PNG + b"reference"], "prompt", "gpt-image-2")
+
+        self.assertIs(caught.exception, original)
+        self.assertEqual(
+            events,
+            [
+                {
+                    "endpoint": "images/edits",
+                    "startedAt": 40.0,
+                    "completedAt": 41.5,
+                    "succeeded": False,
+                }
+            ],
+        )
+
+    def test_observer_failure_does_not_replace_successful_result(self):
+        payload = base64.b64encode(PNG + b"generated").decode()
+
+        def broken_observer(_event):
+            raise RuntimeError("observer failed")
+
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            FakeTransport(
+                [
+                    (
+                        200,
+                        json.dumps({"data": [{"b64_json": payload}]}).encode(),
+                        {},
+                    )
+                ]
+            ),
+            image_observer=broken_observer,
+        )
+
+        self.assertEqual(
+            client.generate("prompt", "gpt-image-2", "square"),
+            PNG + b"generated",
+        )
+
+    def test_observer_failure_does_not_replace_action_failure(self):
+        original = RuntimeError("generation transport failed")
+
+        def broken_observer(_event):
+            raise RuntimeError("observer failed")
+
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            FakeTransport([original]),
+            image_observer=broken_observer,
+        )
+
+        with self.assertRaises(RuntimeError) as caught:
+            client.generate("prompt", "gpt-image-2", "square")
+
+        self.assertIs(caught.exception, original)
+
+    def test_repr_does_not_include_image_observer(self):
+        def uniquely_named_private_observer(_event):
+            pass
+
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            FakeTransport([]),
+            image_observer=uniquely_named_private_observer,
+        )
+
+        self.assertNotIn("image_observer", repr(client))
+        self.assertNotIn("uniquely_named_private_observer", repr(client))
+
     @patch('bridge.client.urllib.request.urlopen', return_value=FakeUrlResponse())
     def test_url_transport_identifies_bridge_to_cloudflare(self, open_url):
         UrlTransport().request('POST', 'https://app.example.com/api/bridge/heartbeat', {}, b'{}')
