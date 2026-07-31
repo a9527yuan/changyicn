@@ -38,6 +38,66 @@ class FakeTransport:
 
 
 class BridgeClientTests(unittest.TestCase):
+    def test_generate_local_validation_failure_is_not_observed_or_transported(self):
+        transport = FakeTransport([])
+        events = []
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            transport,
+            image_observer=events.append,
+        )
+
+        with self.assertRaises(ValueError):
+            client.generate("prompt", "gpt-image-2", "invalid-ratio")
+
+        self.assertEqual(events, [])
+        self.assertEqual(transport.calls, [])
+
+    def test_edit_local_validation_failures_are_not_observed_or_transported(self):
+        cases = (
+            ("empty images", [], "source", ImageResultError),
+            ("too many images", [PNG] * 11, "source", ImageResultError),
+            ("invalid ratio", [PNG], "invalid-ratio", ValueError),
+        )
+
+        for name, images, ratio, error in cases:
+            with self.subTest(name=name):
+                transport = FakeTransport([])
+                events = []
+                client = BridgeClient(
+                    "https://worker.example",
+                    "bridge-secret",
+                    "api-secret",
+                    transport,
+                    image_observer=events.append,
+                )
+
+                with self.assertRaises(error):
+                    client.edit_images(images, "prompt", "gpt-image-2", ratio)
+
+                self.assertEqual(events, [])
+                self.assertEqual(transport.calls, [])
+
+    @patch("bridge.client._multipart", side_effect=ValueError("cannot encode"))
+    def test_edit_multipart_failure_is_not_observed_or_transported(self, _multipart):
+        transport = FakeTransport([])
+        events = []
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            transport,
+            image_observer=events.append,
+        )
+
+        with self.assertRaisesRegex(ValueError, "cannot encode"):
+            client.edit_images([PNG], "prompt", "gpt-image-2")
+
+        self.assertEqual(events, [])
+        self.assertEqual(transport.calls, [])
+
     @patch("bridge.client.time.monotonic", side_effect=[10.0, 12.5])
     def test_generate_observer_receives_allowlisted_success_event(self, _clock):
         payload = base64.b64encode(PNG + b"generated").decode()

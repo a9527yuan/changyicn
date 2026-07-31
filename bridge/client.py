@@ -180,10 +180,11 @@ class BridgeClient:
                 except Exception:
                     pass
     def generate(self,prompt,model,ratio):
+        payload={'prompt':prompt,'model':model,'n':1,'response_format':'b64_json'}
+        if ratio!='auto': payload['size']=image_size(ratio,allow_source=False)
+        body=json.dumps(payload).encode()
         def action():
-            payload={'prompt':prompt,'model':model,'n':1,'response_format':'b64_json'}
-            if ratio!='auto': payload['size']=image_size(ratio,allow_source=False)
-            body=json.dumps(payload).encode(); status,raw,_=self._local_request('POST',f"{self.local_api.rstrip('/')}/images/generations",{'Authorization':f'Bearer {self.api_key}','Content-Type':'application/json'},body)
+            status,raw,_=self._local_request('POST',f"{self.local_api.rstrip('/')}/images/generations",{'Authorization':f'Bearer {self.api_key}','Content-Type':'application/json'},body)
             if status>=400:raise LocalApiError(status,f'local image API returned HTTP {status}')
             return self._decode_image_result(raw)
         return self._observed_image_call('images/generations',action)
@@ -205,13 +206,13 @@ class BridgeClient:
         if status>=400:raise LocalApiError(status,f'local Gemini API returned HTTP {status}')
         return decode_response(raw)
     def edit_images(self,images,prompt,model,ratio='source'):
+        if not isinstance(images,list) or not images:raise ImageResultError('reference edit requires 1 to 10 images')
+        if len(images)>10:raise ImageResultError('reference edit accepts at most 10 images')
+        if any(not isinstance(x,bytes) for x in images):raise ImageResultError('references must be bytes')
+        if sum(map(len,images))>MAX_REFERENCE_BYTES:raise ImageResultError('references exceed 60 MiB aggregate limit')
+        size='auto' if ratio in ('auto','source') else image_size(ratio,allow_source=False)
+        uploads=[('image[]',f'{i:02d}_reference.png',x) for i,x in enumerate(images,1)]; body,ctype=_multipart({'prompt':prompt,'model':model,'size':size,'response_format':'b64_json'},uploads)
         def action():
-            if not isinstance(images,list) or not images:raise ImageResultError('reference edit requires 1 to 10 images')
-            if len(images)>10:raise ImageResultError('reference edit accepts at most 10 images')
-            if any(not isinstance(x,bytes) for x in images):raise ImageResultError('references must be bytes')
-            if sum(map(len,images))>MAX_REFERENCE_BYTES:raise ImageResultError('references exceed 60 MiB aggregate limit')
-            size='auto' if ratio in ('auto','source') else image_size(ratio,allow_source=False)
-            uploads=[('image[]',f'{i:02d}_reference.png',x) for i,x in enumerate(images,1)]; body,ctype=_multipart({'prompt':prompt,'model':model,'size':size,'response_format':'b64_json'},uploads)
             status,raw,_=self._local_request('POST',f"{self.local_api.rstrip('/')}/images/edits",{'Authorization':f'Bearer {self.api_key}','Content-Type':ctype},body)
             if status>=400:raise LocalApiError(status,f'local image API returned HTTP {status}')
             return self._decode_image_result(raw)

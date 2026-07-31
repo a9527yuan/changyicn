@@ -1,3 +1,4 @@
+import threading
 import unittest
 
 from bridge.throughput import ThroughputTracker
@@ -21,10 +22,46 @@ class ThroughputTrackerTests(unittest.TestCase):
         self.assertEqual(snapshot["averageCompletionIntervalSeconds"], 55)
         self.assertTrue(snapshot["targetMet"])
         self.assertEqual(snapshot["node"], "Hong Kong 04")
-        self.assertEqual(
-            [success["stepId"] for success in tracker._successes],
-            [f"step-{index}" for index in range(1, 11)],
-        )
+
+    def test_delayed_old_completion_cannot_displace_newer_concurrent_results(self):
+        tracker = ThroughputTracker(limit=3, target_seconds=60)
+        newer_records_written = threading.Barrier(4)
+
+        def record_newer(completed_at):
+            tracker.record_success(
+                f"step-{completed_at}",
+                node=f"node-{completed_at}",
+                started_at=completed_at - 10,
+                completed_at=completed_at,
+            )
+            newer_records_written.wait()
+
+        def record_delayed_old():
+            newer_records_written.wait()
+            tracker.record_success(
+                "step-50",
+                node="node-50",
+                started_at=40,
+                completed_at=50,
+            )
+
+        threads = [
+            threading.Thread(target=record_newer, args=(completed_at,))
+            for completed_at in (100, 200, 300)
+        ]
+        threads.append(threading.Thread(target=record_delayed_old))
+
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+
+        snapshot = tracker.snapshot()
+        self.assertEqual(snapshot["sampleSize"], 3)
+        self.assertEqual(snapshot["averageCompletionIntervalSeconds"], 100)
+        self.assertFalse(snapshot["targetMet"])
+        self.assertEqual(snapshot["node"], "node-300")
 
     def test_less_than_ten_successes_do_not_claim_target(self):
         tracker = ThroughputTracker(limit=10)
@@ -63,16 +100,27 @@ class ThroughputTrackerTests(unittest.TestCase):
 
         self.assertEqual(snapshot["lastApiDurationSeconds"], 0)
         self.assertEqual(
-            dict(tracker._api_calls[-1]),
+            set(snapshot),
             {
-                "endpoint": "images/edits",
-                "startedAt": 42,
-                "completedAt": 10,
-                "succeeded": False,
-                "node": "Hong Kong 04",
-                "durationSeconds": 0,
+                "sampleSize",
+                "targetMeasured",
+                "averageCompletionIntervalSeconds",
+                "targetMet",
+                "node",
+                "lastApiDurationSeconds",
             },
         )
+        serialized = repr(snapshot)
+        for sensitive_value in (
+            "private prompt",
+            "private key",
+            "private image",
+            "private header",
+            "private.example",
+            "private token",
+            "private-name.png",
+        ):
+            self.assertNotIn(sensitive_value, serialized)
 
 
 if __name__ == "__main__":

@@ -38,7 +38,16 @@ class ThroughputTracker:
             "durationSeconds": max(0, completed_at - started_at),
         }
         with self._lock:
-            self._successes.append(success)
+            ordered = sorted(
+                [*self._successes, success],
+                key=lambda item: (
+                    item["completedAt"],
+                    str(item["stepId"]),
+                ),
+            )
+            retained = ordered[-self.limit :] if self.limit else []
+            self._successes.clear()
+            self._successes.extend(retained)
         return self.snapshot()
 
     def snapshot(self):
@@ -48,9 +57,14 @@ class ThroughputTracker:
 
         interval = None
         if len(successes) >= 2:
-            interval = (
-                successes[-1]["completedAt"] - successes[0]["completedAt"]
-            ) / (len(successes) - 1)
+            interval = max(
+                0,
+                (
+                    successes[-1]["completedAt"]
+                    - successes[0]["completedAt"]
+                )
+                / (len(successes) - 1),
+            )
         measured = len(successes) == self.limit
         return {
             "sampleSize": len(successes),
