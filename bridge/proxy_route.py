@@ -194,11 +194,16 @@ class ImageRouteFailover:
         self.failure_window = failure_window
         self.cooldown = cooldown
         self.max_candidates = max_candidates
-        self.current_node = None
+        self.current_node = self.controller.snapshot().current
         self.blocked = False
         self._failures = deque()
         self._cooldowns = {}
         self._lock = threading.Lock()
+        self._recovering = threading.Event()
+
+    @property
+    def recovering(self):
+        return self._recovering.is_set()
 
     def record_failure(self, error):
         if not is_route_failure(error):
@@ -214,7 +219,11 @@ class ImageRouteFailover:
                 return False
 
             self._failures.clear()
-            return self._recover(now)
+            self._recovering.set()
+            try:
+                return self._recover(now)
+            finally:
+                self._recovering.clear()
 
     def _recover(self, now):
         snapshot = self.controller.snapshot()

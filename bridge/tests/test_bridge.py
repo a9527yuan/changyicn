@@ -264,9 +264,77 @@ class BridgeClientTests(unittest.TestCase):
 
         self.assertIs(caught.exception, original)
 
-    def test_repr_does_not_include_image_observer(self):
+    def test_image_event_uses_node_from_before_api_action(self):
+        payload = base64.b64encode(PNG + b"generated").decode()
+        node = ["Hong Kong 04"]
+
+        class SwitchingTransport(FakeTransport):
+            def request(self, method, url, headers=None, body=None):
+                node[0] = "United States 03"
+                return super().request(method, url, headers, body)
+
+        events = []
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            SwitchingTransport(
+                [
+                    (
+                        200,
+                        json.dumps(
+                            {"data": [{"b64_json": payload}]}
+                        ).encode(),
+                        {},
+                    )
+                ]
+            ),
+            image_observer=events.append,
+            image_node_provider=lambda: node[0],
+        )
+
+        client.generate("prompt", "gpt-image-2", "square")
+
+        self.assertEqual("Hong Kong 04", events[0]["node"])
+        self.assertEqual("United States 03", node[0])
+
+    def test_image_node_provider_failure_does_not_affect_api_action(self):
+        payload = base64.b64encode(PNG + b"generated").decode()
+        events = []
+
+        def broken_provider():
+            raise RuntimeError("provider failed")
+
+        client = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            FakeTransport(
+                [
+                    (
+                        200,
+                        json.dumps(
+                            {"data": [{"b64_json": payload}]}
+                        ).encode(),
+                        {},
+                    )
+                ]
+            ),
+            image_observer=events.append,
+            image_node_provider=broken_provider,
+        )
+
+        result = client.generate("prompt", "gpt-image-2", "square")
+
+        self.assertEqual(PNG + b"generated", result)
+        self.assertIsNone(events[0]["node"])
+
+    def test_repr_does_not_include_image_observer_or_node_provider(self):
         def uniquely_named_private_observer(_event):
             pass
+
+        def uniquely_named_private_provider():
+            return "private-node"
 
         client = BridgeClient(
             "https://worker.example",
@@ -274,10 +342,13 @@ class BridgeClientTests(unittest.TestCase):
             "api-secret",
             FakeTransport([]),
             image_observer=uniquely_named_private_observer,
+            image_node_provider=uniquely_named_private_provider,
         )
 
         self.assertNotIn("image_observer", repr(client))
         self.assertNotIn("uniquely_named_private_observer", repr(client))
+        self.assertNotIn("image_node_provider", repr(client))
+        self.assertNotIn("uniquely_named_private_provider", repr(client))
 
     @patch('bridge.client.urllib.request.urlopen', return_value=FakeUrlResponse())
     def test_url_transport_identifies_bridge_to_cloudflare(self, open_url):

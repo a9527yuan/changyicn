@@ -275,6 +275,80 @@ class FakeController:
 
 
 class ImageRouteFailoverTests(unittest.TestCase):
+    def test_initial_snapshot_sets_current_node_and_fails_fast(self):
+        controller = FakeController()
+
+        manager = ImageRouteFailover(
+            controller,
+            lambda node: True,
+            now=lambda: 1000,
+        )
+
+        self.assertEqual(controller.snapshot_value.current, manager.current_node)
+        self.assertEqual(1, controller.snapshot_calls)
+
+        class BrokenController:
+            def snapshot(self):
+                raise RuntimeError(
+                    "Mihomo controller request failed (ConnectionError)"
+                )
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"^Mihomo controller request failed \(ConnectionError\)$",
+        ):
+            ImageRouteFailover(BrokenController(), lambda node: True)
+
+    def test_recovering_is_nonblocking_during_probe_and_cleared_afterward(self):
+        probe_entered = threading.Event()
+        release_probe = threading.Event()
+        controller = FakeController(
+            candidates=("鏂板姞鍧?02", "棣欐腐 04"),
+            delays={"棣欐腐 04": 17},
+        )
+
+        def probe(_node):
+            probe_entered.set()
+            if not release_probe.wait(timeout=2):
+                raise AssertionError("test did not release probe")
+            return True
+
+        manager = ImageRouteFailover(
+            controller,
+            probe,
+            now=lambda: 1000,
+        )
+        self.assertFalse(manager.record_failure(RuntimeError("unexpected EOF")))
+        recovery = threading.Thread(
+            target=lambda: manager.record_failure(
+                RuntimeError("unexpected EOF")
+            )
+        )
+        recovery.start()
+        try:
+            self.assertTrue(probe_entered.wait(timeout=2))
+            observed = []
+            read_completed = threading.Event()
+
+            def read_recovering():
+                observed.append(manager.recovering)
+                read_completed.set()
+
+            reader = threading.Thread(target=read_recovering)
+            reader.start()
+            self.assertTrue(
+                read_completed.wait(timeout=0.2),
+                "recovering read waited for the recovery lock",
+            )
+            reader.join(timeout=2)
+            self.assertEqual([True], observed)
+        finally:
+            release_probe.set()
+            recovery.join(timeout=2)
+
+        self.assertFalse(recovery.is_alive())
+        self.assertFalse(manager.recovering)
+
     def test_two_eof_failures_try_low_delay_first_then_keep_probe_success(self):
         controller = FakeController()
         probes = {"香港 04": False, "美国 03": True}
@@ -291,7 +365,7 @@ class ImageRouteFailoverTests(unittest.TestCase):
         )
 
         self.assertFalse(manager.record_failure(RuntimeError("unexpected EOF")))
-        self.assertEqual(0, controller.snapshot_calls)
+        self.assertEqual(1, controller.snapshot_calls)
         self.assertTrue(manager.record_failure(RuntimeError("unexpected EOF")))
 
         self.assertEqual(["香港 04", "美国 03"], probe_calls)
@@ -334,7 +408,7 @@ class ImageRouteFailoverTests(unittest.TestCase):
             manager.record_failure(error)
 
         self.assertEqual([], controller.selected)
-        self.assertEqual(0, controller.snapshot_calls)
+        self.assertEqual(1, controller.snapshot_calls)
 
     def test_all_failed_candidates_restore_original_and_cool_down(self):
         controller = FakeController()
@@ -490,7 +564,7 @@ class ImageRouteFailoverTests(unittest.TestCase):
 
         self.assertFalse(first.is_alive())
         self.assertFalse(second.is_alive())
-        self.assertEqual(1, controller.snapshot_calls)
+        self.assertEqual(2, controller.snapshot_calls)
         self.assertEqual([("💬 Ai平台", "香港 04")], controller.selected)
         self.assertEqual(["香港 04"], probe_calls)
         self.assertCountEqual([True, False], results)

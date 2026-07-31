@@ -72,7 +72,7 @@ def process_step(client,step,sofa_model):
     step_id=step.get('id') if isinstance(step,dict) else None
     if not step_id: raise validation_error or ValueError('invalid step')
     if validation_error is not None:
-        client.fail(step_id,str(validation_error),step.get('claimToken')) if step.get('claimToken') else client.fail(step_id,str(validation_error)); return
+        client.fail(step_id,str(validation_error),step.get('claimToken')) if step.get('claimToken') else client.fail(step_id,str(validation_error)); return False
     task=step['taskType']; processing_error=None; result=None
     try:
         if task=='image_generation':result=render_image(client,[],context_prompt(step.get('messages'),step['prompt']),step['ratio'],sofa_model)
@@ -99,6 +99,7 @@ def process_step(client,step,sofa_model):
         else:client.fail(step_id,str(processing_error),step.get('claimToken')) if step.get('claimToken') else client.fail(step_id,str(processing_error))
         raise processing_error
     client.complete(step_id,result,step.get('claimToken')) if step.get('claimToken') else client.complete(step_id,result)
+    return True
 def _process_with_heartbeat(client,step,model,process):
     if not hasattr(client,'renew') or not step.get('claimToken'):
         return process(client,step,model)
@@ -130,14 +131,15 @@ def run(
     adaptive = strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", False)
     throughput_tracker = throughput_tracker or ThroughputTracker()
 
-    def image_observer(event):
-        observed = dict(event)
-        observed["node"] = (
+    def image_node_provider():
+        return (
             route_manager.current_node
             if route_manager is not None
             else None
         )
-        throughput_tracker.record_api_call(observed)
+
+    def image_observer(event):
+        throughput_tracker.record_api_call(dict(event))
 
     if client is None:
         client_type = BridgeClient
@@ -171,6 +173,7 @@ def run(
                 trusted_result_hosts=client.trusted_result_hosts,
                 local_api_timeout_seconds=timeout,
                 image_observer=image_observer,
+                image_node_provider=image_node_provider,
             )
 
     elif worker_factory is None:
@@ -185,6 +188,7 @@ def run(
                     trusted_result_hosts=client.trusted_result_hosts,
                     local_api_timeout_seconds=timeout,
                     image_observer=image_observer,
+                    image_node_provider=image_node_provider,
                 )
         else:
             worker_factory = lambda: client
@@ -195,6 +199,7 @@ def run(
             worker = supplied_worker_factory()
             if isinstance(worker, BridgeClient):
                 worker.image_observer = image_observer
+                worker.image_node_provider = image_node_provider
             return worker
 
     if route_manager is None and strict_bool_env(
@@ -245,7 +250,9 @@ def run(
     def scheduled_process(worker, step, selected_model):
         started_at = monotonic()
         try:
-            _process_with_heartbeat(worker, step, selected_model, process)
+            process_result = _process_with_heartbeat(
+                worker, step, selected_model, process
+            )
         except BaseException as exc:
             if route_manager is not None:
                 try:
@@ -253,6 +260,8 @@ def run(
                 except Exception:
                     pass
             raise
+        if process_result is False:
+            return False
         completed_at = monotonic()
         node = (
             route_manager.current_node
@@ -280,6 +289,7 @@ def run(
                 separators=(",", ":"),
             )
         )
+        return process_result
 
     scheduler = scheduler_factory(
         coordinator=client,
@@ -321,8 +331,12 @@ def run(
                     record_non_model_auth(exc)
                 next_heartbeat = now + 10
             try:
-                if route_manager is not None and route_manager.blocked:
-                    scheduler.stop_claiming()
+                if route_manager is not None:
+                    if route_manager.blocked:
+                        scheduler.stop_claiming()
+                    if route_manager.recovering:
+                        sleep(1)
+                        continue
                 scheduler.tick()
             except Exception as exc:
                 controller.record_failure(exc)

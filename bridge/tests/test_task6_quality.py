@@ -5,6 +5,7 @@ import http.client
 import inspect
 import os
 import json
+import threading
 import unittest
 import urllib.error
 from email.message import Message
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 from bridge.client import BridgeClient, ImageResultError, UrlTransport, validate_public_https_url
 from bridge.concurrency import AdaptiveConcurrencyController, failure_details
+from bridge.proxy_route import ImageRouteFailover, RouteSnapshot
 from bridge.runner import (
     bounded_int_env,
     process_step,
@@ -197,6 +199,7 @@ class FakeClock:
 class FakeRouteManager:
     current_node = "Hong Kong 04"
     blocked = False
+    recovering = False
 
     def __init__(self):
         self.failures = []
@@ -295,6 +298,48 @@ class StatusError(RuntimeError):
         self.status = status
         super().__init__(f"HTTP {status}")
 class RunTests(unittest.TestCase):
+    def test_invalid_claim_is_failed_without_throughput_success(self):
+        tracker = FakeTracker()
+        scheduler = FakeScheduler(interrupt_after=1)
+
+        class InvalidClaimWorker:
+            def __init__(self):
+                self.failures = []
+
+            def fail(self, *args, **kwargs):
+                self.failures.append((args, kwargs))
+
+        worker = InvalidClaimWorker()
+
+        def scheduler_factory(**kwargs):
+            kwargs["process"](
+                worker,
+                {
+                    "id": "invalid-step",
+                    "taskType": "image_generation",
+                    "prompt": "",
+                    "model": "gpt-image-2",
+                    "ratio": "square",
+                    "claimToken": "claim-token",
+                },
+                "gpt-image-2",
+            )
+            return scheduler
+
+        run(
+            client=RuntimeClient(([],)),
+            worker_factory=lambda: worker,
+            controller=FakeRuntimeController(),
+            scheduler_factory=scheduler_factory,
+            throughput_tracker=tracker,
+            model="gpt-image-2",
+            monotonic=lambda: 0.0,
+            sleep=lambda seconds: None,
+        )
+
+        self.assertEqual(1, len(worker.failures))
+        self.assertEqual([], tracker.successes)
+
     def test_runner_reports_image_success_to_throughput_tracker(self):
         route = FakeRouteManager()
         tracker = FakeTracker()
@@ -395,6 +440,72 @@ class RunTests(unittest.TestCase):
 
         self.assertTrue(scheduler.stopped_before_tick)
 
+    def test_recovering_route_pauses_ticks_then_resumes_after_probe(self):
+        probe_entered = threading.Event()
+        release_probe = threading.Event()
+
+        class RouteController:
+            def snapshot(self):
+                return RouteSnapshot(
+                    "AI",
+                    "Hong Kong 04",
+                    ("Hong Kong 04", "United States 03"),
+                )
+
+            def delay(self, node):
+                return 1
+
+            def select(self, group, node):
+                pass
+
+        def probe(_node):
+            probe_entered.set()
+            if not release_probe.wait(timeout=2):
+                raise AssertionError("test did not release probe")
+            return True
+
+        route = ImageRouteFailover(
+            RouteController(),
+            probe,
+            now=lambda: 1000,
+        )
+        route.record_failure(RuntimeError("unexpected EOF"))
+        recovery = threading.Thread(
+            target=lambda: route.record_failure(
+                RuntimeError("unexpected EOF")
+            )
+        )
+        recovery.start()
+        self.assertTrue(probe_entered.wait(timeout=2))
+
+        scheduler = FakeScheduler(interrupt_after=1)
+        pause_observed = []
+
+        def release_after_paused_loop(_seconds):
+            pause_observed.append(scheduler.ticks)
+            release_probe.set()
+            recovery.join(timeout=2)
+
+        try:
+            run(
+                client=RuntimeClient(([],)),
+                worker_factory=lambda: object(),
+                controller=FakeRuntimeController(),
+                scheduler_factory=lambda **kwargs: scheduler,
+                route_manager=route,
+                throughput_tracker=FakeTracker(),
+                model="gpt-image-2",
+                monotonic=lambda: 0.0,
+                sleep=release_after_paused_loop,
+            )
+        finally:
+            release_probe.set()
+            recovery.join(timeout=2)
+
+        self.assertFalse(recovery.is_alive())
+        self.assertEqual([0], pause_observed)
+        self.assertEqual(1, scheduler.ticks)
+
     def test_missing_mihomo_environment_is_safe_when_failover_is_disabled(self):
         scheduler = FakeScheduler(interrupt_after=1)
         with patch.dict(os.environ, {}, clear=True):
@@ -462,6 +573,13 @@ class RunTests(unittest.TestCase):
         self.assertEqual(3, len(created))
         self.assertIs(created[0], scheduler_args["coordinator"])
         self.assertIsNot(worker_one, worker_two)
+        self.assertNotIn("image_observer", created[0].kwargs)
+        self.assertNotIn("image_node_provider", created[0].kwargs)
+        self.assertTrue(callable(worker_one.kwargs["image_observer"]))
+        self.assertTrue(callable(worker_one.kwargs["image_node_provider"]))
+        self.assertTrue(callable(worker_two.kwargs["image_observer"]))
+        self.assertTrue(callable(worker_two.kwargs["image_node_provider"]))
+        self.assertIsNone(worker_one.kwargs["image_node_provider"]())
         for client in created:
             self.assertEqual(
                 ("https://worker.example", "bridge-key", "local-key"), client.args
@@ -469,6 +587,110 @@ class RunTests(unittest.TestCase):
             self.assertEqual("http://127.0.0.1:9999/v1", client.kwargs["local_api"])
             self.assertEqual(777, client.kwargs["local_api_timeout_seconds"])
             self.assertEqual(("cdn.example",), client.kwargs["trusted_result_hosts"])
+
+    def test_explicit_bridge_worker_factory_gets_observer_and_node_provider(self):
+        scheduler_args = {}
+        scheduler = FakeScheduler(interrupt_after=1)
+        route = FakeRouteManager()
+        supplied_worker = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            T([]),
+        )
+
+        def scheduler_factory(**kwargs):
+            scheduler_args.update(kwargs)
+            return scheduler
+
+        run(
+            client=RuntimeClient(([],)),
+            worker_factory=lambda: supplied_worker,
+            controller=FakeRuntimeController(),
+            scheduler_factory=scheduler_factory,
+            route_manager=route,
+            throughput_tracker=FakeTracker(),
+            model="gpt-image-2",
+            monotonic=lambda: 0.0,
+            sleep=lambda seconds: None,
+        )
+
+        worker = scheduler_args["worker_factory"]()
+        self.assertIs(supplied_worker, worker)
+        self.assertTrue(callable(worker.image_observer))
+        self.assertTrue(callable(worker.image_node_provider))
+        self.assertEqual("Hong Kong 04", worker.image_node_provider())
+
+    def test_failover_probe_client_has_no_observer_or_node_provider(self):
+        created = []
+        captured = {}
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                self.worker_url = args[0]
+                self.bridge_key = args[1]
+                self.api_key = args[2]
+                self.local_api = kwargs.get("local_api", "http://local/v1")
+                self.result_url_validator = kwargs.get(
+                    "result_url_validator", lambda url: None
+                )
+                self.trusted_result_hosts = kwargs.get(
+                    "trusted_result_hosts", ()
+                )
+                created.append(self)
+
+            def models(self):
+                return []
+
+            def heartbeat(self, models, runtime=None):
+                pass
+
+            def generate(self, prompt, model, ratio):
+                return b"probe-result"
+
+        class RouteManager:
+            blocked = False
+            recovering = False
+            current_node = "Hong Kong 04"
+
+            def __init__(self, _controller, probe):
+                captured["probe"] = probe
+
+        coordinator = Client(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            local_api="http://local/v1",
+        )
+        env = {
+            "CHANGYI_IMAGE_ROUTE_FAILOVER": "true",
+            "MIHOMO_CONTROLLER_URL": "http://controller",
+            "MIHOMO_CONTROLLER_SECRET": "controller-secret",
+        }
+        with patch.dict(os.environ, env, clear=True), patch(
+            "bridge.runner.BridgeClient", Client
+        ), patch("bridge.runner.MihomoController", return_value=object()), patch(
+            "bridge.runner.ImageRouteFailover", RouteManager
+        ):
+            run(
+                client=coordinator,
+                worker_factory=lambda: object(),
+                controller=FakeRuntimeController(),
+                scheduler_factory=lambda **kwargs: FakeScheduler(
+                    interrupt_after=1
+                ),
+                throughput_tracker=FakeTracker(),
+                model="gpt-image-2",
+                monotonic=lambda: 0.0,
+                sleep=lambda seconds: None,
+            )
+            self.assertTrue(captured["probe"]("United States 03"))
+
+        probe_client = created[-1]
+        self.assertNotIn("image_observer", probe_client.kwargs)
+        self.assertNotIn("image_node_provider", probe_client.kwargs)
 
     def test_heartbeat_every_ten_seconds_includes_runtime_snapshot(self):
         clock = FakeClock()
