@@ -372,6 +372,68 @@ class RunTests(unittest.TestCase):
         self.assertEqual(10.0, tracker.successes[0][1]["started_at"])
         self.assertEqual(42.0, tracker.successes[0][1]["completed_at"])
 
+    def test_step_success_uses_worker_node_from_api_start(self):
+        route = FakeRouteManager()
+        tracker = FakeTracker()
+        scheduler = FakeScheduler(interrupt_after=1)
+        encoded = base64.b64encode(
+            b"\x89PNG\r\n\x1a\ngenerated"
+        ).decode()
+
+        class SwitchingTransport:
+            def request(self, method, url, headers=None, body=None):
+                route.current_node = "United States 03"
+                return (
+                    200,
+                    json.dumps(
+                        {"data": [{"b64_json": encoded}]}
+                    ).encode(),
+                    {},
+                )
+
+        supplied_worker = BridgeClient(
+            "https://worker.example",
+            "bridge-secret",
+            "api-secret",
+            SwitchingTransport(),
+        )
+
+        def scheduler_factory(**kwargs):
+            worker = kwargs["worker_factory"]()
+            kwargs["process"](
+                worker,
+                {"id": "step-node-attribution"},
+                "gpt-image-2",
+            )
+            return scheduler
+
+        run(
+            client=RuntimeClient(([],)),
+            worker_factory=lambda: supplied_worker,
+            controller=FakeRuntimeController(),
+            scheduler_factory=scheduler_factory,
+            route_manager=route,
+            throughput_tracker=tracker,
+            process=lambda worker, step, model: worker.generate(
+                "prompt",
+                model,
+                "square",
+            ),
+            model="gpt-image-2",
+            monotonic=lambda: 0.0,
+            sleep=lambda seconds: None,
+        )
+
+        self.assertEqual("United States 03", route.current_node)
+        self.assertEqual(
+            "Hong Kong 04",
+            tracker.api_calls[0]["node"],
+        )
+        self.assertEqual(
+            "Hong Kong 04",
+            tracker.successes[0][1]["node"],
+        )
+
     def test_runner_sends_image_failure_to_route_manager(self):
         route = FakeRouteManager()
 

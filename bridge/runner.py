@@ -249,6 +249,13 @@ def run(
 
     def scheduled_process(worker, step, selected_model):
         started_at = monotonic()
+        started_node = (
+            route_manager.current_node
+            if route_manager is not None
+            else None
+        )
+        if isinstance(worker, BridgeClient):
+            worker.last_image_node = None
         try:
             process_result = _process_with_heartbeat(
                 worker, step, selected_model, process
@@ -263,11 +270,9 @@ def run(
         if process_result is False:
             return False
         completed_at = monotonic()
-        node = (
-            route_manager.current_node
-            if route_manager is not None
-            else None
-        )
+        node = getattr(worker, "last_image_node", None)
+        if node is None:
+            node = started_node
         snapshot = throughput_tracker.record_success(
             step["id"],
             node=node,

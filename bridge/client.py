@@ -99,7 +99,7 @@ def _multipart(fields,images):
 
 @dataclass(repr=False)
 class BridgeClient:
-    worker_url:str; bridge_key:str; api_key:str; transport:Transport=field(default_factory=UrlTransport); local_api:str='http://127.0.0.1:8317/v1'; result_url_validator:Callable[[str],None]=validate_public_https_url; trusted_result_hosts:tuple[str,...]=field(default_factory=lambda:tuple(x.strip().lower() for x in os.environ.get('CLI_PROXY_RESULT_HOSTS','').split(',') if x.strip())); local_api_timeout_seconds:int=1800; image_observer:Callable[[dict],None]|None=field(default=None,repr=False); image_node_provider:Callable[[],str|None]|None=field(default=None,repr=False)
+    worker_url:str; bridge_key:str; api_key:str; transport:Transport=field(default_factory=UrlTransport); local_api:str='http://127.0.0.1:8317/v1'; result_url_validator:Callable[[str],None]=validate_public_https_url; trusted_result_hosts:tuple[str,...]=field(default_factory=lambda:tuple(x.strip().lower() for x in os.environ.get('CLI_PROXY_RESULT_HOSTS','').split(',') if x.strip())); local_api_timeout_seconds:int=1800; image_observer:Callable[[dict],None]|None=field(default=None,repr=False); image_node_provider:Callable[[],str|None]|None=field(default=None,repr=False); last_image_node:str|None=field(default=None,init=False,repr=False)
     def __repr__(self):return f'BridgeClient(worker_url={self.worker_url!r}, credentials=<hidden>)'
     def _local_request(self,method,url,headers,body):
         if isinstance(self.transport,UrlTransport):
@@ -169,10 +169,11 @@ class BridgeClient:
         status,_,_=self.transport.request('POST',f"{self.worker_url.rstrip('/')}/api/bridge/renew",{'X-Bridge-Key':self.bridge_key,'Content-Type':'application/json'},body)
         if status!=200:raise RuntimeError(f'lease renewal failed: HTTP {status}')
     def _observed_image_call(self,endpoint,action):
-        started=time.monotonic();succeeded=False;node=None
-        if self.image_node_provider is not None:
-            try:node=self.image_node_provider()
+        started=time.monotonic();succeeded=False;node=None;node_provider=self.image_node_provider
+        if node_provider is not None:
+            try:node=node_provider()
             except Exception:pass
+        self.last_image_node=node
         try:
             result=action();succeeded=True
             return result
@@ -180,7 +181,7 @@ class BridgeClient:
             if self.image_observer is not None:
                 try:
                     event={'endpoint':endpoint,'startedAt':started,'completedAt':time.monotonic(),'succeeded':succeeded}
-                    if self.image_node_provider is not None:event['node']=node
+                    if node_provider is not None:event['node']=node
                     self.image_observer(event)
                 except Exception:
                     pass
