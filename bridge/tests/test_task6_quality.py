@@ -194,6 +194,36 @@ class FakeClock:
         self.now += seconds
 
 
+class FakeRouteManager:
+    current_node = "Hong Kong 04"
+    blocked = False
+
+    def __init__(self):
+        self.failures = []
+
+    def record_failure(self, error):
+        self.failures.append(str(error))
+        return True
+
+
+class FakeTracker:
+    def __init__(self):
+        self.successes = []
+        self.api_calls = []
+
+    def record_api_call(self, event):
+        self.api_calls.append(event)
+        return {}
+
+    def record_success(self, step_id, **values):
+        self.successes.append((step_id, values))
+        return {
+            "sampleSize": 1,
+            "targetMeasured": False,
+            "targetMet": False,
+        }
+
+
 class EnvironmentTests(unittest.TestCase):
     def test_bridge_runtime_environment_defaults(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -265,6 +295,122 @@ class StatusError(RuntimeError):
         self.status = status
         super().__init__(f"HTTP {status}")
 class RunTests(unittest.TestCase):
+    def test_runner_reports_image_success_to_throughput_tracker(self):
+        route = FakeRouteManager()
+        tracker = FakeTracker()
+        scheduler = FakeScheduler(interrupt_after=1)
+        times = iter((10.0, 42.0, 43.0))
+
+        def scheduler_factory(**kwargs):
+            kwargs["process"](
+                object(),
+                {"id": "step-1", "outputName": "one.png"},
+                "gpt-image-2",
+            )
+            return scheduler
+
+        run(
+            client=RuntimeClient(([],)),
+            worker_factory=lambda: object(),
+            controller=FakeRuntimeController(),
+            scheduler_factory=scheduler_factory,
+            route_manager=route,
+            throughput_tracker=tracker,
+            process=lambda worker, step, model: None,
+            model="gpt-image-2",
+            monotonic=lambda: next(times),
+            sleep=lambda seconds: None,
+        )
+
+        self.assertEqual("step-1", tracker.successes[0][0])
+        self.assertEqual("Hong Kong 04", tracker.successes[0][1]["node"])
+        self.assertEqual(10.0, tracker.successes[0][1]["started_at"])
+        self.assertEqual(42.0, tracker.successes[0][1]["completed_at"])
+
+    def test_runner_sends_image_failure_to_route_manager(self):
+        route = FakeRouteManager()
+
+        class FailureScheduler(FakeScheduler):
+            def __init__(self, process):
+                super().__init__()
+                self.process = process
+
+            def tick(self):
+                self.ticks += 1
+                if self.ticks == 1:
+                    try:
+                        self.process(
+                            object(),
+                            {"id": "step-1"},
+                            "gpt-image-2",
+                        )
+                    except RuntimeError:
+                        return
+                raise KeyboardInterrupt
+
+        run(
+            client=RuntimeClient(([],)),
+            worker_factory=lambda: object(),
+            controller=FakeRuntimeController(),
+            scheduler_factory=lambda **kwargs: FailureScheduler(
+                kwargs["process"]
+            ),
+            route_manager=route,
+            throughput_tracker=FakeTracker(),
+            process=lambda worker, step, model: (_ for _ in ()).throw(
+                RuntimeError("unexpected EOF")
+            ),
+            model="gpt-image-2",
+            monotonic=lambda: 0.0,
+            sleep=lambda seconds: None,
+        )
+
+        self.assertEqual(["unexpected EOF"], route.failures)
+
+    def test_blocked_route_stops_new_claims_before_scheduler_tick(self):
+        route = FakeRouteManager()
+        route.blocked = True
+
+        class BlockingScheduler(FakeScheduler):
+            def __init__(self):
+                super().__init__()
+                self.stopped_before_tick = False
+
+            def tick(self):
+                self.stopped_before_tick = self.stop_calls > 0
+                raise KeyboardInterrupt
+
+        scheduler = BlockingScheduler()
+        run(
+            client=RuntimeClient(([],)),
+            worker_factory=lambda: object(),
+            controller=FakeRuntimeController(),
+            scheduler_factory=lambda **kwargs: scheduler,
+            route_manager=route,
+            throughput_tracker=FakeTracker(),
+            model="gpt-image-2",
+            monotonic=lambda: 0.0,
+            sleep=lambda seconds: None,
+        )
+
+        self.assertTrue(scheduler.stopped_before_tick)
+
+    def test_missing_mihomo_environment_is_safe_when_failover_is_disabled(self):
+        scheduler = FakeScheduler(interrupt_after=1)
+        with patch.dict(os.environ, {}, clear=True):
+            run(
+                client=RuntimeClient(([],)),
+                worker_factory=lambda: object(),
+                controller=FakeRuntimeController(),
+                scheduler_factory=lambda **kwargs: scheduler,
+                throughput_tracker=FakeTracker(),
+                model="gpt-image-2",
+                monotonic=lambda: 0.0,
+                sleep=lambda seconds: None,
+            )
+
+        self.assertEqual(1, scheduler.ticks)
+
     def test_runner_composes_coordinator_and_fresh_workers_with_same_timeout(self):
         created = []
         scheduler_args = {}

@@ -4,7 +4,9 @@ from .client import BridgeClient,ImageResultError,MAX_REFERENCE_BYTES
 from .prompts import ANGLE_PROMPTS,REPLACE_PROMPT,build_sofa_prompt
 from .concurrency import AdaptiveConcurrencyController,failure_details
 from .image_routing import render_image
+from .proxy_route import ImageRouteFailover,MihomoController
 from .scheduler import BridgeScheduler
+from .throughput import ThroughputTracker
 RATIOS={'auto','square','landscape','wide','portrait','source'}
 def required(name):
     value=os.environ.get(name,'').strip()
@@ -118,12 +120,24 @@ def run(
     scheduler_factory=BridgeScheduler,
     model=None,
     monotonic=time.monotonic,
+    route_manager=None,
+    throughput_tracker=None,
 ):
     max_workers = bounded_int_env("CHANGYI_BRIDGE_MAX_WORKERS", 2, 1, 2)
     timeout = bounded_int_env(
         "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS", 1800, 60, 1800
     )
     adaptive = strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", False)
+    throughput_tracker = throughput_tracker or ThroughputTracker()
+
+    def image_observer(event):
+        observed = dict(event)
+        observed["node"] = (
+            route_manager.current_node
+            if route_manager is not None
+            else None
+        )
+        throughput_tracker.record_api_call(observed)
 
     if client is None:
         client_type = BridgeClient
@@ -156,6 +170,7 @@ def run(
                 result_url_validator=client.result_url_validator,
                 trusted_result_hosts=client.trusted_result_hosts,
                 local_api_timeout_seconds=timeout,
+                image_observer=image_observer,
             )
 
     elif worker_factory is None:
@@ -169,9 +184,49 @@ def run(
                     result_url_validator=client.result_url_validator,
                     trusted_result_hosts=client.trusted_result_hosts,
                     local_api_timeout_seconds=timeout,
+                    image_observer=image_observer,
                 )
         else:
             worker_factory = lambda: client
+    else:
+        supplied_worker_factory = worker_factory
+
+        def worker_factory():
+            worker = supplied_worker_factory()
+            if isinstance(worker, BridgeClient):
+                worker.image_observer = image_observer
+            return worker
+
+    if route_manager is None and strict_bool_env(
+        "CHANGYI_IMAGE_ROUTE_FAILOVER", False
+    ):
+        mihomo = MihomoController(
+            required("MIHOMO_CONTROLLER_URL"),
+            required("MIHOMO_CONTROLLER_SECRET"),
+        )
+
+        def probe(_node):
+            if not isinstance(client, BridgeClient):
+                raise RuntimeError(
+                    "image route failover requires a BridgeClient coordinator"
+                )
+            probe_client = BridgeClient(
+                client.worker_url,
+                client.bridge_key,
+                client.api_key,
+                local_api=client.local_api,
+                result_url_validator=client.result_url_validator,
+                trusted_result_hosts=client.trusted_result_hosts,
+                local_api_timeout_seconds=min(timeout, 120),
+            )
+            result = probe_client.generate(
+                "A white ceramic cube on a plain white background",
+                "gpt-image-2",
+                "square",
+            )
+            return bool(result)
+
+        route_manager = ImageRouteFailover(mihomo, probe)
 
     controller = controller or AdaptiveConcurrencyController(
         max_workers, adaptive=adaptive
@@ -188,10 +243,42 @@ def run(
             non_model_auth_blocked = True
 
     def scheduled_process(worker, step, selected_model):
-        _process_with_heartbeat(worker, step, selected_model, process)
+        started_at = monotonic()
+        try:
+            _process_with_heartbeat(worker, step, selected_model, process)
+        except BaseException as exc:
+            if route_manager is not None:
+                try:
+                    route_manager.record_failure(exc)
+                except Exception:
+                    pass
+            raise
+        completed_at = monotonic()
+        node = (
+            route_manager.current_node
+            if route_manager is not None
+            else None
+        )
+        snapshot = throughput_tracker.record_success(
+            step["id"],
+            node=node,
+            started_at=started_at,
+            completed_at=completed_at,
+        )
         print(
-            f"completed: "
-            f"{step.get('outputName') or step.get('output_name') or step['id']}"
+            json.dumps(
+                {
+                    "event": "image_step_completed",
+                    "stepId": step["id"],
+                    "durationSeconds": round(
+                        completed_at - started_at, 2
+                    ),
+                    "node": node,
+                    "throughput": snapshot,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
         )
 
     scheduler = scheduler_factory(
@@ -234,6 +321,8 @@ def run(
                     record_non_model_auth(exc)
                 next_heartbeat = now + 10
             try:
+                if route_manager is not None and route_manager.blocked:
+                    scheduler.stop_claiming()
                 scheduler.tick()
             except Exception as exc:
                 controller.record_failure(exc)
