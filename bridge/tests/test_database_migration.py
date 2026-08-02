@@ -24,8 +24,10 @@ class ProductSceneDeduplicationMigrationTests(unittest.TestCase):
 
         job_columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
         scene_columns = {row[1] for row in db.execute("PRAGMA table_info(scenes)")}
+        unique_columns = {row[1]: row for row in db.execute("PRAGMA table_info(wash_scene_uniques)")}
         self.assertIn("main_asset_hash", job_columns)
         self.assertIn("source_asset_hash", scene_columns)
+        self.assertEqual("0", unique_columns["ready"][4])
         self.assertEqual(
             ["owner_id", "product_hash", "scene_hash"],
             unique_index_columns(db, "wash_scene_uniques"),
@@ -50,9 +52,12 @@ class ProductSceneDeduplicationMigrationTests(unittest.TestCase):
             "VALUES('scene-1','job-1',0,'scene.png','wash')"
         )
         mapping = ("owner", "a" * 64, "b" * 64, "job-1", "scene-1", "now")
-        db.execute("INSERT INTO wash_scene_uniques VALUES(?,?,?,?,?,?)", mapping)
+        db.execute("INSERT INTO wash_scene_uniques(owner_id,product_hash,scene_hash,job_id,scene_id,created_at) VALUES(?,?,?,?,?,?)", mapping)
+        self.assertEqual(db.execute("SELECT ready FROM wash_scene_uniques").fetchone()[0], 0)
         with self.assertRaises(sqlite3.IntegrityError):
-            db.execute("INSERT INTO wash_scene_uniques VALUES(?,?,?,?,?,?)", mapping)
+            db.execute("UPDATE wash_scene_uniques SET ready=2")
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO wash_scene_uniques(owner_id,product_hash,scene_hash,job_id,scene_id,created_at) VALUES(?,?,?,?,?,?)", mapping)
 
         db.execute("DELETE FROM jobs WHERE id='job-1'")
         self.assertEqual(db.execute("SELECT COUNT(*) FROM wash_scene_uniques").fetchone()[0], 0)
@@ -65,7 +70,7 @@ class ProductSceneDeduplicationMigrationTests(unittest.TestCase):
             "VALUES('scene-2','job-2',0,'scene.png','wash')"
         )
         db.execute(
-            "INSERT INTO wash_scene_uniques VALUES(?,?,?,?,?,?)",
+            "INSERT INTO wash_scene_uniques(owner_id,product_hash,scene_hash,job_id,scene_id,created_at) VALUES(?,?,?,?,?,?)",
             ("owner", "a" * 64, "b" * 64, "job-2", "scene-2", "now"),
         )
 

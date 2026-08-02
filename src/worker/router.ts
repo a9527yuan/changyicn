@@ -778,26 +778,22 @@ export function createApp() {
       return "conflict";
     };
     if (existingJob && input) {
-      if (usesHashedScenes && existingJob.status === "reserving") return c.json({ error: "reservation-in-progress" }, 409);
       const outcome = await ensureExistingJob(existingJob, input);
       return outcome === "conflict" ? c.json({ error: "idempotency-conflict" }, 409) : existingResponse(existingJob);
     }
 
     type DuplicateScene = { hash: string; sourceName: string; jobId: string; sceneId: string; jobStatus: string };
-    type Reservation = { job_id: string; scene_id: string; source_name: string; job_status: string };
+    type Reservation = { job_id: string; scene_id: string; source_name: string; job_status: string; ready: number };
     const duplicateScenes: DuplicateScene[] = [];
     let sceneInputs = scenes.map((sourceName, position) => ({ sourceName, position, hash: sceneHashes?.[position] ?? null }));
     const findResolvedReservation = async (productHash: string, sceneHash: string | null) => {
       for (let attempt = 0; attempt < 8; attempt += 1) {
-        const row = await c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
+        const row = await c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,wash_scene_uniques.ready,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
           .bind(owner, productHash, sceneHash).first<Reservation>();
-        if (!row || row.job_status === "draft") return row;
-        if (row.job_status === "stopped") {
-          try { await c.env.DB.prepare("DELETE FROM jobs WHERE id=? AND owner_id=? AND status='stopped'").bind(row.job_id, owner).run(); } catch { return row; }
-        }
+        if (!row || Number(row.ready) === 1) return row;
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
-      return c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
+      return c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,wash_scene_uniques.ready,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
         .bind(owner, productHash, sceneHash).first<Reservation>();
     };
     if (usesHashedScenes) {
@@ -806,7 +802,7 @@ export function createApp() {
         scene,
         existing: await findResolvedReservation(productHash, scene.hash),
       })));
-      if (inspected.some(({ existing }) => existing && existing.job_status !== "draft")) return c.json({ error: "reservation-in-progress" }, 409);
+      if (inspected.some(({ existing }) => existing && Number(existing.ready) !== 1)) return c.json({ error: "reservation-in-progress" }, 409);
       sceneInputs = inspected.filter(({ existing }) => !existing).map(({ scene }, position) => ({ ...scene, position }));
       inspected.filter(({ existing }) => existing).forEach(({ scene, existing }) => duplicateScenes.push({
         hash: scene.hash!, sourceName: scene.sourceName, jobId: existing!.job_id, sceneId: existing!.scene_id, jobStatus: existing!.job_status,
@@ -833,9 +829,9 @@ export function createApp() {
     const metadata: D1PreparedStatement[] = [
       accessCodeId
         ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,access_code_id,expires_at,main_asset_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, usesHashedScenes ? "reserving" : "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, usesHashedScenes ? raw.productHash : null, now, now)
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, usesHashedScenes ? raw.productHash : null, now, now)
         : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,main_asset_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, usesHashedScenes ? "reserving" : "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, usesHashedScenes ? raw.productHash : null, now, now),
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, usesHashedScenes ? raw.productHash : null, now, now),
       ...references.map((reference) => c.env.DB.prepare("INSERT INTO job_support_references(id,job_id,position,original_name,asset_key) VALUES(?,?,?,?,NULL)").bind(reference.id, id, reference.position, reference.originalName)),
     ];
     if (accessCodeId && !usesHashedScenes) metadata.push(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
@@ -866,7 +862,7 @@ export function createApp() {
             const scene = sceneInputs[offset];
             const winner = await findResolvedReservation(raw.productHash as string, scene.hash);
             if (!winner) continue;
-            if (winner.job_status !== "draft") throw new Error("reservation-in-progress");
+            if (Number(winner.ready) !== 1) throw new Error("reservation-in-progress");
             duplicateScenes.push({ hash: scene.hash!, sourceName: scene.sourceName, jobId: winner.job_id, sceneId: winner.scene_id, jobStatus: winner.job_status });
             generationCount -= 5;
             if (accessCodeId) await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-5),updated_at=? WHERE id=?").bind(now, accessCodeId).run();
@@ -877,12 +873,12 @@ export function createApp() {
         if (!sceneResolved) throw new Error("reservation-in-progress");
       }
       if (usesHashedScenes && !createdScenes.length) {
-        await c.env.DB.prepare("UPDATE jobs SET status='stopped',updated_at=? WHERE id=? AND status='reserving'").bind(now, id).run();
+        await c.env.DB.prepare("UPDATE jobs SET status='stopped',stopped_at=?,updated_at=? WHERE id=? AND status='draft'").bind(now, now, id).run();
         try { await c.env.DB.prepare("DELETE FROM jobs WHERE id=?").bind(id).run(); } catch { /* stopped jobs are never exposed as usable producers */ }
         return c.json({ id: null, status: "duplicate", sceneCount: 0, newScenes: [], duplicateScenes, references: [] });
       }
       if (usesHashedScenes) {
-        const finalize = [c.env.DB.prepare("UPDATE jobs SET status='draft',updated_at=? WHERE id=? AND status='reserving'").bind(now, id)];
+        const finalize = [c.env.DB.prepare("UPDATE wash_scene_uniques SET ready=1 WHERE job_id=? AND ready=0").bind(id)];
         if (accessCodeId) finalize.unshift(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
         await c.env.DB.batch(finalize);
       }
@@ -897,7 +893,7 @@ export function createApp() {
         }
       }
       if (usesHashedScenes) {
-        try { await c.env.DB.prepare("UPDATE jobs SET status='stopped',updated_at=? WHERE id=? AND status='reserving'").bind(now, id).run(); } catch { /* retain the original error */ }
+        try { await c.env.DB.prepare("UPDATE jobs SET status='stopped',stopped_at=?,updated_at=? WHERE id=? AND status='draft'").bind(now, now, id).run(); } catch { /* retain the original error */ }
         if (quotaReserved && generationCount > 0) {
           try { await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-?),updated_at=? WHERE id=?").bind(generationCount, now, accessCodeId).run(); } catch { /* retain the original error */ }
         }

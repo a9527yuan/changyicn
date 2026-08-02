@@ -557,7 +557,7 @@ class Task3Db {
   failSupportRollback = false;
   failQuotaLedger = false;
   failJobDelete = false;
-  removeReservingProducerOnRead = false;
+  removeUnreadyProducerOnRead = false;
   sceneBatchCount = 0;
   prepare(sql: string) { return new Task3Statement(this, sql); }
   async batch(batch: Task3Statement[]) {
@@ -595,8 +595,8 @@ class Task3Db {
       const key = `${args[0]}|${args[1]}|${args[2]}`; const row = this.uniques.get(key);
       if (!row) return null;
       const job = this.jobs.get(String(row.job_id)); const result = { ...row, job_status: job?.status ?? row.job_status };
-      if (result.job_status === 'reserving' && this.removeReservingProducerOnRead) {
-        this.removeReservingProducerOnRead = false; this.jobs.delete(String(row.job_id)); this.uniques.delete(key);
+      if (Number(row.ready) === 0 && this.removeUnreadyProducerOnRead) {
+        this.removeUnreadyProducerOnRead = false; this.jobs.delete(String(row.job_id)); this.uniques.delete(key);
       }
       return result;
     }
@@ -628,6 +628,7 @@ class Task3Db {
     this.statements.push({ sql, args });
     if (sql.startsWith('INSERT INTO jobs') && !sql.includes('task_type')) {
       const [id, status, owner_id, keep_replacement, conflict_strategy, submit_key] = args;
+      if (!['draft', 'queued', 'running', 'paused', 'stopped', 'completed'].includes(String(status))) throw new Error('CHECK constraint failed: jobs.status');
       const hasPayloadHash = sql.includes('submit_payload_hash');
       const submit_payload_hash = hasPayloadHash ? args[6] : null;
       const display_name = hasPayloadHash ? args[7] : args[6];
@@ -658,13 +659,13 @@ class Task3Db {
       const [owner_id, product_hash, scene_hash, job_id, scene_id] = args;
       const key = `${owner_id}|${product_hash}|${scene_hash}`;
       if (this.uniques.has(key)) throw new Error('UNIQUE constraint failed: wash_scene_uniques.owner_id, wash_scene_uniques.product_hash, wash_scene_uniques.scene_hash');
-      this.uniques.set(key, { owner_id, product_hash, scene_hash, job_id, scene_id, source_name: this.scenes.get(String(scene_id))?.source_name, job_status: this.jobs.get(String(job_id))?.status });
+      this.uniques.set(key, { owner_id, product_hash, scene_hash, job_id, scene_id, source_name: this.scenes.get(String(scene_id))?.source_name, job_status: this.jobs.get(String(job_id))?.status, ready: 0 });
     } else if (sql.startsWith('INSERT INTO quota_ledger') && this.failQuotaLedger) {
       throw new Error('quota-ledger-failed');
-    } else if (sql.startsWith("UPDATE jobs SET status='stopped'") && sql.includes("status='reserving'")) {
-      const job = this.jobs.get(String(args[1])); if (job?.status === 'reserving') job.status = 'stopped';
-    } else if (sql.startsWith("UPDATE jobs SET status='draft'") && sql.includes("status='reserving'")) {
-      const job = this.jobs.get(String(args[1])); if (job?.status === 'reserving') job.status = 'draft';
+    } else if (sql.startsWith("UPDATE jobs SET status='stopped'") && sql.includes("status='draft'")) {
+      for (const job of this.jobs.values()) if (job.id === args[2] && job.status === 'draft') job.status = 'stopped';
+    } else if (sql.startsWith('UPDATE wash_scene_uniques SET ready=1')) {
+      for (const row of this.uniques.values()) if (row.job_id === args[0]) row.ready = 1;
     } else if (sql.startsWith('DELETE FROM jobs WHERE id=')) {
       if (this.failJobDelete) throw new Error('job-delete-failed');
       const jobId = String(args[0]); const job = this.jobs.get(jobId); this.jobs.delete(jobId);
@@ -790,17 +791,27 @@ describe('full workbench batch extensions', () => {
 
   it('does not accept an unfinished producer and reserves after that producer fails', async () => {
     const DB = new Task3Db(); const hash = '1'.repeat(64); const product = 'a'.repeat(64);
-    const producer = { id: 'failed-producer', status: 'reserving', owner_id: 'owner', submit_key: 'winner' };
+    const producer = { id: 'failed-producer', status: 'draft', owner_id: 'owner', submit_key: 'winner' };
     DB.jobs.set('failed-producer', producer); DB.jobs.set('owner|winner', producer);
     DB.scenes.set('failed-scene', { id: 'failed-scene', job_id: 'failed-producer', source_name: 'one.png' });
-    DB.uniques.set(`owner|${product}|${hash}`, { owner_id: 'owner', product_hash: product, scene_hash: hash, job_id: 'failed-producer', scene_id: 'failed-scene', source_name: 'one.png', job_status: 'reserving' });
-    DB.removeReservingProducerOnRead = true;
+    DB.uniques.set(`owner|${product}|${hash}`, { owner_id: 'owner', product_hash: product, scene_hash: hash, job_id: 'failed-producer', scene_id: 'failed-scene', source_name: 'one.png', job_status: 'draft', ready: 0 });
+    DB.removeUnreadyProducerOnRead = true;
     const response = await createApp().request('/api/jobs', task3Request(task3Input({ submitKey: 'loser', productHash: product, scenes: [{ name: 'one.png', hash }], supportReferences: [] })), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never);
     const body = await response.json() as any;
     expect(response.status).toBe(201);
     expect(body.newScenes).toHaveLength(1);
     expect(body.duplicateScenes).toHaveLength(0);
     expect(DB.uniques.get(`owner|${product}|${hash}`)?.job_id).toBe(body.id);
+  });
+
+  it('keeps a ready reservation duplicate even when its real job was stopped', async () => {
+    const DB = new Task3Db(); const hash = '1'.repeat(64); const product = 'a'.repeat(64);
+    const producer = { id: 'stopped-producer', status: 'stopped', owner_id: 'owner', submit_key: 'winner' };
+    DB.jobs.set('stopped-producer', producer); DB.scenes.set('stopped-scene', { id: 'stopped-scene', job_id: producer.id, source_name: 'one.png' });
+    DB.uniques.set(`owner|${product}|${hash}`, { owner_id: 'owner', product_hash: product, scene_hash: hash, job_id: producer.id, scene_id: 'stopped-scene', source_name: 'one.png', job_status: 'stopped', ready: 1 });
+    const response = await createApp().request('/api/jobs', task3Request(task3Input({ submitKey: 'retry', productHash: product, scenes: [{ name: 'one.png', hash }], supportReferences: [] })), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never);
+    expect(await response.json()).toMatchObject({ id: null, status: 'duplicate', duplicateScenes: [{ jobId: producer.id, jobStatus: 'stopped' }] });
+    expect(DB.uniques.get(`owner|${product}|${hash}`)?.job_id).toBe(producer.id);
   });
 
   it('never leaves an empty draft when deleting an all-race-lost temporary job fails', async () => {
@@ -811,7 +822,7 @@ describe('full workbench batch extensions', () => {
       if (!raced && batch.some(({ sql }) => sql.startsWith('INSERT INTO wash_scene_uniques'))) {
         raced = true; const winner = { id: 'winner', status: 'draft', owner_id: 'owner', submit_key: 'winner' };
         DB.jobs.set('winner', winner); DB.scenes.set('winner-scene', { id: 'winner-scene', job_id: 'winner', source_name: 'one.png' });
-        DB.uniques.set(`owner|${product}|${hash}`, { owner_id: 'owner', product_hash: product, scene_hash: hash, job_id: 'winner', scene_id: 'winner-scene', source_name: 'one.png', job_status: 'draft' });
+        DB.uniques.set(`owner|${product}|${hash}`, { owner_id: 'owner', product_hash: product, scene_hash: hash, job_id: 'winner', scene_id: 'winner-scene', source_name: 'one.png', job_status: 'draft', ready: 1 });
       }
       return originalBatch(batch);
     };

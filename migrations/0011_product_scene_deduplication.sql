@@ -8,6 +8,7 @@ CREATE TABLE wash_scene_uniques (
   job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
   scene_id TEXT NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
   created_at TEXT NOT NULL,
+  ready INTEGER NOT NULL DEFAULT 0 CHECK(ready IN (0,1)),
   PRIMARY KEY(owner_id, product_hash, scene_hash),
   UNIQUE(scene_id)
 );
