@@ -619,6 +619,10 @@ class Task3Db {
     if (sql.startsWith("UPDATE steps SET status='claimed'") && sql.includes('RETURNING')) return this.claimStep ? { id: this.claimStep.id, job_id: this.claimStep.job_id } : null;
     if (sql.includes('FROM steps JOIN scenes') && sql.includes('WHERE steps.id=?')) return this.claimStep;
     if (sql.includes('FROM job_support_references') && sql.includes('WHERE id=?')) return this.references.get(String(args[0])) ?? null;
+    if (sql.includes('FROM scenes WHERE id=?') && sql.includes('source_asset_hash')) {
+      const scene = this.scenes.get(String(args[0]));
+      return scene?.job_id === args[1] ? scene : null;
+    }
     if (sql.includes('FROM jobs WHERE id=?')) {
       const job = this.retryJob ?? this.jobs.get(String(args[0]));
       if (!job) return null;
@@ -656,7 +660,8 @@ class Task3Db {
         throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
       }
       if (this.jobs.has(key) && submit_key) throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
-      const job = { id, status, owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, model, custom_instructions };
+      const main_asset_hash = sql.includes('main_asset_hash') ? args[sql.includes('access_code_id') ? 12 : 10] : null;
+      const job = { id, status, owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, model, custom_instructions, main_asset_hash, main_asset_key: null };
       this.jobs.set(key, job); this.jobs.set(String(id), job);
     } else if (sql.startsWith('INSERT INTO job_support_references')) {
       const [id, job_id, position, original_name] = args;
@@ -1029,6 +1034,37 @@ describe('full workbench batch extensions', () => {
     expect(foreign.status).toBe(404); expect(KV.puts).toHaveLength(1);
     DB.jobs.get(created.id)!.status = 'queued';
     expect((await createApp().request(`/api/jobs/${created.id}/assets/support/${created.references[1].id}`, { method: 'PUT', headers: { Authorization: 'Bearer owner', 'content-type': 'image/png' }, body: 'x' }, env)).status).toBe(409);
+  });
+
+  it.each(['main', 'scene'] as const)('rejects %s bytes that do not match the reserved hash before any write', async (scope) => {
+    const DB = new Task3Db(); const KV = new Task3Kv(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: KV } as never;
+    const matchingBytes = 'reserved bytes';
+    const expectedHash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(matchingBytes)))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    const created = await (await createApp().request('/api/jobs', task3Request(task3Input({ productHash: expectedHash, scenes: [{ name: 'scene.png', hash: expectedHash }], supportReferences: [] })), env)).json() as any;
+    const assetId = scope === 'main' ? 'main' : created.newScenes[0].id;
+    const response = await createApp().request(`/api/jobs/${created.id}/assets/${scope}/${assetId}`, { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: 'different bytes' }, env);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: 'image-hash-mismatch' });
+    expect(KV.puts).toHaveLength(0);
+    expect(DB.statements.some(({ sql }) => sql.startsWith(scope === 'main' ? 'UPDATE jobs SET main_asset_key' : 'UPDATE scenes SET source_asset_key'))).toBe(false);
+  });
+
+  it.each(['main', 'scene'] as const)('accepts %s bytes matching the reserved hash', async (scope) => {
+    const DB = new Task3Db(); const KV = new Task3Kv(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: KV } as never;
+    const bytes = 'matching bytes';
+    const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(bytes)))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    const created = await (await createApp().request('/api/jobs', task3Request(task3Input({ productHash: hash, scenes: [{ name: 'scene.png', hash }], supportReferences: [] })), env)).json() as any;
+    const assetId = scope === 'main' ? 'main' : created.newScenes[0].id;
+    const response = await createApp().request(`/api/jobs/${created.id}/assets/${scope}/${assetId}`, { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: bytes }, env);
+    expect(response.status).toBe(200);
+    expect(KV.puts).toEqual([`jobs/${created.id}/inputs/${scope}/${assetId}`]);
+  });
+
+  it('keeps legacy null hashes upload-compatible', async () => {
+    const DB = new Task3Db(); const KV = new Task3Kv(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: KV } as never;
+    const created = await (await createApp().request('/api/jobs', task3Request(task3Input({ supportReferences: [] })), env)).json() as any;
+    expect((await createApp().request(`/api/jobs/${created.id}/assets/main/main`, { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: 'legacy-main' }, env)).status).toBe(200);
+    expect((await createApp().request(`/api/jobs/${created.id}/assets/scene/${created.scenes[0].id}`, { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: 'legacy-scene' }, env)).status).toBe(200);
   });
 
   it('confirms only fully persisted support uploads and rolls back failed reservations', async () => {

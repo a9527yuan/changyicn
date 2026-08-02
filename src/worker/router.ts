@@ -37,6 +37,7 @@ function safeContextMessages(raw: unknown): ContextMessage[] {
 
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map((value) => value.toString(16).padStart(2, "0")).join("");
 const sha256 = async (value: string) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+const sha256Bytes = async (value: ArrayBuffer) => hex(await crypto.subtle.digest("SHA-256", value));
 const normalizeCode = (value: string) => value.trim().replace(/[\s-]/g, "").toUpperCase();
 
 export function createApp() {
@@ -975,12 +976,19 @@ export function createApp() {
       return c.json({ uploaded: true, key });
     }
     if (!["main", "scene"].includes(scope)) return c.json({ error: "bad-scope" }, 400);
-    const ownedJob = await c.env.DB.prepare("SELECT status FROM jobs WHERE id=? AND owner_id=?").bind(id, c.get("owner")).first<{ status: string }>();
+    const ownedJob = await c.env.DB.prepare("SELECT status,main_asset_hash FROM jobs WHERE id=? AND owner_id=?").bind(id, c.get("owner")).first<{ status: string; main_asset_hash: string | null }>();
     if (!ownedJob) return c.json({ error: "not-found" }, 404);
     if (ownedJob.status !== "draft") return c.json({ error: "job-not-draft" }, 409);
+    const scene = scope === "scene"
+      ? await c.env.DB.prepare("SELECT source_asset_hash FROM scenes WHERE id=? AND job_id=?").bind(assetId, id).first<{ source_asset_hash: string | null }>()
+      : null;
+    if (scope === "scene" && !scene) return c.json({ error: "not-found" }, 404);
     const key = `jobs/${id}/inputs/${scope}/${assetId}`;
     const bytes = await c.req.arrayBuffer();
     if (bytes.byteLength > 25 * 1024 * 1024) return c.json({ error: "image-too-large", limit: "25 MiB" }, 413);
+    const expectedHash = scope === "main" ? ownedJob.main_asset_hash : scene?.source_asset_hash;
+    const actualHash = await sha256Bytes(bytes);
+    if (expectedHash && actualHash !== expectedHash) return c.json({ error: "image-hash-mismatch" }, 409);
     await c.env.ASSETS_KV.put(key, bytes, { expirationTtl: 86400, metadata: { contentType: c.req.header("content-type") ?? "application/octet-stream" } });
     if (scope === "main") {
       await c.env.DB.prepare("UPDATE jobs SET main_asset_key=?,updated_at=? WHERE id=? AND owner_id=? AND status='draft'").bind(key, new Date().toISOString(), id, c.get("owner")).run();
