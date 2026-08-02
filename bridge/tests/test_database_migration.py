@@ -38,6 +38,13 @@ class ProductSceneDeduplicationMigrationTests(unittest.TestCase):
         }
         self.assertEqual(("jobs", "CASCADE"), foreign_keys["job_id"])
         self.assertEqual(("scenes", "CASCADE"), foreign_keys["scene_id"])
+        manifest_columns = {row[1] for row in db.execute("PRAGMA table_info(wash_submission_scenes)")}
+        self.assertEqual(
+            {"submission_job_id", "position", "source_name", "scene_hash", "classification", "producer_job_id", "producer_scene_id", "producer_position", "producer_job_status"},
+            manifest_columns,
+        )
+        manifest_foreign_keys = {row[3]: (row[2], row[6]) for row in db.execute("PRAGMA foreign_key_list(wash_submission_scenes)")}
+        self.assertEqual({"submission_job_id": ("jobs", "CASCADE")}, manifest_foreign_keys)
 
         db.execute(
             "INSERT INTO principals(id,kind,display_name,created_at,updated_at) "
@@ -73,6 +80,18 @@ class ProductSceneDeduplicationMigrationTests(unittest.TestCase):
             "INSERT INTO wash_scene_uniques(owner_id,product_hash,scene_hash,job_id,scene_id,created_at) VALUES(?,?,?,?,?,?)",
             ("owner", "a" * 64, "b" * 64, "job-2", "scene-2", "now"),
         )
+        db.execute(
+            "INSERT INTO wash_submission_scenes VALUES(?,?,?,?,?,?,?,?,?)",
+            ("job-2", 0, "scene.png", "b" * 64, "duplicate", "external-job", "external-scene", 4, "completed"),
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute(
+                "INSERT INTO wash_submission_scenes VALUES(?,?,?,?,?,?,?,?,?)",
+                ("job-2", 1, "again.png", "b" * 64, "duplicate", "other-job", "other-scene", 5, "draft"),
+            )
+        self.assertEqual(db.execute("SELECT producer_job_id FROM wash_submission_scenes").fetchone()[0], "external-job")
+        db.execute("DELETE FROM jobs WHERE id='job-2'")
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM wash_submission_scenes").fetchone()[0], 0)
 
 
 class MultiOutputMigrationTests(unittest.TestCase):

@@ -782,10 +782,11 @@ export function createApp() {
       return outcome === "conflict" ? c.json({ error: "idempotency-conflict" }, 409) : existingResponse(existingJob);
     }
 
-    type DuplicateScene = { hash: string; sourceName: string; jobId: string; sceneId: string; jobStatus: string };
+    type DuplicateScene = { hash: string; sourceName: string; jobId: string; sceneId: string; jobStatus: string; producerPosition: number };
     type Reservation = { job_id: string; scene_id: string; position: number; source_name: string; job_status: string; ready: number };
     const duplicateScenes: DuplicateScene[] = [];
     let sceneInputs = scenes.map((sourceName, position) => ({ sourceName, position, hash: sceneHashes?.[position] ?? null }));
+    const submittedSceneInputs = sceneInputs.map((scene) => ({ ...scene }));
     const findResolvedReservation = async (productHash: string, sceneHash: string | null) => {
       for (let attempt = 0; attempt < 8; attempt += 1) {
         const row = await c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,wash_scene_uniques.ready,scenes.position,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
@@ -798,16 +799,17 @@ export function createApp() {
     };
     if (existingJob && input && usesHashedScenes) {
       if (!existingJob.submit_payload_hash || existingJob.submit_payload_hash !== submitPayloadHash) return c.json({ error: "idempotency-conflict" }, 409);
-      let manifest: Reservation[] | null = null;
+      type SubmissionScene = { position: number; source_name: string; scene_hash: string; classification: "new" | "duplicate"; producer_job_id: string; producer_scene_id: string; producer_position: number; producer_job_status: string };
+      let manifest: SubmissionScene[] | null = null;
       for (let attempt = 0; attempt < 8; attempt += 1) {
-        const candidate = await Promise.all(sceneInputs.map((scene) => findResolvedReservation(raw.productHash as string, scene.hash)));
-        if (candidate.every((row): row is Reservation => !!row && Number(row.ready) === 1)) { manifest = candidate; break; }
+        const candidate = await c.env.DB.prepare("SELECT position,source_name,scene_hash,classification,producer_job_id,producer_scene_id,producer_position,producer_job_status FROM wash_submission_scenes WHERE submission_job_id=? ORDER BY position").bind(existingJob.id).all<SubmissionScene>();
+        if (candidate.results.length === submittedSceneInputs.length) { manifest = candidate.results; break; }
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
       if (!manifest) return c.json({ error: "reservation-in-progress" }, 409);
       const refs = await c.env.DB.prepare("SELECT id,position,original_name FROM job_support_references WHERE job_id=? ORDER BY position").bind(existingJob.id).all<{ id: string; position: number; original_name: string }>();
-      const newScenes = manifest.flatMap((row, index) => row.job_id === existingJob.id ? [{ id: row.scene_id, position: Number(row.position), sourceName: row.source_name, hash: sceneInputs[index].hash }] : []);
-      const duplicateManifest = manifest.flatMap((row, index) => row.job_id !== existingJob.id ? [{ hash: sceneInputs[index].hash!, sourceName: sceneInputs[index].sourceName, jobId: row.job_id, sceneId: row.scene_id, jobStatus: row.job_status }] : []);
+      const newScenes = manifest.flatMap((row) => row.classification === "new" ? [{ id: row.producer_scene_id, position: Number(row.producer_position), sourceName: row.source_name, hash: row.scene_hash }] : []);
+      const duplicateManifest = manifest.flatMap((row) => row.classification === "duplicate" ? [{ hash: row.scene_hash, sourceName: row.source_name, jobId: row.producer_job_id, sceneId: row.producer_scene_id, jobStatus: row.producer_job_status }] : []);
       return c.json({ id: existingJob.id, status: existingJob.status, sceneCount: newScenes.length, newScenes, duplicateScenes: duplicateManifest, references: refs.results.map((ref) => ({ id: ref.id, position: Number(ref.position), originalName: ref.original_name })) });
     }
     if (usesHashedScenes) {
@@ -819,7 +821,7 @@ export function createApp() {
       if (inspected.some(({ existing }) => existing && Number(existing.ready) !== 1)) return c.json({ error: "reservation-in-progress" }, 409);
       sceneInputs = inspected.filter(({ existing }) => !existing).map(({ scene }, position) => ({ ...scene, position }));
       inspected.filter(({ existing }) => existing).forEach(({ scene, existing }) => duplicateScenes.push({
-        hash: scene.hash!, sourceName: scene.sourceName, jobId: existing!.job_id, sceneId: existing!.scene_id, jobStatus: existing!.job_status,
+        hash: scene.hash!, sourceName: scene.sourceName, jobId: existing!.job_id, sceneId: existing!.scene_id, jobStatus: existing!.job_status, producerPosition: Number(existing!.position),
       }));
       if (!sceneInputs.length) return c.json({ id: null, status: "duplicate", sceneCount: 0, newScenes: [], duplicateScenes, references: [] });
     }
@@ -877,7 +879,7 @@ export function createApp() {
             const winner = await findResolvedReservation(raw.productHash as string, scene.hash);
             if (!winner) continue;
             if (Number(winner.ready) !== 1) throw new Error("reservation-in-progress");
-            duplicateScenes.push({ hash: scene.hash!, sourceName: scene.sourceName, jobId: winner.job_id, sceneId: winner.scene_id, jobStatus: winner.job_status });
+            duplicateScenes.push({ hash: scene.hash!, sourceName: scene.sourceName, jobId: winner.job_id, sceneId: winner.scene_id, jobStatus: winner.job_status, producerPosition: Number(winner.position) });
             generationCount -= 5;
             if (accessCodeId) await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-5),updated_at=? WHERE id=?").bind(now, accessCodeId).run();
             sceneResolved = true;
@@ -892,7 +894,16 @@ export function createApp() {
         return c.json({ id: null, status: "duplicate", sceneCount: 0, newScenes: [], duplicateScenes, references: [] });
       }
       if (usesHashedScenes) {
-        const finalize = [c.env.DB.prepare("UPDATE wash_scene_uniques SET ready=1 WHERE job_id=? AND ready=0").bind(id)];
+        const finalize = submittedSceneInputs.map((submitted, position) => {
+          const created = createdScenes.find((scene) => scene.hash === submitted.hash);
+          const duplicate = duplicateScenes.find((scene) => scene.hash === submitted.hash);
+          const producer = created
+            ? { classification: "new", jobId: id, sceneId: created.id, position: created.position, status: "draft" }
+            : { classification: "duplicate", jobId: duplicate!.jobId, sceneId: duplicate!.sceneId, position: duplicate!.producerPosition, status: duplicate!.jobStatus };
+          return c.env.DB.prepare("INSERT INTO wash_submission_scenes(submission_job_id,position,source_name,scene_hash,classification,producer_job_id,producer_scene_id,producer_position,producer_job_status) VALUES(?,?,?,?,?,?,?,?,?)")
+            .bind(id, position, submitted.sourceName, submitted.hash, producer.classification, producer.jobId, producer.sceneId, producer.position, producer.status);
+        });
+        finalize.push(c.env.DB.prepare("UPDATE wash_scene_uniques SET ready=1 WHERE job_id=? AND ready=0").bind(id));
         if (accessCodeId) finalize.unshift(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
         await c.env.DB.batch(finalize);
       }
@@ -918,7 +929,7 @@ export function createApp() {
     }
     const responseScenes = createdScenes.map(({ hash, ...scene }) => ({ ...scene, ...(usesHashedScenes ? { hash } : {}) }));
     return c.json(usesHashedScenes
-      ? { id, status: "draft", sceneCount: responseScenes.length, newScenes: responseScenes, duplicateScenes, references }
+      ? { id, status: "draft", sceneCount: responseScenes.length, newScenes: responseScenes, duplicateScenes: duplicateScenes.map(({ producerPosition: _position, ...scene }) => scene), references }
       : { id, status: "draft", sceneCount: scenes.length, scenes: createdScenes, references }, 201);
   });
   app.put("/api/jobs/:id/assets/:scope/:assetId", async (c) => {

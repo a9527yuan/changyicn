@@ -14,3 +14,17 @@ CREATE TABLE wash_scene_uniques (
 );
 
 CREATE INDEX wash_scene_uniques_job_idx ON wash_scene_uniques(job_id);
+
+CREATE TABLE wash_submission_scenes (
+  submission_job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  source_name TEXT NOT NULL,
+  scene_hash TEXT NOT NULL CHECK(length(scene_hash)=64),
+  classification TEXT NOT NULL CHECK(classification IN ('new','duplicate')),
+  producer_job_id TEXT NOT NULL,
+  producer_scene_id TEXT NOT NULL,
+  producer_position INTEGER NOT NULL,
+  producer_job_status TEXT NOT NULL,
+  PRIMARY KEY(submission_job_id, position),
+  UNIQUE(submission_job_id, scene_hash)
+);

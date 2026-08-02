@@ -543,6 +543,7 @@ class Task3Db {
   scenes = new Map<string, TraceRow>();
   steps = new Map<string, TraceRow>();
   uniques = new Map<string, TraceRow>();
+  manifests: TraceRow[] = [];
   batches: Task3Statement[][] = [];
   statements: Array<{ sql: string; args: unknown[] }> = [];
   retryStep: TraceRow | null = null;
@@ -588,10 +589,11 @@ class Task3Db {
       scenes: new Map([...this.scenes].map(([key, value]) => [key, { ...value }])),
       steps: new Map([...this.steps].map(([key, value]) => [key, { ...value }])),
       uniques: new Map([...this.uniques].map(([key, value]) => [key, { ...value }])),
+      manifests: this.manifests.map((row) => ({ ...row })),
     };
     try { for (const statement of batch) await statement.run(); }
     catch (error) {
-      this.jobs = snapshots.jobs; this.references = snapshots.references; this.scenes = snapshots.scenes; this.steps = snapshots.steps; this.uniques = snapshots.uniques;
+      this.jobs = snapshots.jobs; this.references = snapshots.references; this.scenes = snapshots.scenes; this.steps = snapshots.steps; this.uniques = snapshots.uniques; this.manifests = snapshots.manifests;
       if (this.concurrentWinner) {
         const winner = this.concurrentWinner; this.concurrentWinner = null;
         this.jobs.set(`${winner.owner_id}|${winner.submit_key}`, winner); this.jobs.set(String(winner.id), winner);
@@ -629,6 +631,7 @@ class Task3Db {
     return null;
   }
   async all(sql: string, args: unknown[]) {
+    if (sql.includes('FROM wash_submission_scenes')) return this.manifests.filter((row) => row.submission_job_id === args[0]).sort((a, b) => Number(a.position) - Number(b.position));
     if (sql.includes('FROM job_support_references')) return [...this.references.values()].filter((ref) => ref.job_id === args[0]).sort((a, b) => Number(a.position) - Number(b.position));
     if (sql.includes('FROM steps JOIN scenes') && sql.includes('scenes.job_id=?')) {
       return [...this.steps.values()].filter((step) => this.scenes.get(String(step.scene_id))?.job_id === args[0]).sort((a, b) => Number(a.step_index) - Number(b.step_index));
@@ -672,6 +675,10 @@ class Task3Db {
       const key = `${owner_id}|${product_hash}|${scene_hash}`;
       if (this.uniques.has(key)) throw new Error('UNIQUE constraint failed: wash_scene_uniques.owner_id, wash_scene_uniques.product_hash, wash_scene_uniques.scene_hash');
       this.uniques.set(key, { owner_id, product_hash, scene_hash, job_id, scene_id, source_name: this.scenes.get(String(scene_id))?.source_name, job_status: this.jobs.get(String(job_id))?.status, ready: 0 });
+    } else if (sql.startsWith('INSERT INTO wash_submission_scenes')) {
+      const [submission_job_id, position, source_name, scene_hash, classification, producer_job_id, producer_scene_id, producer_position, producer_job_status] = args;
+      if (this.manifests.some((row) => row.submission_job_id === submission_job_id && (row.position === position || row.scene_hash === scene_hash))) throw new Error('UNIQUE constraint failed: wash_submission_scenes');
+      this.manifests.push({ submission_job_id, position, source_name, scene_hash, classification, producer_job_id, producer_scene_id, producer_position, producer_job_status });
     } else if (sql.startsWith('INSERT INTO quota_ledger') && this.failQuotaLedger) {
       throw new Error('quota-ledger-failed');
     } else if (sql.startsWith("UPDATE jobs SET status='stopped'") && sql.includes("status='draft'")) {
@@ -685,6 +692,7 @@ class Task3Db {
       for (const [key, row] of this.uniques) if (row.job_id === jobId) this.uniques.delete(key);
       for (const [key, row] of this.scenes) if (row.job_id === jobId) this.scenes.delete(key);
       for (const [key, row] of this.steps) if (row.job_id === jobId) this.steps.delete(key);
+      this.manifests = this.manifests.filter((row) => row.submission_job_id !== jobId);
     } else if (sql.startsWith('UPDATE staff_credentials')) return { meta: { changes: 1 } };
     else if (sql.startsWith('UPDATE job_support_references SET asset_key=NULL')) {
       const [referenceId, jobId, expected] = args; const ref = this.references.get(String(referenceId));
@@ -775,6 +783,11 @@ describe('full workbench batch extensions', () => {
     expect(retryBody.newScenes.map((scene: any) => scene.hash)).toEqual(body.newScenes.map((scene: any) => scene.hash));
     expect(retryBody.duplicateScenes.map((scene: any) => scene.hash)).toEqual(body.duplicateScenes.map((scene: any) => scene.hash));
     expect(DB.steps.size).toBe(afterCreate);
+    const externalJobId = body.duplicateScenes[0].jobId as string;
+    await DB.run('DELETE FROM jobs WHERE id=?', [externalJobId]);
+    const stableRetry = await customerSubmit('overlap', 20, 40);
+    expect(stableRetry.status).toBe(200);
+    expect(await stableRetry.json()).toEqual(body);
     const quotaWrites = DB.statements.filter(({ sql }) => sql.startsWith('UPDATE access_codes SET quota_used=quota_used+'));
     expect(quotaWrites.at(-1)?.args[0]).toBe(50);
   });
