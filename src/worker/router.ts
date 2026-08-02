@@ -778,6 +778,16 @@ export function createApp() {
       return "conflict";
     };
     if (existingJob && input) {
+      if (usesHashedScenes) {
+        let ready = false;
+        for (let attempt = 0; attempt < 8; attempt += 1) {
+          const manifest = await c.env.DB.prepare("SELECT (SELECT COUNT(*) FROM scenes WHERE job_id=?) AS scene_count,(SELECT COUNT(*) FROM wash_scene_uniques WHERE job_id=? AND ready=1) AS ready_count")
+            .bind(existingJob.id, existingJob.id).first<{ scene_count: number; ready_count: number }>();
+          if (Number(manifest?.scene_count) === scenes.length && Number(manifest?.ready_count) === scenes.length) { ready = true; break; }
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        if (!ready) return c.json({ error: "reservation-in-progress" }, 409);
+      }
       const outcome = await ensureExistingJob(existingJob, input);
       return outcome === "conflict" ? c.json({ error: "idempotency-conflict" }, 409) : existingResponse(existingJob);
     }

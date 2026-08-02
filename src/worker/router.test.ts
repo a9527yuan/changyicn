@@ -558,6 +558,13 @@ class Task3Db {
   failQuotaLedger = false;
   failJobDelete = false;
   removeUnreadyProducerOnRead = false;
+  holdNextSceneBatch = false;
+  private sceneBatchStartedResolve: (() => void) | null = null;
+  private sceneBatchReleaseResolve: (() => void) | null = null;
+  private sceneBatchStarted = new Promise<void>((resolve) => { this.sceneBatchStartedResolve = resolve; });
+  private sceneBatchRelease = new Promise<void>((resolve) => { this.sceneBatchReleaseResolve = resolve; });
+  waitForHeldSceneBatch() { return this.sceneBatchStarted; }
+  releaseHeldSceneBatch() { this.sceneBatchReleaseResolve?.(); }
   sceneBatchCount = 0;
   prepare(sql: string) { return new Task3Statement(this, sql); }
   async batch(batch: Task3Statement[]) {
@@ -565,6 +572,11 @@ class Task3Db {
     const isSceneBatch = batch.some(({ sql }) => sql.startsWith('INSERT INTO scenes') || sql.startsWith('INSERT INTO steps'));
     if (isSceneBatch) {
       this.sceneBatchCount += 1;
+      if (this.holdNextSceneBatch) {
+        this.holdNextSceneBatch = false;
+        this.sceneBatchStartedResolve?.();
+        await this.sceneBatchRelease;
+      }
       if (this.failSceneBatchNumber === this.sceneBatchCount) {
         this.failSceneBatchNumber = null;
         throw new Error('simulated scene batch failure');
@@ -591,6 +603,10 @@ class Task3Db {
   async first(sql: string, args: unknown[]) {
     if (sql.includes('FROM access_codes JOIN principals') && this.customerAccess) return { id: 'code-1', principal_id: 'customer-1', principal_status: 'active', status: 'active', expires_at: '2099-01-01T00:00:00.000Z', active_device_hash: null };
     if (sql.startsWith('UPDATE access_codes SET quota_used=quota_used+') && this.customerAccess) { this.statements.push({ sql, args }); return { cycle_number: 1, expires_at: '2099-01-01T00:00:00.000Z' }; }
+    if (sql.startsWith('SELECT (SELECT COUNT(*) FROM scenes WHERE job_id=')) return {
+      scene_count: [...this.scenes.values()].filter((scene) => scene.job_id === args[0]).length,
+      ready_count: [...this.uniques.values()].filter((row) => row.job_id === args[1] && Number(row.ready) === 1).length,
+    };
     if (sql.includes('FROM wash_scene_uniques')) {
       const key = `${args[0]}|${args[1]}|${args[2]}`; const row = this.uniques.get(key);
       if (!row) return null;
@@ -812,6 +828,22 @@ describe('full workbench batch extensions', () => {
     const response = await createApp().request('/api/jobs', task3Request(task3Input({ submitKey: 'retry', productHash: product, scenes: [{ name: 'one.png', hash }], supportReferences: [] })), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never);
     expect(await response.json()).toMatchObject({ id: null, status: 'duplicate', duplicateScenes: [{ jobId: producer.id, jobStatus: 'stopped' }] });
     expect(DB.uniques.get(`owner|${product}|${hash}`)?.job_id).toBe(producer.id);
+  });
+
+  it('does not run legacy repair when the same hashed submit key is still reserving', async () => {
+    const DB = new Task3Db(); DB.holdNextSceneBatch = true;
+    const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const input = task3Input({ productHash: 'a'.repeat(64), scenes: [{ name: 'one.png', hash: '1'.repeat(64) }], supportReferences: [] });
+    const firstPromise = createApp().request('/api/jobs', task3Request(input), env);
+    await DB.waitForHeldSceneBatch();
+    const second = await createApp().request('/api/jobs', task3Request(input), env);
+    const sceneCountBeforeRelease = DB.scenes.size; const stepCountBeforeRelease = DB.steps.size;
+    DB.releaseHeldSceneBatch();
+    const first = await firstPromise;
+    expect(second.status).toBe(409);
+    expect(await second.json()).toEqual({ error: 'reservation-in-progress' });
+    expect([sceneCountBeforeRelease, stepCountBeforeRelease]).toEqual([0, 0]);
+    expect(first.status).toBe(201);
   });
 
   it('never leaves an empty draft when deleting an all-race-lost temporary job fails', async () => {
