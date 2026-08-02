@@ -322,6 +322,51 @@ describe("WashStudio", () => {
     expect(api.confirmBatchJob).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["an omitted selected hash", (inputs: Array<{ name: string; hash: string }>) => ({
+      id: "job-invalid", status: "draft", newScenes: [{ id: "new-0", position: 0, sourceName: inputs[0].name, hash: inputs[0].hash }], duplicateScenes: [],
+    })],
+    ["an unknown duplicate hash", (_inputs: Array<{ name: string; hash: string }>) => ({
+      id: null, status: "duplicate", newScenes: [], duplicateScenes: [{ hash: "f".repeat(64), sourceName: "unknown.jpg", jobId: "old", sceneId: "old-scene", jobStatus: "completed" }],
+    })],
+    ["a repeated duplicate hash", (inputs: Array<{ name: string; hash: string }>) => ({
+      id: null, status: "duplicate", newScenes: [], duplicateScenes: [0, 1].map((index) => ({ hash: inputs[0].hash, sourceName: inputs[index].name, jobId: "old", sceneId: `old-${index}`, jobStatus: "completed" })),
+    })],
+    ["a hash shared by new and duplicate scenes", (inputs: Array<{ name: string; hash: string }>) => ({
+      id: "job-invalid", status: "draft", newScenes: [{ id: "new-0", position: 0, sourceName: inputs[0].name, hash: inputs[0].hash }], duplicateScenes: inputs.map((scene, index) => ({ hash: scene.hash, sourceName: scene.name, jobId: "old", sceneId: `old-${index}`, jobStatus: "completed" })),
+    })],
+    ["a null draft id", (inputs: Array<{ name: string; hash: string }>) => ({
+      id: null, status: "draft", newScenes: [], duplicateScenes: inputs.map((scene, index) => ({ hash: scene.hash, sourceName: scene.name, jobId: "old", sceneId: `old-${index}`, jobStatus: "completed" })),
+    })],
+    ["a non-null duplicate id", (inputs: Array<{ name: string; hash: string }>) => ({
+      id: "job-invalid", status: "duplicate", newScenes: [], duplicateScenes: inputs.map((scene, index) => ({ hash: scene.hash, sourceName: scene.name, jobId: "old", sceneId: `old-${index}`, jobStatus: "completed" })),
+    })],
+    ["new scenes under duplicate status", (inputs: Array<{ name: string; hash: string }>) => ({
+      id: null, status: "duplicate", newScenes: [{ id: "new-0", position: 0, sourceName: inputs[0].name, hash: inputs[0].hash }], duplicateScenes: [{ hash: inputs[1].hash, sourceName: inputs[1].name, jobId: "old", sceneId: "old-1", jobStatus: "completed" }],
+    })],
+    ["no new scenes under draft status", (inputs: Array<{ name: string; hash: string }>) => ({
+      id: "job-invalid", status: "draft", newScenes: [], duplicateScenes: inputs.map((scene, index) => ({ hash: scene.hash, sourceName: scene.name, jobId: "old", sceneId: `old-${index}`, jobStatus: "completed" })),
+    })],
+  ])("rejects a hashed response with %s before any upload", async (_label, makeContract) => {
+    const api = apiMock();
+    api.createBatchJob.mockImplementation(async (input: CreateBatchJobInput) => {
+      const inputs = input.scenes as Array<{ name: string; hash: string }>;
+      const contract = makeContract(inputs);
+      return { ...contract, sceneCount: contract.newScenes.length, references: [] } as never;
+    });
+    render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} />);
+    await choose("选择主产品图片", [file("sofa.png", "product")]);
+    await choose("选择场景图片", [file("1.jpg", "scene-1"), file("2.jpg", "scene-2")]);
+    fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+
+    expect(await screen.findByText(/服务器返回的上传契约无效/)).toBeInTheDocument();
+    expect(api.uploadBatchMain).not.toHaveBeenCalled();
+    expect(api.uploadBatchSupport).not.toHaveBeenCalled();
+    expect(api.uploadBatchScene).not.toHaveBeenCalled();
+    expect(api.confirmBatchJob).not.toHaveBeenCalled();
+  });
+
   it("restores a created draft and retries only missing uploads without creating another job", async () => {
     const now = Date.now();
     const asset = (name: string, uploadStatus: "uploaded" | "failed", remoteId: string) => ({

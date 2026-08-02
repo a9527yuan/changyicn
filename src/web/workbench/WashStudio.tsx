@@ -111,6 +111,42 @@ function invalidContract(detail: string): Error {
 
 const SHA256 = /^[0-9a-f]{64}$/;
 
+function validateHashedContract(draft: WashDraft, created: CreatedBatchJob): void {
+  if (!("newScenes" in created)) return;
+  const raw = created as unknown as Record<string, unknown>;
+  if (!Array.isArray(raw.newScenes) || !Array.isArray(raw.duplicateScenes)) throw invalidContract("去重场景清单缺失");
+  const validIdentity = (raw.status === "draft" && typeof raw.id === "string" && !!raw.id.trim())
+    || (raw.status === "duplicate" && raw.id === null);
+  if (!validIdentity) throw invalidContract("任务 ID 与状态不一致");
+  if ((raw.status === "draft" && raw.newScenes.length === 0) || (raw.status === "duplicate" && raw.newScenes.length !== 0)) throw invalidContract("任务状态与新增场景不一致");
+  if (!Number.isInteger(raw.sceneCount) || raw.sceneCount !== raw.newScenes.length) throw invalidContract("新增场景数量不一致");
+
+  const selectedHashes = new Set(draft.scenes.filter((asset) => asset.selected !== false).map((asset) => asset.hash));
+  const newHashes = new Set<string>();
+  for (const item of raw.newScenes as Array<Record<string, unknown>>) {
+    if (typeof item.id !== "string" || !item.id.trim()) throw invalidContract("新增场景 ID 缺失");
+    if (typeof item.hash !== "string" || !SHA256.test(item.hash) || !selectedHashes.has(item.hash) || newHashes.has(item.hash)) {
+      throw invalidContract("新增场景 hash 缺失、非法、重复或不匹配");
+    }
+    newHashes.add(item.hash);
+  }
+
+  const duplicateHashes = new Set<string>();
+  for (const item of raw.duplicateScenes as Array<Record<string, unknown>>) {
+    if (typeof item.jobId !== "string" || !item.jobId.trim() || typeof item.sceneId !== "string" || !item.sceneId.trim()) {
+      throw invalidContract("重复场景任务或场景 ID 缺失");
+    }
+    if (typeof item.hash !== "string" || !SHA256.test(item.hash) || !selectedHashes.has(item.hash) || duplicateHashes.has(item.hash) || newHashes.has(item.hash)) {
+      throw invalidContract("重复场景 hash 缺失、非法、重复或与新增场景重叠");
+    }
+    duplicateHashes.add(item.hash);
+  }
+  if (newHashes.size + duplicateHashes.size !== selectedHashes.size
+    || [...selectedHashes].some((hash) => !newHashes.has(hash) && !duplicateHashes.has(hash))) {
+    throw invalidContract("场景 hash 清单未精确覆盖本次选择");
+  }
+}
+
 function applyCreatedContract(draft: WashDraft, created: CreatedBatchJob, expectedJobId?: string): WashDraft {
   if (typeof created.id !== "string" || !created.id.trim()) throw invalidContract("任务 ID 缺失");
   if (expectedJobId && created.id !== expectedJobId) throw invalidContract("任务 ID 与已恢复草稿不一致");
@@ -495,6 +531,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
         setCurrentStatus(jobId ? "正在恢复上传契约…" : "正在创建任务草稿…");
         const created = await api.createBatchJob(createInput(current), execution.controller.signal);
         if (!isCurrentExecution(execution)) return;
+        validateHashedContract(current, created);
         if ("newScenes" in created) {
           setDedupeResult({ newCount: created.newScenes.length, duplicates: created.duplicateScenes });
           if (created.id === null) {

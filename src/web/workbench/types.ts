@@ -103,15 +103,13 @@ export type NewBatchScene = {
 };
 
 type HashedBatchJobBase = {
-  sceneCount: number;
-  newScenes: NewBatchScene[];
   duplicateScenes: DuplicateBatchScene[];
   references: Array<{ id: string; position: number; originalName: string }>;
 };
 
 export type CreatedBatchJob = (HashedBatchJobBase & (
-  | { id: string; status: "draft" }
-  | { id: null; status: "duplicate" }
+  | { id: string; status: "draft"; sceneCount: number; newScenes: NewBatchScene[] }
+  | { id: null; status: "duplicate"; sceneCount: 0; newScenes: [] }
 )) | {
   id: string;
   status: "draft";
