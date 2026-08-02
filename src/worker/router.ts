@@ -698,7 +698,7 @@ export function createApp() {
     const owner = c.get("owner");
     const submitKey = input?.submitKey ?? null;
     type ExistingBatchJob = { id: string; status: string; keep_replacement: number; submit_payload_hash: string | null; conflict_strategy: string; display_name: string | null; model: string | null; custom_instructions: string | null };
-    type ExistingScene = { id: string; position: number; source_name: string };
+    type ExistingScene = { id: string; position: number; source_name: string; source_asset_hash?: string | null };
     type ExistingStep = { scene_id: string; step_index: number; kind: string };
     const findExistingJob = () => submitKey
       ? c.env.DB.prepare("SELECT id,status,keep_replacement,submit_payload_hash,conflict_strategy,display_name,model,custom_instructions FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<ExistingBatchJob>()
@@ -707,13 +707,18 @@ export function createApp() {
     const existingResponse = async (job: { id: string; status: string }) => {
       const [refs, existingScenes] = await Promise.all([
         c.env.DB.prepare("SELECT id,position,original_name FROM job_support_references WHERE job_id=? ORDER BY position").bind(job.id).all<{ id: string; position: number; original_name: string }>(),
-        c.env.DB.prepare("SELECT id,position,source_name FROM scenes WHERE job_id=? ORDER BY position").bind(job.id).all<ExistingScene>(),
+        c.env.DB.prepare("SELECT id,position,source_name,source_asset_hash FROM scenes WHERE job_id=? ORDER BY position").bind(job.id).all<ExistingScene>(),
       ]);
-      return c.json({
+      const responseScenes = existingScenes.results.map((scene) => ({ id: scene.id, position: Number(scene.position), sourceName: scene.source_name }));
+      return c.json(usesHashedScenes ? {
+        id: job.id, status: job.status, sceneCount: responseScenes.length,
+        newScenes: responseScenes.map((scene, position) => ({ ...scene, hash: existingScenes.results[position].source_asset_hash })), duplicateScenes: [],
+        references: refs.results.map((ref) => ({ id: ref.id, position: Number(ref.position), originalName: ref.original_name })),
+      } : {
         id: job.id,
         status: job.status,
         sceneCount: existingScenes.results.length,
-        scenes: existingScenes.results.map((scene) => ({ id: scene.id, position: Number(scene.position), sourceName: scene.source_name })),
+        scenes: responseScenes,
         references: refs.results.map((ref) => ({ id: ref.id, position: Number(ref.position), originalName: ref.original_name })),
       });
     };
@@ -777,10 +782,27 @@ export function createApp() {
       return outcome === "conflict" ? c.json({ error: "idempotency-conflict" }, 409) : existingResponse(existingJob);
     }
 
+    type DuplicateScene = { hash: string; sourceName: string; jobId: string; sceneId: string; jobStatus: string };
+    const duplicateScenes: DuplicateScene[] = [];
+    let sceneInputs = scenes.map((sourceName, position) => ({ sourceName, position, hash: sceneHashes?.[position] ?? null }));
+    if (usesHashedScenes) {
+      const productHash = raw.productHash as string;
+      const inspected = await Promise.all(sceneInputs.map(async (scene) => ({
+        scene,
+        existing: await c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
+          .bind(owner, productHash, scene.hash).first<{ job_id: string; scene_id: string; source_name: string; job_status: string }>(),
+      })));
+      sceneInputs = inspected.filter(({ existing }) => !existing).map(({ scene }, position) => ({ ...scene, position }));
+      inspected.filter(({ existing }) => existing).forEach(({ scene, existing }) => duplicateScenes.push({
+        hash: scene.hash!, sourceName: scene.sourceName, jobId: existing!.job_id, sceneId: existing!.scene_id, jobStatus: existing!.job_status,
+      }));
+      if (!sceneInputs.length) return c.json({ id: null, status: "duplicate", sceneCount: 0, newScenes: [], duplicateScenes, references: [] });
+    }
+
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const accessCodeId = c.get("accessCodeId");
-    const generationCount = scenes.length * 5;
+    let generationCount = sceneInputs.length * 5;
     let accessExpiresAt: string | null = null, quotaCycle: number | null = null;
     if (c.get("actorKind") === "customer") {
       const quota = await c.env.DB.prepare("UPDATE access_codes SET quota_used=quota_used+?,updated_at=? WHERE id=? AND status='active' AND expires_at>? AND quota_used+?<=quota_total RETURNING expires_at,cycle_number").bind(generationCount, now, accessCodeId, now, generationCount).first<{ expires_at: string; cycle_number: number }>();
@@ -789,30 +811,45 @@ export function createApp() {
     }
 
     const keepReplacementValue = input ? 1 : raw.keepReplacement === true ? 1 : 0;
-    const createdScenes: Array<{ id: string; position: number; sourceName: string }> = [];
+    const createdScenes: Array<{ id: string; position: number; sourceName: string; hash: string | null }> = [];
     const references = (input?.supportReferences ?? []).map((originalName, position) => ({ id: crypto.randomUUID(), position, originalName }));
     const metadata: D1PreparedStatement[] = [
       accessCodeId
-        ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,access_code_id,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, now, now)
-        : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, now, now),
+        ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,access_code_id,expires_at,main_asset_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, usesHashedScenes ? raw.productHash : null, now, now)
+        : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,main_asset_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, usesHashedScenes ? raw.productHash : null, now, now),
       ...references.map((reference) => c.env.DB.prepare("INSERT INTO job_support_references(id,job_id,position,original_name,asset_key) VALUES(?,?,?,?,NULL)").bind(reference.id, id, reference.position, reference.originalName)),
     ];
-    if (accessCodeId) metadata.push(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
+    if (accessCodeId && !usesHashedScenes) metadata.push(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
 
     try {
       await c.env.DB.batch(metadata);
-      for (let offset = 0; offset < scenes.length; offset += 20) {
+      const chunkSize = usesHashedScenes ? 1 : 20;
+      for (let offset = 0; offset < sceneInputs.length; offset += chunkSize) {
         const statements: D1PreparedStatement[] = [];
-        scenes.slice(offset, offset + 20).forEach((sourceName, chunkIndex) => {
-          const position = offset + chunkIndex;
+        const chunkScenes: Array<{ id: string; position: number; sourceName: string; hash: string | null }> = [];
+        sceneInputs.slice(offset, offset + chunkSize).forEach((scene) => {
+          const { sourceName, position } = scene;
           const sceneId = crypto.randomUUID();
-          createdScenes.push({ id: sceneId, position, sourceName: sourceName as string });
-          statements.push(c.env.DB.prepare("INSERT INTO scenes(id,job_id,position,source_name,group_name) VALUES(?,?,?,?,?)").bind(sceneId, id, position, sourceName, safeGroupName(sourceName as string)));
-          buildScenePlan(sourceName as string, true).forEach((step, stepIndex) => statements.push(c.env.DB.prepare("INSERT INTO steps(id,job_id,scene_id,step_index,kind,output_name) VALUES(?,?,?,?,?,?)").bind(crypto.randomUUID(), id, sceneId, stepIndex, step.kind, step.outputName)));
+          chunkScenes.push({ id: sceneId, ...scene });
+          statements.push(c.env.DB.prepare("INSERT INTO scenes(id,job_id,position,source_name,group_name,source_asset_hash) VALUES(?,?,?,?,?,?)").bind(sceneId, id, position, sourceName, safeGroupName(sourceName), scene.hash));
+          buildScenePlan(sourceName, true).forEach((step, stepIndex) => statements.push(c.env.DB.prepare("INSERT INTO steps(id,job_id,scene_id,step_index,kind,output_name) VALUES(?,?,?,?,?,?)").bind(crypto.randomUUID(), id, sceneId, stepIndex, step.kind, step.outputName)));
+          if (usesHashedScenes) statements.push(c.env.DB.prepare("INSERT INTO wash_scene_uniques(owner_id,product_hash,scene_hash,job_id,scene_id,created_at) VALUES(?,?,?,?,?,?)").bind(owner, raw.productHash, scene.hash, id, sceneId, now));
         });
-        await c.env.DB.batch(statements);
+        try {
+          await c.env.DB.batch(statements);
+          createdScenes.push(...chunkScenes.map(({ id: sceneId, position, sourceName, hash }) => ({ id: sceneId, position, sourceName, hash })));
+        } catch (error) {
+          if (!usesHashedScenes || !(error instanceof Error) || !/unique/i.test(error.message)) throw error;
+          const scene = sceneInputs[offset];
+          const winner = await c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
+            .bind(owner, raw.productHash, scene.hash).first<{ job_id: string; scene_id: string; source_name: string; job_status: string }>();
+          if (!winner) throw error;
+          duplicateScenes.push({ hash: scene.hash!, sourceName: scene.sourceName, jobId: winner.job_id, sceneId: winner.scene_id, jobStatus: winner.job_status });
+          generationCount -= 5;
+          if (accessCodeId) await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-5),updated_at=? WHERE id=?").bind(now, accessCodeId).run();
+        }
       }
     } catch (error) {
       const uniqueConflict = error instanceof Error && /unique/i.test(error.message);
@@ -826,7 +863,15 @@ export function createApp() {
       }
       throw error;
     }
-    return c.json({ id, status: "draft", sceneCount: scenes.length, scenes: createdScenes, references }, 201);
+    if (usesHashedScenes && !createdScenes.length) {
+      await c.env.DB.prepare("DELETE FROM jobs WHERE id=?").bind(id).run();
+      return c.json({ id: null, status: "duplicate", sceneCount: 0, newScenes: [], duplicateScenes, references: [] });
+    }
+    if (usesHashedScenes && accessCodeId) await c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now).run();
+    const responseScenes = createdScenes.map(({ hash, ...scene }) => ({ ...scene, ...(usesHashedScenes ? { hash } : {}) }));
+    return c.json(usesHashedScenes
+      ? { id, status: "draft", sceneCount: responseScenes.length, newScenes: responseScenes, duplicateScenes, references }
+      : { id, status: "draft", sceneCount: scenes.length, scenes: createdScenes, references }, 201);
   });
   app.put("/api/jobs/:id/assets/:scope/:assetId", async (c) => {
     const { id, scope, assetId } = c.req.param();

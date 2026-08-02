@@ -542,12 +542,14 @@ class Task3Db {
   references = new Map<string, TraceRow>();
   scenes = new Map<string, TraceRow>();
   steps = new Map<string, TraceRow>();
+  uniques = new Map<string, TraceRow>();
   batches: Task3Statement[][] = [];
   statements: Array<{ sql: string; args: unknown[] }> = [];
   retryStep: TraceRow | null = null;
   retryJob: TraceRow | null = null;
   claimStep: TraceRow | null = null;
   staffPrincipal: string | null = null;
+  customerAccess = false;
   raceOnInsert = false;
   concurrentWinner: TraceRow | null = null;
   failSceneBatchNumber: number | null = null;
@@ -570,10 +572,11 @@ class Task3Db {
       references: new Map([...this.references].map(([key, value]) => [key, { ...value }])),
       scenes: new Map([...this.scenes].map(([key, value]) => [key, { ...value }])),
       steps: new Map([...this.steps].map(([key, value]) => [key, { ...value }])),
+      uniques: new Map([...this.uniques].map(([key, value]) => [key, { ...value }])),
     };
     try { for (const statement of batch) await statement.run(); }
     catch (error) {
-      this.jobs = snapshots.jobs; this.references = snapshots.references; this.scenes = snapshots.scenes; this.steps = snapshots.steps;
+      this.jobs = snapshots.jobs; this.references = snapshots.references; this.scenes = snapshots.scenes; this.steps = snapshots.steps; this.uniques = snapshots.uniques;
       if (this.concurrentWinner) {
         const winner = this.concurrentWinner; this.concurrentWinner = null;
         this.jobs.set(`${winner.owner_id}|${winner.submit_key}`, winner); this.jobs.set(String(winner.id), winner);
@@ -583,6 +586,9 @@ class Task3Db {
     return [];
   }
   async first(sql: string, args: unknown[]) {
+    if (sql.includes('FROM access_codes JOIN principals') && this.customerAccess) return { id: 'code-1', principal_id: 'customer-1', principal_status: 'active', status: 'active', expires_at: '2099-01-01T00:00:00.000Z', active_device_hash: null };
+    if (sql.startsWith('UPDATE access_codes SET quota_used=quota_used+') && this.customerAccess) { this.statements.push({ sql, args }); return { cycle_number: 1, expires_at: '2099-01-01T00:00:00.000Z' }; }
+    if (sql.includes('FROM wash_scene_uniques')) return this.uniques.get(`${args[0]}|${args[1]}|${args[2]}`) ?? null;
     if (sql.includes('FROM staff_credentials') && this.staffPrincipal) return { principal_id: this.staffPrincipal, principal_status: 'active', credential_status: 'active', trusted_device_hash: null };
     if (sql.includes('FROM jobs') && sql.includes('submit_key')) return [...this.jobs.values()].find((job) => job.owner_id === args[0] && job.submit_key === args[1]) ?? null;
     if (sql.startsWith("UPDATE steps SET status='claimed'") && sql.includes('RETURNING')) return this.claimStep ? { id: this.claimStep.id, job_id: this.claimStep.job_id } : null;
@@ -632,11 +638,16 @@ class Task3Db {
     } else if (sql.startsWith('INSERT INTO scenes')) {
       const [id, job_id, position, source_name, group_name] = args;
       if ([...this.scenes.values()].some((scene) => scene.job_id === job_id && scene.position === position)) throw new Error('UNIQUE constraint failed: scenes.job_id, position');
-      this.scenes.set(String(id), { id, job_id, position, source_name, group_name, source_asset_key: null });
+      this.scenes.set(String(id), { id, job_id, position, source_name, group_name, source_asset_hash: args[5] ?? null, source_asset_key: null });
     } else if (sql.startsWith('INSERT INTO steps')) {
       const [id, job_id, scene_id, step_index, kind, output_name] = args;
       if ([...this.steps.values()].some((step) => step.scene_id === scene_id && step.step_index === step_index)) throw new Error('UNIQUE constraint failed: steps.scene_id, step_index');
       this.steps.set(String(id), { id, job_id, scene_id, step_index, kind, output_name, status: 'pending' });
+    } else if (sql.startsWith('INSERT INTO wash_scene_uniques')) {
+      const [owner_id, product_hash, scene_hash, job_id, scene_id] = args;
+      const key = `${owner_id}|${product_hash}|${scene_hash}`;
+      if (this.uniques.has(key)) throw new Error('UNIQUE constraint failed: wash_scene_uniques.owner_id, wash_scene_uniques.product_hash, wash_scene_uniques.scene_hash');
+      this.uniques.set(key, { owner_id, product_hash, scene_hash, job_id, scene_id, source_name: this.scenes.get(String(scene_id))?.source_name, job_status: this.jobs.get(String(job_id))?.status });
     } else if (sql.startsWith('UPDATE staff_credentials')) return { meta: { changes: 1 } };
     else if (sql.startsWith('UPDATE job_support_references SET asset_key=NULL')) {
       const [referenceId, jobId, expected] = args; const ref = this.references.get(String(referenceId));
@@ -702,8 +713,43 @@ describe('full workbench batch extensions', () => {
       scenes: [{ name: ' 20.png ', hash: 'b'.repeat(64) }, { name: '31.png', hash: 'c'.repeat(64) }],
     })), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never);
     expect(response.status).toBe(201);
-    expect((await response.json() as any).scenes.map((scene: any) => scene.sourceName)).toEqual(['20.png', '31.png']);
+    expect((await response.json() as any).newScenes.map((scene: any) => scene.sourceName)).toEqual(['20.png', '31.png']);
     expect(DB.steps.size).toBe(10);
+  });
+
+  it('reserves only the ten new scenes from a 20..40 overlap and creates fifty steps', async () => {
+    const DB = new Task3Db(); DB.customerAccess = true; const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const hash = (value: number) => value.toString(16).padStart(64, '0');
+    const customerHeaders = { 'X-Access-Code': 'CUSTOMER', 'X-Device-Id': 'browser' };
+    const customerSubmit = (key: string, from: number, to: number) => createApp().request('/api/jobs', task3Request(task3Input({
+      submitKey: key, productHash: 'a'.repeat(64), supportReferences: [],
+      scenes: Array.from({ length: to - from + 1 }, (_, index) => ({ name: `${from + index}.png`, hash: hash(from + index) })),
+    }), customerHeaders), env);
+    expect((await customerSubmit('original', 1, 30)).status).toBe(201);
+    const before = DB.steps.size;
+    const response = await customerSubmit('overlap', 20, 40); const body = await response.json() as any;
+    expect(response.status).toBe(201);
+    expect(body.newScenes).toHaveLength(10);
+    expect(body.duplicateScenes).toHaveLength(11);
+    expect(DB.steps.size - before).toBe(50);
+    const quotaWrites = DB.statements.filter(({ sql }) => sql.startsWith('UPDATE access_codes SET quota_used=quota_used+'));
+    expect(quotaWrites.at(-1)?.args[0]).toBe(50);
+  });
+
+  it('dedupes reordered scenes, treats another product as new, and reserves a concurrent triple once', async () => {
+    const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const scenes = [{ name: 'one.png', hash: '1'.repeat(64) }, { name: 'two.png', hash: '2'.repeat(64) }];
+    const submit = (submitKey: string, productHash: string, values = scenes) => createApp().request('/api/jobs', task3Request(task3Input({ submitKey, productHash, scenes: values, supportReferences: [] })), env);
+    expect((await submit('first', 'a'.repeat(64))).status).toBe(201);
+    const reordered = await submit('reordered', 'a'.repeat(64), [...scenes].reverse());
+    expect(await reordered.json()).toMatchObject({ id: null, status: 'duplicate', newScenes: [], duplicateScenes: [{ hash: '2'.repeat(64) }, { hash: '1'.repeat(64) }] });
+    const other = await submit('other-product', 'b'.repeat(64));
+    expect((await other.json() as any).newScenes).toHaveLength(2);
+    const triple = [{ name: 'three.png', hash: '3'.repeat(64) }];
+    const [left, right] = await Promise.all([submit('race-left', 'a'.repeat(64), triple), submit('race-right', 'a'.repeat(64), triple)]);
+    const bodies = await Promise.all([left.json(), right.json()]) as any[];
+    expect(bodies.flatMap((body) => body.newScenes)).toHaveLength(1);
+    expect(bodies.flatMap((body) => body.duplicateScenes)).toHaveLength(1);
   });
 
   it('creates idempotently with fixed five steps and ordered support metadata', async () => {
