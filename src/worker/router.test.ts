@@ -555,6 +555,9 @@ class Task3Db {
   failSceneBatchNumber: number | null = null;
   failSupportFinalize = false;
   failSupportRollback = false;
+  failQuotaLedger = false;
+  failJobDelete = false;
+  removeReservingProducerOnRead = false;
   sceneBatchCount = 0;
   prepare(sql: string) { return new Task3Statement(this, sql); }
   async batch(batch: Task3Statement[]) {
@@ -588,7 +591,15 @@ class Task3Db {
   async first(sql: string, args: unknown[]) {
     if (sql.includes('FROM access_codes JOIN principals') && this.customerAccess) return { id: 'code-1', principal_id: 'customer-1', principal_status: 'active', status: 'active', expires_at: '2099-01-01T00:00:00.000Z', active_device_hash: null };
     if (sql.startsWith('UPDATE access_codes SET quota_used=quota_used+') && this.customerAccess) { this.statements.push({ sql, args }); return { cycle_number: 1, expires_at: '2099-01-01T00:00:00.000Z' }; }
-    if (sql.includes('FROM wash_scene_uniques')) return this.uniques.get(`${args[0]}|${args[1]}|${args[2]}`) ?? null;
+    if (sql.includes('FROM wash_scene_uniques')) {
+      const key = `${args[0]}|${args[1]}|${args[2]}`; const row = this.uniques.get(key);
+      if (!row) return null;
+      const job = this.jobs.get(String(row.job_id)); const result = { ...row, job_status: job?.status ?? row.job_status };
+      if (result.job_status === 'reserving' && this.removeReservingProducerOnRead) {
+        this.removeReservingProducerOnRead = false; this.jobs.delete(String(row.job_id)); this.uniques.delete(key);
+      }
+      return result;
+    }
     if (sql.includes('FROM staff_credentials') && this.staffPrincipal) return { principal_id: this.staffPrincipal, principal_status: 'active', credential_status: 'active', trusted_device_hash: null };
     if (sql.includes('FROM jobs') && sql.includes('submit_key')) return [...this.jobs.values()].find((job) => job.owner_id === args[0] && job.submit_key === args[1]) ?? null;
     if (sql.startsWith("UPDATE steps SET status='claimed'") && sql.includes('RETURNING')) return this.claimStep ? { id: this.claimStep.id, job_id: this.claimStep.job_id } : null;
@@ -648,6 +659,19 @@ class Task3Db {
       const key = `${owner_id}|${product_hash}|${scene_hash}`;
       if (this.uniques.has(key)) throw new Error('UNIQUE constraint failed: wash_scene_uniques.owner_id, wash_scene_uniques.product_hash, wash_scene_uniques.scene_hash');
       this.uniques.set(key, { owner_id, product_hash, scene_hash, job_id, scene_id, source_name: this.scenes.get(String(scene_id))?.source_name, job_status: this.jobs.get(String(job_id))?.status });
+    } else if (sql.startsWith('INSERT INTO quota_ledger') && this.failQuotaLedger) {
+      throw new Error('quota-ledger-failed');
+    } else if (sql.startsWith("UPDATE jobs SET status='stopped'") && sql.includes("status='reserving'")) {
+      const job = this.jobs.get(String(args[1])); if (job?.status === 'reserving') job.status = 'stopped';
+    } else if (sql.startsWith("UPDATE jobs SET status='draft'") && sql.includes("status='reserving'")) {
+      const job = this.jobs.get(String(args[1])); if (job?.status === 'reserving') job.status = 'draft';
+    } else if (sql.startsWith('DELETE FROM jobs WHERE id=')) {
+      if (this.failJobDelete) throw new Error('job-delete-failed');
+      const jobId = String(args[0]); const job = this.jobs.get(jobId); this.jobs.delete(jobId);
+      if (job) this.jobs.delete(`${job.owner_id}|${job.submit_key}`);
+      for (const [key, row] of this.uniques) if (row.job_id === jobId) this.uniques.delete(key);
+      for (const [key, row] of this.scenes) if (row.job_id === jobId) this.scenes.delete(key);
+      for (const [key, row] of this.steps) if (row.job_id === jobId) this.steps.delete(key);
     } else if (sql.startsWith('UPDATE staff_credentials')) return { meta: { changes: 1 } };
     else if (sql.startsWith('UPDATE job_support_references SET asset_key=NULL')) {
       const [referenceId, jobId, expected] = args; const ref = this.references.get(String(referenceId));
@@ -750,6 +774,51 @@ describe('full workbench batch extensions', () => {
     const bodies = await Promise.all([left.json(), right.json()]) as any[];
     expect(bodies.flatMap((body) => body.newScenes)).toHaveLength(1);
     expect(bodies.flatMap((body) => body.duplicateScenes)).toHaveLength(1);
+  });
+
+  it('compensates quota and removes reservations when the customer ledger write fails', async () => {
+    const DB = new Task3Db(); DB.customerAccess = true; DB.failQuotaLedger = true;
+    const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const response = await createApp().request('/api/jobs', task3Request(task3Input({
+      productHash: 'a'.repeat(64), scenes: [{ name: 'one.png', hash: '1'.repeat(64) }], supportReferences: [],
+    }), { 'X-Access-Code': 'CUSTOMER', 'X-Device-Id': 'browser' }), env);
+    expect(response.status).toBe(500);
+    expect(DB.statements.some(({ sql, args }) => sql.startsWith('UPDATE access_codes SET quota_used=MAX') && args.includes(5))).toBe(true);
+    expect(DB.uniques.size).toBe(0);
+    expect([...DB.jobs.values()].some((job) => job.status === 'draft')).toBe(false);
+  });
+
+  it('does not accept an unfinished producer and reserves after that producer fails', async () => {
+    const DB = new Task3Db(); const hash = '1'.repeat(64); const product = 'a'.repeat(64);
+    const producer = { id: 'failed-producer', status: 'reserving', owner_id: 'owner', submit_key: 'winner' };
+    DB.jobs.set('failed-producer', producer); DB.jobs.set('owner|winner', producer);
+    DB.scenes.set('failed-scene', { id: 'failed-scene', job_id: 'failed-producer', source_name: 'one.png' });
+    DB.uniques.set(`owner|${product}|${hash}`, { owner_id: 'owner', product_hash: product, scene_hash: hash, job_id: 'failed-producer', scene_id: 'failed-scene', source_name: 'one.png', job_status: 'reserving' });
+    DB.removeReservingProducerOnRead = true;
+    const response = await createApp().request('/api/jobs', task3Request(task3Input({ submitKey: 'loser', productHash: product, scenes: [{ name: 'one.png', hash }], supportReferences: [] })), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never);
+    const body = await response.json() as any;
+    expect(response.status).toBe(201);
+    expect(body.newScenes).toHaveLength(1);
+    expect(body.duplicateScenes).toHaveLength(0);
+    expect(DB.uniques.get(`owner|${product}|${hash}`)?.job_id).toBe(body.id);
+  });
+
+  it('never leaves an empty draft when deleting an all-race-lost temporary job fails', async () => {
+    const DB = new Task3Db(); DB.failJobDelete = true;
+    const product = 'a'.repeat(64), hash = '1'.repeat(64);
+    const originalBatch = DB.batch.bind(DB); let raced = false;
+    DB.batch = async (batch: Task3Statement[]) => {
+      if (!raced && batch.some(({ sql }) => sql.startsWith('INSERT INTO wash_scene_uniques'))) {
+        raced = true; const winner = { id: 'winner', status: 'draft', owner_id: 'owner', submit_key: 'winner' };
+        DB.jobs.set('winner', winner); DB.scenes.set('winner-scene', { id: 'winner-scene', job_id: 'winner', source_name: 'one.png' });
+        DB.uniques.set(`owner|${product}|${hash}`, { owner_id: 'owner', product_hash: product, scene_hash: hash, job_id: 'winner', scene_id: 'winner-scene', source_name: 'one.png', job_status: 'draft' });
+      }
+      return originalBatch(batch);
+    };
+    const response = await createApp().request('/api/jobs', task3Request(task3Input({ submitKey: 'loser', productHash: product, scenes: [{ name: 'one.png', hash }], supportReferences: [] })), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never);
+    expect(response.status).toBe(200);
+    expect((await response.json() as any).status).toBe('duplicate');
+    expect([...DB.jobs.values()].filter((job) => job.id !== 'winner').every((job) => job.status !== 'draft')).toBe(true);
   });
 
   it('creates idempotently with fixed five steps and ordered support metadata', async () => {
