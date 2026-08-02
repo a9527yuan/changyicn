@@ -3,6 +3,73 @@ import unittest
 from pathlib import Path
 
 
+def unique_index_columns(connection, table):
+    unique_indexes = [
+        row[1]
+        for row in connection.execute(f"PRAGMA index_list({table})")
+        if row[2]
+    ]
+    return max(
+        ([row[2] for row in connection.execute(f"PRAGMA index_info({index})")] for index in unique_indexes),
+        key=len,
+    )
+
+
+class ProductSceneDeduplicationMigrationTests(unittest.TestCase):
+    def test_adds_hash_columns_unique_mapping_and_job_cascade(self):
+        db = sqlite3.connect(":memory:")
+        migrations = Path(__file__).parents[2] / "migrations"
+        for migration in sorted(migrations.glob("*.sql")):
+            db.executescript(migration.read_text(encoding="utf-8"))
+
+        job_columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        scene_columns = {row[1] for row in db.execute("PRAGMA table_info(scenes)")}
+        self.assertIn("main_asset_hash", job_columns)
+        self.assertIn("source_asset_hash", scene_columns)
+        self.assertEqual(
+            ["owner_id", "product_hash", "scene_hash"],
+            unique_index_columns(db, "wash_scene_uniques"),
+        )
+        foreign_keys = {
+            row[3]: (row[2], row[6])
+            for row in db.execute("PRAGMA foreign_key_list(wash_scene_uniques)")
+        }
+        self.assertEqual(("jobs", "CASCADE"), foreign_keys["job_id"])
+        self.assertEqual(("scenes", "CASCADE"), foreign_keys["scene_id"])
+
+        db.execute(
+            "INSERT INTO principals(id,kind,display_name,created_at,updated_at) "
+            "VALUES('owner','customer','Owner','now','now')"
+        )
+        db.execute(
+            "INSERT INTO jobs(id,status,owner_id,created_at,updated_at) "
+            "VALUES('job-1','draft','owner','now','now')"
+        )
+        db.execute(
+            "INSERT INTO scenes(id,job_id,position,source_name,group_name) "
+            "VALUES('scene-1','job-1',0,'scene.png','wash')"
+        )
+        mapping = ("owner", "a" * 64, "b" * 64, "job-1", "scene-1", "now")
+        db.execute("INSERT INTO wash_scene_uniques VALUES(?,?,?,?,?,?)", mapping)
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO wash_scene_uniques VALUES(?,?,?,?,?,?)", mapping)
+
+        db.execute("DELETE FROM jobs WHERE id='job-1'")
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM wash_scene_uniques").fetchone()[0], 0)
+        db.execute(
+            "INSERT INTO jobs(id,status,owner_id,created_at,updated_at) "
+            "VALUES('job-2','draft','owner','now','now')"
+        )
+        db.execute(
+            "INSERT INTO scenes(id,job_id,position,source_name,group_name) "
+            "VALUES('scene-2','job-2',0,'scene.png','wash')"
+        )
+        db.execute(
+            "INSERT INTO wash_scene_uniques VALUES(?,?,?,?,?,?)",
+            ("owner", "a" * 64, "b" * 64, "job-2", "scene-2", "now"),
+        )
+
+
 class MultiOutputMigrationTests(unittest.TestCase):
     def test_rebuilds_broken_foreign_keys_preserves_data_and_allows_wide(self):
         db = sqlite3.connect(":memory:")

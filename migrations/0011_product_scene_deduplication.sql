@@ -1,0 +1,15 @@
+ALTER TABLE jobs ADD COLUMN main_asset_hash TEXT;
+ALTER TABLE scenes ADD COLUMN source_asset_hash TEXT;
+
+CREATE TABLE wash_scene_uniques (
+  owner_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  product_hash TEXT NOT NULL CHECK(length(product_hash)=64),
+  scene_hash TEXT NOT NULL CHECK(length(scene_hash)=64),
+  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  scene_id TEXT NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(owner_id, product_hash, scene_hash),
+  UNIQUE(scene_id)
+);
+
+CREATE INDEX wash_scene_uniques_job_idx ON wash_scene_uniques(job_id);
