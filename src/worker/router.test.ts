@@ -558,6 +558,7 @@ class Task3Db {
   failSupportRollback = false;
   failQuotaLedger = false;
   failJobDelete = false;
+  rejectMainAssetUpdate = false;
   removeUnreadyProducerOnRead = false;
   holdNextSceneBatch = false;
   private sceneBatchStartedResolve: (() => void) | null = null;
@@ -711,6 +712,8 @@ class Task3Db {
       if (!reserving && this.failSupportFinalize) throw new Error('support-finalize-failed-sensitive');
       if (!ref || ref.job_id !== jobId || ref.asset_key !== expected) return { meta: { changes: 0 } };
       ref.asset_key = assetKey; return { meta: { changes: 1 } };
+    } else if (sql.startsWith('UPDATE jobs SET main_asset_key') && this.rejectMainAssetUpdate) {
+      return { meta: { changes: 0 } };
     } else if (sql.startsWith("UPDATE steps SET status='pending'") && sql.includes("error='prerequisite-replace-failed'")) {
       for (const step of this.steps.values()) {
         if (step.scene_id === args[0] && step.status === 'skipped' && step.error === 'prerequisite-replace-failed') {
@@ -1065,6 +1068,19 @@ describe('full workbench batch extensions', () => {
     const created = await (await createApp().request('/api/jobs', task3Request(task3Input({ supportReferences: [] })), env)).json() as any;
     expect((await createApp().request(`/api/jobs/${created.id}/assets/main/main`, { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: 'legacy-main' }, env)).status).toBe(200);
     expect((await createApp().request(`/api/jobs/${created.id}/assets/scene/${created.scenes[0].id}`, { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: 'legacy-scene' }, env)).status).toBe(200);
+  });
+
+  it('deletes the main KV object and returns conflict when the draft changes during upload', async () => {
+    const DB = new Task3Db(); DB.rejectMainAssetUpdate = true;
+    const KV = new Task3Kv(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: KV } as never;
+    const created = await (await createApp().request('/api/jobs', task3Request(task3Input({ supportReferences: [] })), env)).json() as any;
+    const key = `jobs/${created.id}/inputs/main/main`;
+    const response = await createApp().request(`/api/jobs/${created.id}/assets/main/main`, { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: 'main' }, env);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: 'job-not-draft' });
+    expect(KV.puts).toEqual([key]);
+    expect(KV.deletes).toEqual([key]);
+    expect(KV.objects.has(key)).toBe(false);
   });
 
   it('confirms only fully persisted support uploads and rolls back failed reservations', async () => {

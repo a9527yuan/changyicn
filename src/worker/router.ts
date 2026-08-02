@@ -991,7 +991,8 @@ export function createApp() {
     if (expectedHash && actualHash !== expectedHash) return c.json({ error: "image-hash-mismatch" }, 409);
     await c.env.ASSETS_KV.put(key, bytes, { expirationTtl: 86400, metadata: { contentType: c.req.header("content-type") ?? "application/octet-stream" } });
     if (scope === "main") {
-      await c.env.DB.prepare("UPDATE jobs SET main_asset_key=?,updated_at=? WHERE id=? AND owner_id=? AND status='draft'").bind(key, new Date().toISOString(), id, c.get("owner")).run();
+      const update = await c.env.DB.prepare("UPDATE jobs SET main_asset_key=?,updated_at=? WHERE id=? AND owner_id=? AND status='draft'").bind(key, new Date().toISOString(), id, c.get("owner")).run();
+      if ((update.meta?.changes ?? 0) !== 1) { await c.env.ASSETS_KV.delete(key); return c.json({ error: "job-not-draft" }, 409); }
     } else {
       const update = await c.env.DB.prepare("UPDATE scenes SET source_asset_key=? WHERE id=? AND job_id=? AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND owner_id=? AND status='draft')").bind(key, assetId, id, id, c.get("owner")).run();
       if ((update.meta?.changes ?? 0) !== 1) { await c.env.ASSETS_KV.delete(key); return c.json({ error: "not-found" }, 404); }
