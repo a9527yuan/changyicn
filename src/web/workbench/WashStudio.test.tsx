@@ -290,6 +290,38 @@ describe("WashStudio", () => {
     expect(onOpenTask).toHaveBeenCalledWith("job-old-0");
   });
 
+  it.each([
+    ["missing hash", (scenes: Array<Record<string, unknown>>) => { delete scenes[0].hash; }],
+    ["non-string hash", (scenes: Array<Record<string, unknown>>) => { scenes[0].hash = 7; }],
+    ["duplicate hash", (scenes: Array<Record<string, unknown>>) => { scenes[1].hash = scenes[0].hash; }],
+    ["unknown hash", (scenes: Array<Record<string, unknown>>) => { scenes[0].hash = "f".repeat(64); }],
+    ["invalid scene id", (scenes: Array<Record<string, unknown>>) => { scenes[0].id = ""; }],
+  ])("rejects a hashed response with %s without uploading or confirming", async (_label, corrupt) => {
+    const api = apiMock();
+    api.createBatchJob.mockImplementation(async (input: CreateBatchJobInput) => {
+      const inputs = input.scenes as Array<{ name: string; hash: string }>;
+      const newScenes: Array<Record<string, unknown>> = inputs.map((scene, position) => ({
+        id: `scene-${position}`, position, sourceName: scene.name, hash: scene.hash,
+      }));
+      corrupt(newScenes);
+      return {
+        id: "job-invalid", status: "draft", sceneCount: 2, newScenes,
+        duplicateScenes: [], references: [],
+      } as never;
+    });
+    render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} />);
+    await choose("选择主产品图片", [file("sofa.png", "product")]);
+    await choose("选择场景图片", [file("1.jpg", "scene-1"), file("2.jpg", "scene-2")]);
+    fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+
+    expect(await screen.findByText(/服务器返回的上传契约无效/)).toBeInTheDocument();
+    expect(api.uploadBatchMain).not.toHaveBeenCalled();
+    expect(api.uploadBatchSupport).not.toHaveBeenCalled();
+    expect(api.uploadBatchScene).not.toHaveBeenCalled();
+    expect(api.confirmBatchJob).not.toHaveBeenCalled();
+  });
+
   it("restores a created draft and retries only missing uploads without creating another job", async () => {
     const now = Date.now();
     const asset = (name: string, uploadStatus: "uploaded" | "failed", remoteId: string) => ({

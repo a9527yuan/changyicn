@@ -109,14 +109,17 @@ function invalidContract(detail: string): Error {
   return new Error(`服务器返回的上传契约无效：${detail}`);
 }
 
+const SHA256 = /^[0-9a-f]{64}$/;
+
 function applyCreatedContract(draft: WashDraft, created: CreatedBatchJob, expectedJobId?: string): WashDraft {
   if (typeof created.id !== "string" || !created.id.trim()) throw invalidContract("任务 ID 缺失");
   if (expectedJobId && created.id !== expectedJobId) throw invalidContract("任务 ID 与已恢复草稿不一致");
 
   const selectedScenes = draft.scenes.filter((asset) => asset.selected !== false);
-  const returnedScenes = "newScenes" in created ? created.newScenes : created.scenes;
+  const hashedContract = "newScenes" in created;
+  const returnedScenes = hashedContract ? created.newScenes : created.scenes;
   if (!Array.isArray(returnedScenes) || !Array.isArray(created.references)) throw invalidContract("资源清单缺失");
-  if (created.sceneCount !== returnedScenes.length || (!("newScenes" in created) && returnedScenes.length !== selectedScenes.length)) {
+  if (created.sceneCount !== returnedScenes.length || (!hashedContract && returnedScenes.length !== selectedScenes.length)) {
     throw invalidContract("场景数量不完整");
   }
   if (created.references.length !== draft.supports.length) throw invalidContract("结构参考数量不完整");
@@ -125,9 +128,12 @@ function applyCreatedContract(draft: WashDraft, created: CreatedBatchJob, expect
   const sceneIdsByHash = new Map<string, string>();
   for (const scene of returnedScenes) {
     if (typeof scene.id !== "string" || !scene.id.trim()) throw invalidContract("场景 ID 缺失");
-    if ("hash" in scene && typeof scene.hash === "string") {
-      if (!selectedScenes.some((asset) => asset.hash === scene.hash) || sceneIdsByHash.has(scene.hash)) throw invalidContract("场景 hash 缺失、重复或不匹配");
-      sceneIdsByHash.set(scene.hash, scene.id);
+    if (hashedContract) {
+      const hash = (scene as { hash?: unknown }).hash;
+      if (typeof hash !== "string" || !SHA256.test(hash) || !selectedScenes.some((asset) => asset.hash === hash) || sceneIdsByHash.has(hash)) {
+        throw invalidContract("场景 hash 缺失、非法、重复或不匹配");
+      }
+      sceneIdsByHash.set(hash, scene.id);
       continue;
     }
     if (!Number.isInteger(scene.position) || scene.position < 0 || scene.position >= selectedScenes.length || sceneIds.has(scene.position)) {
@@ -155,7 +161,7 @@ function applyCreatedContract(draft: WashDraft, created: CreatedBatchJob, expect
     supports: draft.supports.map((asset, position) => ({ ...asset, remoteId: supportIds.get(position)! })),
     scenes: draft.scenes.map((asset) => {
       if (asset.selected === false) return asset;
-      const remoteId = "newScenes" in created ? sceneIdsByHash.get(asset.hash) : sceneIds.get(selectedPosition);
+      const remoteId = hashedContract ? sceneIdsByHash.get(asset.hash) : sceneIds.get(selectedPosition);
       selectedPosition += 1;
       return remoteId ? { ...asset, remoteId } : asset;
     }),
