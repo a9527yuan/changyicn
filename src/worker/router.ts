@@ -777,35 +777,39 @@ export function createApp() {
       }
       return "conflict";
     };
-    if (existingJob && input) {
-      if (usesHashedScenes) {
-        let ready = false;
-        for (let attempt = 0; attempt < 8; attempt += 1) {
-          const manifest = await c.env.DB.prepare("SELECT (SELECT COUNT(*) FROM scenes WHERE job_id=?) AS scene_count,(SELECT COUNT(*) FROM wash_scene_uniques WHERE job_id=? AND ready=1) AS ready_count")
-            .bind(existingJob.id, existingJob.id).first<{ scene_count: number; ready_count: number }>();
-          if (Number(manifest?.scene_count) === scenes.length && Number(manifest?.ready_count) === scenes.length) { ready = true; break; }
-          await new Promise((resolve) => setTimeout(resolve, 0));
-        }
-        if (!ready) return c.json({ error: "reservation-in-progress" }, 409);
-      }
+    if (existingJob && input && !usesHashedScenes) {
       const outcome = await ensureExistingJob(existingJob, input);
       return outcome === "conflict" ? c.json({ error: "idempotency-conflict" }, 409) : existingResponse(existingJob);
     }
 
     type DuplicateScene = { hash: string; sourceName: string; jobId: string; sceneId: string; jobStatus: string };
-    type Reservation = { job_id: string; scene_id: string; source_name: string; job_status: string; ready: number };
+    type Reservation = { job_id: string; scene_id: string; position: number; source_name: string; job_status: string; ready: number };
     const duplicateScenes: DuplicateScene[] = [];
     let sceneInputs = scenes.map((sourceName, position) => ({ sourceName, position, hash: sceneHashes?.[position] ?? null }));
     const findResolvedReservation = async (productHash: string, sceneHash: string | null) => {
       for (let attempt = 0; attempt < 8; attempt += 1) {
-        const row = await c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,wash_scene_uniques.ready,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
+        const row = await c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,wash_scene_uniques.ready,scenes.position,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
           .bind(owner, productHash, sceneHash).first<Reservation>();
         if (!row || Number(row.ready) === 1) return row;
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
-      return c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,wash_scene_uniques.ready,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
+      return c.env.DB.prepare("SELECT wash_scene_uniques.job_id,wash_scene_uniques.scene_id,wash_scene_uniques.ready,scenes.position,scenes.source_name,jobs.status AS job_status FROM wash_scene_uniques JOIN jobs ON jobs.id=wash_scene_uniques.job_id JOIN scenes ON scenes.id=wash_scene_uniques.scene_id WHERE wash_scene_uniques.owner_id=? AND wash_scene_uniques.product_hash=? AND wash_scene_uniques.scene_hash=?")
         .bind(owner, productHash, sceneHash).first<Reservation>();
     };
+    if (existingJob && input && usesHashedScenes) {
+      if (!existingJob.submit_payload_hash || existingJob.submit_payload_hash !== submitPayloadHash) return c.json({ error: "idempotency-conflict" }, 409);
+      let manifest: Reservation[] | null = null;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const candidate = await Promise.all(sceneInputs.map((scene) => findResolvedReservation(raw.productHash as string, scene.hash)));
+        if (candidate.every((row): row is Reservation => !!row && Number(row.ready) === 1)) { manifest = candidate; break; }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      if (!manifest) return c.json({ error: "reservation-in-progress" }, 409);
+      const refs = await c.env.DB.prepare("SELECT id,position,original_name FROM job_support_references WHERE job_id=? ORDER BY position").bind(existingJob.id).all<{ id: string; position: number; original_name: string }>();
+      const newScenes = manifest.flatMap((row, index) => row.job_id === existingJob.id ? [{ id: row.scene_id, position: Number(row.position), sourceName: row.source_name, hash: sceneInputs[index].hash }] : []);
+      const duplicateManifest = manifest.flatMap((row, index) => row.job_id !== existingJob.id ? [{ hash: sceneInputs[index].hash!, sourceName: sceneInputs[index].sourceName, jobId: row.job_id, sceneId: row.scene_id, jobStatus: row.job_status }] : []);
+      return c.json({ id: existingJob.id, status: existingJob.status, sceneCount: newScenes.length, newScenes, duplicateScenes: duplicateManifest, references: refs.results.map((ref) => ({ id: ref.id, position: Number(ref.position), originalName: ref.original_name })) });
+    }
     if (usesHashedScenes) {
       const productHash = raw.productHash as string;
       const inspected = await Promise.all(sceneInputs.map(async (scene) => ({

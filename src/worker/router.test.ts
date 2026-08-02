@@ -603,14 +603,10 @@ class Task3Db {
   async first(sql: string, args: unknown[]) {
     if (sql.includes('FROM access_codes JOIN principals') && this.customerAccess) return { id: 'code-1', principal_id: 'customer-1', principal_status: 'active', status: 'active', expires_at: '2099-01-01T00:00:00.000Z', active_device_hash: null };
     if (sql.startsWith('UPDATE access_codes SET quota_used=quota_used+') && this.customerAccess) { this.statements.push({ sql, args }); return { cycle_number: 1, expires_at: '2099-01-01T00:00:00.000Z' }; }
-    if (sql.startsWith('SELECT (SELECT COUNT(*) FROM scenes WHERE job_id=')) return {
-      scene_count: [...this.scenes.values()].filter((scene) => scene.job_id === args[0]).length,
-      ready_count: [...this.uniques.values()].filter((row) => row.job_id === args[1] && Number(row.ready) === 1).length,
-    };
     if (sql.includes('FROM wash_scene_uniques')) {
       const key = `${args[0]}|${args[1]}|${args[2]}`; const row = this.uniques.get(key);
       if (!row) return null;
-      const job = this.jobs.get(String(row.job_id)); const result = { ...row, job_status: job?.status ?? row.job_status };
+      const job = this.jobs.get(String(row.job_id)); const result = { ...row, position: this.scenes.get(String(row.scene_id))?.position, job_status: job?.status ?? row.job_status };
       if (Number(row.ready) === 0 && this.removeUnreadyProducerOnRead) {
         this.removeUnreadyProducerOnRead = false; this.jobs.delete(String(row.job_id)); this.uniques.delete(key);
       }
@@ -773,6 +769,12 @@ describe('full workbench batch extensions', () => {
     expect(body.newScenes).toHaveLength(10);
     expect(body.duplicateScenes).toHaveLength(11);
     expect(DB.steps.size - before).toBe(50);
+    const afterCreate = DB.steps.size;
+    const retry = await customerSubmit('overlap', 20, 40); const retryBody = await retry.json() as any;
+    expect(retry.status).toBe(200);
+    expect(retryBody.newScenes.map((scene: any) => scene.hash)).toEqual(body.newScenes.map((scene: any) => scene.hash));
+    expect(retryBody.duplicateScenes.map((scene: any) => scene.hash)).toEqual(body.duplicateScenes.map((scene: any) => scene.hash));
+    expect(DB.steps.size).toBe(afterCreate);
     const quotaWrites = DB.statements.filter(({ sql }) => sql.startsWith('UPDATE access_codes SET quota_used=quota_used+'));
     expect(quotaWrites.at(-1)?.args[0]).toBe(50);
   });
