@@ -22,8 +22,15 @@ class PromptTests(unittest.TestCase):
             self.assertIn('绝不能作为目标场景或主产品', result)
             self.assertNotIn('图片二', result)
 
-    def test_supports_side_and_close_but_rejects_legacy_generation_kinds(self):
-        self.assertIn('自然侧向平视视角', prompts.build_sofa_prompt('side'))
+    def test_side_uses_natural_left_front_buyer_showcase_view(self):
+        prompt = prompts.build_sofa_prompt("side")
+        self.assertIn("左前约30度", prompt)
+        self.assertIn("同时清楚呈现沙发正面和一个侧面", prompt)
+        self.assertIn("成人视线高度", prompt)
+        self.assertIn("禁止纯90度侧视", prompt)
+        self.assertIn("保持原始宽高比", prompt)
+
+    def test_supports_close_but_rejects_legacy_generation_kinds(self):
         self.assertIn('产品细节近景', prompts.build_sofa_prompt('close'))
         with self.assertRaises(ValueError):
             prompts.build_sofa_prompt('left45')
