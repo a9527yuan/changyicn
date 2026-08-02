@@ -104,7 +104,11 @@ describe("WorkbenchApi", () => {
       headers: { "Content-Type": "application/json" },
     }));
     const payload = {
-      scenes: ["2.jpg", "10.jpg"],
+      productHash: "a".repeat(64),
+      scenes: [
+        { name: "2.jpg", hash: "b".repeat(64) },
+        { name: "10.jpg", hash: "c".repeat(64) },
+      ],
       keepReplacement: true as const,
       submitKey: "draft-stable-key",
       displayName: "客厅批次",

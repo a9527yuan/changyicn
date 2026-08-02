@@ -684,6 +684,28 @@ const task3Input = (overrides: Record<string, unknown> = {}) => ({
 const task3Request = (body: object, headers: Record<string, string> = { Authorization: 'Bearer owner' }) => ({ method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
 describe('full workbench batch extensions', () => {
+  it.each([
+    ['invalid product hash', { productHash: 'A'.repeat(64), scenes: [{ name: '20.png', hash: 'b'.repeat(64) }] }, 'bad-image-hash'],
+    ['invalid scene hash', { productHash: 'a'.repeat(64), scenes: [{ name: '20.png', hash: 'not-a-hash' }] }, 'bad-image-hash'],
+    ['duplicate scene hash', { productHash: 'a'.repeat(64), scenes: [{ name: '20.png', hash: 'b'.repeat(64) }, { name: '31.png', hash: 'b'.repeat(64) }] }, 'duplicate-scene-hash'],
+  ])('rejects %s in the hashed batch contract', async (_name, hashed, error) => {
+    const DB = new Task3Db();
+    const response = await createApp().request('/api/jobs', task3Request(task3Input(hashed)), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error });
+  });
+
+  it('accepts valid exact product and scene hashes while normalizing names', async () => {
+    const DB = new Task3Db();
+    const response = await createApp().request('/api/jobs', task3Request(task3Input({
+      productHash: 'a'.repeat(64),
+      scenes: [{ name: ' 20.png ', hash: 'b'.repeat(64) }, { name: '31.png', hash: 'c'.repeat(64) }],
+    })), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never);
+    expect(response.status).toBe(201);
+    expect((await response.json() as any).scenes.map((scene: any) => scene.sourceName)).toEqual(['20.png', '31.png']);
+    expect(DB.steps.size).toBe(10);
+  });
+
   it('creates idempotently with fixed five steps and ordered support metadata', async () => {
     const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
     const first = await createApp().request('/api/jobs', task3Request(task3Input()), env);

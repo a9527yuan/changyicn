@@ -642,14 +642,30 @@ export function createApp() {
     return c.json({ id, status: "queued" });
   });
   app.post("/api/jobs", async (c) => {
+    const SHA256 = /^[0-9a-f]{64}$/;
     let rawInput: unknown;
     try { rawInput = await c.req.json(); } catch { return c.json({ error: "invalid-json" }, 400); }
     if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return c.json({ error: "invalid-json-object" }, 400);
     const raw = rawInput as Record<string, unknown>;
-    const scenes = raw.scenes;
-    if (!Array.isArray(scenes) || scenes.length < 1) return c.json({ error: "scenes-required" }, 400);
-    if (scenes.length > 100) return c.json({ error: "too-many-scenes", limit: 100 }, 400);
-    if (scenes.some((name) => typeof name !== "string" || !name.trim() || name.length > 255)) return c.json({ error: "bad-scenes" }, 400);
+    const rawScenes = raw.scenes;
+    if (!Array.isArray(rawScenes) || rawScenes.length < 1) return c.json({ error: "scenes-required" }, 400);
+    if (rawScenes.length > 100) return c.json({ error: "too-many-scenes", limit: 100 }, 400);
+    const usesHashedScenes = rawScenes.some((scene) => typeof scene !== "string") || Object.prototype.hasOwnProperty.call(raw, "productHash");
+    let scenes: string[];
+    let sceneHashes: string[] | null = null;
+    if (usesHashedScenes) {
+      if (typeof raw.productHash !== "string" || !SHA256.test(raw.productHash)) return c.json({ error: "bad-image-hash" }, 400);
+      if (rawScenes.some((scene) => !scene || typeof scene !== "object" || Array.isArray(scene))) return c.json({ error: "bad-scenes" }, 400);
+      const hashedScenes = rawScenes as Array<Record<string, unknown>>;
+      if (hashedScenes.some((scene) => typeof scene.name !== "string" || !scene.name.trim() || scene.name.length > 255)) return c.json({ error: "bad-scenes" }, 400);
+      if (hashedScenes.some((scene) => typeof scene.hash !== "string" || !SHA256.test(scene.hash))) return c.json({ error: "bad-image-hash" }, 400);
+      sceneHashes = hashedScenes.map((scene) => scene.hash as string);
+      if (new Set(sceneHashes).size !== sceneHashes.length) return c.json({ error: "duplicate-scene-hash" }, 400);
+      scenes = hashedScenes.map((scene) => (scene.name as string).trim());
+    } else {
+      if (rawScenes.some((name) => typeof name !== "string" || !name.trim() || name.length > 255)) return c.json({ error: "bad-scenes" }, 400);
+      scenes = (rawScenes as string[]).map((name) => name.trim());
+    }
 
     const isWorkbench = ["submitKey", "displayName", "model", "customInstructions", "supportReferences"].some((key) => Object.prototype.hasOwnProperty.call(raw, key));
     let input: CreateBatchJobInput | null = null;
@@ -663,7 +679,7 @@ export function createApp() {
       if (!Array.isArray(raw.supportReferences) || raw.supportReferences.length > 4 || raw.supportReferences.some((name) => typeof name !== "string" || !name.trim() || name.length > 255)) return c.json({ error: "bad-support-references" }, 400);
       if (raw.conflictStrategy !== "resume") return c.json({ error: "bad-conflict-strategy" }, 400);
       input = {
-        scenes: scenes as string[], keepReplacement: true, submitKey: raw.submitKey.trim(), displayName: raw.displayName.trim(), model: raw.model.trim(),
+        scenes, keepReplacement: true, submitKey: raw.submitKey.trim(), displayName: raw.displayName.trim(), model: raw.model.trim(),
         customInstructions: typeof raw.customInstructions === "string" ? raw.customInstructions.trim() : undefined,
         supportReferences: (raw.supportReferences as string[]).map((name) => name.trim()), conflictStrategy: "resume",
       };
@@ -675,6 +691,7 @@ export function createApp() {
       customInstructions: input.customInstructions ?? "",
       keepReplacement: true,
       conflictStrategy: "resume",
+      ...(usesHashedScenes ? { productHash: raw.productHash, sceneHashes } : {}),
       scenes: input.scenes,
       supportReferences: input.supportReferences,
     })) : null;
