@@ -73,9 +73,7 @@ export type TaskDetail = {
   steps: TaskStep[];
 };
 export type HashedSceneInput = { name: string; hash: string };
-export type CreateBatchJobInput = {
-  productHash: string;
-  scenes: HashedSceneInput[];
+type CreateBatchJobBase = {
   keepReplacement: true;
   submitKey: string;
   displayName: string;
@@ -84,6 +82,10 @@ export type CreateBatchJobInput = {
   supportReferences: string[];
   conflictStrategy: "resume";
 };
+export type CreateBatchJobInput = CreateBatchJobBase & (
+  | { productHash: string; scenes: HashedSceneInput[] }
+  | { productHash?: never; scenes: string[] }
+);
 
 export type DuplicateBatchScene = {
   hash: string;

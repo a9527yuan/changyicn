@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkbenchApi, WorkbenchApiError } from "./workbench-api";
+import type { CreateBatchJobInput } from "../workbench/types";
 
 describe("WorkbenchApi", () => {
   beforeEach(() => {
@@ -129,6 +130,29 @@ describe("WorkbenchApi", () => {
       },
       method: "POST",
     });
+  });
+
+  it("keeps the legacy string-scene batch request type and serialization", async () => {
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({
+      id: "legacy-job",
+      status: "draft",
+      sceneCount: 1,
+      scenes: [],
+      references: [],
+    }), { status: 201, headers: { "Content-Type": "application/json" } }));
+    const payload = {
+      scenes: ["legacy.jpg"],
+      keepReplacement: true,
+      submitKey: "legacy-key",
+      displayName: "旧客户端批次",
+      model: "gpt-image-2",
+      supportReferences: [],
+      conflictStrategy: "resume",
+    } satisfies CreateBatchJobInput;
+
+    await new WorkbenchApi().createBatchJob(payload);
+
+    expect(fetch).toHaveBeenCalledWith("/api/jobs", expect.objectContaining({ body: JSON.stringify(payload) }));
   });
 
   it("uploads every batch asset with its blob type, encoded path, request marker, and signal", async () => {
