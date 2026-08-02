@@ -15,10 +15,11 @@ export function bridgeRetryDecision(input: RetryInput): { retryable: boolean; de
 
   const transient = transientStatuses.has(Number(input.status))
     || (input.status === undefined && transientKinds.has(input.errorKind ?? ""));
-  if (!transient || input.retryCount >= 1) {
+  if (!transient || input.retryCount >= 4) {
     return { retryable: false, delayMs: null };
   }
 
   const random = Math.min(1, Math.max(0, input.random ?? Math.random()));
-  return { retryable: true, delayMs: Math.round(30_000 * (0.8 + random * 0.4)) };
+  const baseDelayMs = 30_000 * (2 ** input.retryCount);
+  return { retryable: true, delayMs: Math.round(baseDelayMs * (0.8 + random * 0.4)) };
 }

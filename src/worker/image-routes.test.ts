@@ -442,8 +442,8 @@ describe("structured bridge failure retry classification", () => {
     expect(c.DB.steps.get("step")?.next_attempt_at).toBeNull();
   });
 
-  it.each([429, 500, 503])("retries recoverable HTTP %s once", async (status) => {
-    const c = setup(); c.DB.jobs.set("job", { id: "job", status: "running" }); c.DB.steps.set("step", claimedStep());
+  it.each([429, 500, 503])("retries recoverable HTTP %s through the fourth transient failure", async (status) => {
+    const c = setup(); c.DB.jobs.set("job", { id: "job", status: "running" }); c.DB.steps.set("step", { ...claimedStep(), retry_count: 3 });
     const response = await c.app.request("/api/bridge/steps/step/fail", { method: "POST", headers: { "X-Bridge-Key": "bridge", "X-Claim-Token": "token", "content-type": "application/json" }, body: JSON.stringify({ error: "temporary", status, errorKind: status === 429 ? "rate_limit" : "upstream" }) }, c.env);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ accepted: true, retryable: true });
@@ -481,10 +481,10 @@ describe("structured bridge failure retry classification", () => {
       vi.useRealTimers();
     }
   });
-  it("stops upstream failures after one retry", async () => {
+  it("stops upstream failures after four retries", async () => {
     const c = setup();
     c.DB.jobs.set("job", { id: "job", status: "running" });
-    c.DB.steps.set("step", { ...claimedStep(), retry_count: 1 });
+    c.DB.steps.set("step", { ...claimedStep(), retry_count: 4 });
     const response = await c.app.request("/api/bridge/steps/step/fail", {
       method: "POST",
       headers: { "X-Bridge-Key": "bridge", "X-Claim-Token": "token", "content-type": "application/json" },
