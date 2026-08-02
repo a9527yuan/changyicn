@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { buildScenePlan, naturalCompare } from "../../shared/naming";
-import type { CreateBatchJobInput, CreatedBatchJob } from "./types";
+import type { CreateBatchJobInput, CreatedBatchJob, DuplicateBatchScene } from "./types";
 import { DRAFT_SCHEMA_VERSION, createDraftStore, sha256Blob, type DraftImageAsset, type DraftStore, type WashDraft } from "./draft-store";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
@@ -114,15 +114,22 @@ function applyCreatedContract(draft: WashDraft, created: CreatedBatchJob, expect
   if (expectedJobId && created.id !== expectedJobId) throw invalidContract("任务 ID 与已恢复草稿不一致");
 
   const selectedScenes = draft.scenes.filter((asset) => asset.selected !== false);
-  if (!Array.isArray(created.scenes) || !Array.isArray(created.references)) throw invalidContract("资源清单缺失");
-  if (created.sceneCount !== selectedScenes.length || created.scenes.length !== selectedScenes.length) {
+  const returnedScenes = "newScenes" in created ? created.newScenes : created.scenes;
+  if (!Array.isArray(returnedScenes) || !Array.isArray(created.references)) throw invalidContract("资源清单缺失");
+  if (created.sceneCount !== returnedScenes.length || (!("newScenes" in created) && returnedScenes.length !== selectedScenes.length)) {
     throw invalidContract("场景数量不完整");
   }
   if (created.references.length !== draft.supports.length) throw invalidContract("结构参考数量不完整");
 
   const sceneIds = new Map<number, string>();
-  for (const scene of created.scenes) {
+  const sceneIdsByHash = new Map<string, string>();
+  for (const scene of returnedScenes) {
     if (typeof scene.id !== "string" || !scene.id.trim()) throw invalidContract("场景 ID 缺失");
+    if ("hash" in scene && typeof scene.hash === "string") {
+      if (!selectedScenes.some((asset) => asset.hash === scene.hash) || sceneIdsByHash.has(scene.hash)) throw invalidContract("场景 hash 缺失、重复或不匹配");
+      sceneIdsByHash.set(scene.hash, scene.id);
+      continue;
+    }
     if (!Number.isInteger(scene.position) || scene.position < 0 || scene.position >= selectedScenes.length || sceneIds.has(scene.position)) {
       throw invalidContract("场景 position 缺失、重复或越界");
     }
@@ -148,9 +155,9 @@ function applyCreatedContract(draft: WashDraft, created: CreatedBatchJob, expect
     supports: draft.supports.map((asset, position) => ({ ...asset, remoteId: supportIds.get(position)! })),
     scenes: draft.scenes.map((asset) => {
       if (asset.selected === false) return asset;
-      const remoteId = sceneIds.get(selectedPosition)!;
+      const remoteId = "newScenes" in created ? sceneIdsByHash.get(asset.hash) : sceneIds.get(selectedPosition);
       selectedPosition += 1;
-      return { ...asset, remoteId };
+      return remoteId ? { ...asset, remoteId } : asset;
     }),
   };
 }
@@ -182,6 +189,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
   const [notices, setNotices] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+  const [dedupeResult, setDedupeResult] = useState<{ newCount: number; duplicates: DuplicateBatchScene[] } | null>(null);
   const [removedScenes, setRemovedScenes] = useState<DraftImageAsset[] | null>(null);
   const inFlightRef = useRef<InFlightExecution | null>(null);
   const nextGenerationRef = useRef(0);
@@ -223,6 +231,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     if (draftRef.current.jobId) return;
     dirtyRef.current = true;
     setStage("editing");
+    setDedupeResult(null);
     const next = { ...change(draftRef.current), updatedAt: Date.now() };
     draftRef.current = next;
     setDraft(next);
@@ -434,12 +443,14 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     setDraft(next);
     setStage("editing");
     setNotices([]);
+    setDedupeResult(null);
     setStatus("已清空本批，可重新选择文件创建新任务");
     await store.clear();
   };
 
   const createInput = (current: WashDraft): CreateBatchJobInput => ({
-    scenes: current.scenes.filter((asset) => asset.selected !== false).map((asset) => asset.name),
+    productHash: current.product!.hash,
+    scenes: current.scenes.filter((asset) => asset.selected !== false).map((asset) => ({ name: asset.name, hash: asset.hash })),
     keepReplacement: true,
     submitKey: current.submitKey,
     displayName: current.displayName.trim(),
@@ -478,6 +489,13 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
         setCurrentStatus(jobId ? "正在恢复上传契约…" : "正在创建任务草稿…");
         const created = await api.createBatchJob(createInput(current), execution.controller.signal);
         if (!isCurrentExecution(execution)) return;
+        if ("newScenes" in created) {
+          setDedupeResult({ newCount: created.newScenes.length, duplicates: created.duplicateScenes });
+          if (created.id === null) {
+            setCurrentStatus("本批图片已提交过");
+            return;
+          }
+        }
         current = applyCreatedContract(current, created, jobId);
         await commit(current, execution);
         if (!isCurrentExecution(execution)) return;
@@ -496,7 +514,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       await runWithLimit(draftRef.current.supports.filter((asset) => asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("supports", asset, jobId!, execution));
       if (!isCurrentExecution(execution)) return;
       setCurrentStatus("正在上传场景图…");
-      await runWithLimit(draftRef.current.scenes.filter((asset) => asset.selected !== false && asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("scenes", asset, jobId!, execution));
+      await runWithLimit(draftRef.current.scenes.filter((asset) => asset.selected !== false && !!asset.remoteId && asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("scenes", asset, jobId!, execution));
       if (!isCurrentExecution(execution)) return;
       setCurrentStatus("正在确认任务…");
       await api.confirmBatchJob(jobId, execution.controller.signal);
@@ -576,6 +594,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       </section> : null}
       {draft.jobId && draft.confirmed ? <button className="primary-action" type="button" onClick={() => onOpenTask?.(draft.jobId!)}>查看结果</button> : null}
       {status ? <p className="wash-status" aria-live="polite">{status}</p> : null}
+      {dedupeResult ? <div className="wash-status"><p>{`重复 ${dedupeResult.duplicates.length} 张，新增 ${dedupeResult.newCount} 张`}</p>{[...new Set(dedupeResult.duplicates.map((scene) => scene.jobId))].map((jobId) => <button key={jobId} type="button" aria-label={`查看原任务 ${jobId}`} onClick={() => onOpenTask?.(jobId)}>查看原任务 {jobId}</button>)}</div> : null}
     </section>
   </div>;
 }

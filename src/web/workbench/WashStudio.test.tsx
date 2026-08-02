@@ -216,7 +216,8 @@ describe("WashStudio", () => {
     await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledWith("job-1", expect.any(AbortSignal)));
     expect(api.createBatchJob).toHaveBeenCalledTimes(1);
     expect(api.createBatchJob).toHaveBeenCalledWith({
-      scenes: ["1.jpg", "2.jpg", "3.jpg", "4.jpg"],
+      productHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+      scenes: ["1.jpg", "2.jpg", "3.jpg", "4.jpg"].map((name) => ({ name, hash: expect.stringMatching(/^[0-9a-f]{64}$/) })),
       keepReplacement: true,
       submitKey: expect.stringMatching(/^wash-/),
       displayName: "客厅批次",
@@ -231,6 +232,62 @@ describe("WashStudio", () => {
     expect(peak).toBe(2);
     expect(onOpenTask).toHaveBeenCalledWith("job-1");
     expect(store.clear, "clears the completed local draft so the next batch is not locked").toHaveBeenCalledTimes(1);
+  });
+
+  it("uploads only new scenes returned by hash and reports mixed duplicate counts", async () => {
+    const api = apiMock();
+    let expectedUploads: Array<[string, string]> = [];
+    api.createBatchJob.mockImplementation(async (input: CreateBatchJobInput) => {
+      const scenes = input.scenes as Array<{ name: string; hash: string }>;
+      const returned = scenes.slice(11).reverse().map((scene, index) => ({ id: `new-${index}`, position: index, sourceName: `server-${index}.jpg`, hash: scene.hash }));
+      expectedUploads = scenes.slice(11).map((scene) => [returned.find((item) => item.hash === scene.hash)!.id, scene.name]);
+      return {
+        id: "job-new", status: "draft" as const, sceneCount: 10,
+        newScenes: returned,
+        duplicateScenes: scenes.slice(0, 11).map((scene, index) => ({ hash: scene.hash, sourceName: scene.name, jobId: `job-old-${index % 2}`, sceneId: `old-${index}`, jobStatus: "completed" })),
+        references: [],
+      } as never;
+    });
+    render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} />);
+    await choose("选择主产品图片", [file("sofa.png", "product")]);
+    await choose("选择场景图片", Array.from({ length: 21 }, (_, index) => file(`${index + 1}.jpg`, `scene-${index + 1}`)));
+    fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+
+    expect(await screen.findByText("重复 11 张，新增 10 张")).toBeInTheDocument();
+    expect(api.uploadBatchScene).toHaveBeenCalledTimes(10);
+    expect(api.uploadBatchScene.mock.calls.map(([, sceneId, blob]) => [sceneId, (blob as File).name])).toEqual(expectedUploads);
+    const input = api.createBatchJob.mock.calls[0][0] as Extract<CreateBatchJobInput, { productHash: string }>;
+    expect(input.productHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(input.scenes).toHaveLength(21);
+    expect(input.scenes.every((scene) => /^[0-9a-f]{64}$/.test(scene.hash))).toBe(true);
+  });
+
+  it("does not upload or confirm an all-duplicate response and renders original task links", async () => {
+    const api = apiMock();
+    const onOpenTask = vi.fn();
+    api.createBatchJob.mockImplementation(async (input: CreateBatchJobInput) => {
+      const scenes = input.scenes as Array<{ name: string; hash: string }>;
+      return {
+        id: null, status: "duplicate" as const, sceneCount: 0, newScenes: [],
+        duplicateScenes: scenes.map((scene, index) => ({ hash: scene.hash, sourceName: scene.name, jobId: `job-old-${index}`, sceneId: `scene-old-${index}`, jobStatus: "completed" })),
+        references: [],
+      } as never;
+    });
+    render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} onOpenTask={onOpenTask} />);
+    await choose("选择主产品图片", [file("sofa.png", "product")]);
+    await choose("选择场景图片", [file("1.jpg", "scene-1"), file("2.jpg", "scene-2")]);
+    fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+
+    expect(await screen.findByText("重复 2 张，新增 0 张")).toBeInTheDocument();
+    expect(screen.getByText("本批图片已提交过")).toBeInTheDocument();
+    expect(api.uploadBatchMain).not.toHaveBeenCalled();
+    expect(api.uploadBatchSupport).not.toHaveBeenCalled();
+    expect(api.uploadBatchScene).not.toHaveBeenCalled();
+    expect(api.confirmBatchJob).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /查看原任务 job-old-0/ }));
+    expect(onOpenTask).toHaveBeenCalledWith("job-old-0");
   });
 
   it("restores a created draft and retries only missing uploads without creating another job", async () => {
@@ -305,7 +362,7 @@ describe("WashStudio", () => {
     fireEvent.click(screen.getByRole("button", { name: "继续上传缺失文件" }));
     await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledWith("job-locked", expect.any(AbortSignal)));
     expect(api.createBatchJob).toHaveBeenCalledTimes(1);
-    expect(api.createBatchJob.mock.calls[0][0]).toMatchObject({ displayName: "锁定批次", customInstructions: "保持扶手", scenes: ["1.jpg"], supportReferences: ["support.png"] });
+    expect(api.createBatchJob.mock.calls[0][0]).toMatchObject({ displayName: "锁定批次", customInstructions: "保持扶手", productHash: expect.stringMatching(/^[0-9a-f]{64}$/), scenes: [{ name: "1.jpg", hash: expect.stringMatching(/^[0-9a-f]{64}$/) }], supportReferences: ["support.png"] });
     expect(api.uploadBatchMain).toHaveBeenCalledTimes(2);
     expect(api.uploadBatchMain.mock.calls.every(([jobId]) => jobId === "job-locked")).toBe(true);
     expect(api.uploadBatchSupport).toHaveBeenCalledTimes(1);

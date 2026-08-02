@@ -95,7 +95,21 @@ export type DuplicateBatchScene = {
   jobStatus: string;
 };
 
+export type NewBatchScene = {
+  id: string;
+  position: number;
+  sourceName: string;
+  hash: string;
+};
+
 export type CreatedBatchJob = {
+  id: string | null;
+  status: "draft" | "duplicate";
+  sceneCount: number;
+  newScenes: NewBatchScene[];
+  duplicateScenes: DuplicateBatchScene[];
+  references: Array<{ id: string; position: number; originalName: string }>;
+} | {
   id: string;
   status: "draft";
   sceneCount: number;
