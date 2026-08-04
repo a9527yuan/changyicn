@@ -16,6 +16,11 @@ foreach ($taskName in $taskNames) {
     Enable-ScheduledTask -TaskName $taskName | Out-Null
 }
 
+$project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
+$bridgeWrapper = Join-Path $PSScriptRoot "start-image-bridge-resilient.ps1"
+$bridgeAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $bridgeWrapper) -WorkingDirectory $project
+Set-ScheduledTask -TaskName "Changyi-ImageBridge" -Action $bridgeAction | Out-Null
+
 $autoRepair = Get-ScheduledTask -TaskName "Changyi-AutoRepair"
 $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $repeatTrigger = New-ScheduledTaskTrigger `

@@ -32,4 +32,10 @@ if ($null -eq $repetition -or $repetition.Interval -ne "PT1M") {
     throw "AutoRepair must repeat every minute."
 }
 
+$bridgeTask = Get-ScheduledTask -TaskName "Changyi-ImageBridge"
+$bridgeAction = @($bridgeTask.Actions)[0]
+if ($bridgeAction.Arguments -notmatch "start-image-bridge-resilient\.ps1") {
+    throw "ImageBridge must use the resilient startup wrapper."
+}
+
 Write-Output "Local recovery scheduled tasks verified."
