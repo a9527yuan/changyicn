@@ -17,7 +17,13 @@ describe("bridgeRetryDecision", () => {
         { retryable: true, delayMs: 240_000 },
       ]);
     expect(bridgeRetryDecision({ status, errorKind, retryCount: 4, random: 0.5 }))
-      .toEqual({ retryable: false, delayMs: null });
+      .toEqual({ retryable: true, delayMs: 480_000 });
+  });
+
+  it.each([4, 20, 100])("keeps transient work retryable at retry count %s with capped backoff", (retryCount) => {
+    const decision = bridgeRetryDecision({ status: 503, errorKind: "upstream", retryCount, random: 0.5 });
+    expect(decision.retryable).toBe(true);
+    expect(decision.delayMs).toBeLessThanOrEqual(1_800_000);
   });
 
   it("does not retry an unclassified local failure", () => {

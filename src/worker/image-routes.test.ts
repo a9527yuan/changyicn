@@ -481,7 +481,7 @@ describe("structured bridge failure retry classification", () => {
       vi.useRealTimers();
     }
   });
-  it("stops upstream failures after four retries", async () => {
+  it("keeps upstream failures pending after four retries", async () => {
     const c = setup();
     c.DB.jobs.set("job", { id: "job", status: "running" });
     c.DB.steps.set("step", { ...claimedStep(), retry_count: 4 });
@@ -491,9 +491,9 @@ describe("structured bridge failure retry classification", () => {
       body: JSON.stringify({ error: "unexpected EOF", status: 500, errorKind: "upstream" }),
     }, c.env);
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ accepted: true, retryable: false });
-    expect(c.DB.steps.get("step")?.status).toBe("failed");
-    expect(c.DB.steps.get("step")?.next_attempt_at).toBeNull();
+    expect(await response.json()).toMatchObject({ accepted: true, retryable: true });
+    expect(c.DB.steps.get("step")?.status).toBe("pending");
+    expect(c.DB.steps.get("step")?.next_attempt_at).not.toBeNull();
   });
 
   it("does not retry legacy error-only callbacks without a transient classification", async () => {
