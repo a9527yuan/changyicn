@@ -384,6 +384,20 @@ describe("unified web sessions", () => {
     expect(models.status).toBe(200);
   });
 
+  it("allows the bridge key to read only bridge status for watchdog health checks", async () => {
+    const context = setup();
+
+    const status = await context.app.request("/api/bridge/status", {
+      headers: { "X-Bridge-Key": "bridge" },
+    }, context.env);
+    const models = await context.app.request("/api/image-models", {
+      headers: { "X-Bridge-Key": "bridge" },
+    }, context.env);
+
+    expect(status.status).toBe(200);
+    expect(models.status).toBe(401);
+  });
+
   it("invalidates cookie sessions when the configured password rotates", async () => {
     const context = setup();
     const loggedIn = await login(context);
