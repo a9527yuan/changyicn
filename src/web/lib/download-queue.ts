@@ -48,7 +48,12 @@ export class DownloadQueue {
     return Object.freeze({ state: this.state, total: items.length, completed: items.filter((x) => TERMINAL.has(x.state)).length, succeeded: items.filter((x) => x.state === "succeeded").length, failed: items.filter((x) => x.state === "failed").length, cancelled: items.filter((x) => x.state === "cancelled").length, items });
   }
 
-  subscribe(listener: (value: DownloadQueueSnapshot) => void): () => void { this.listeners.add(listener); listener(this.getSnapshot()); return () => this.listeners.delete(listener); }
+  subscribe(listener: (value: DownloadQueueSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    try { listener(this.getSnapshot()); }
+    catch (error) { this.listeners.delete(listener); throw error; }
+    return () => this.listeners.delete(listener);
+  }
 
   start(): Promise<DownloadQueueSnapshot> {
     if (this.completion) return this.completion;
@@ -128,7 +133,12 @@ export class DownloadQueue {
     const resolve = this.resolve; this.resolve = null; this.publish(); resolve?.(this.getSnapshot());
   }
 
-  private publish(): void { const value = this.getSnapshot(); for (const listener of this.listeners) listener(value); }
+  private publish(): void {
+    const value = this.getSnapshot();
+    for (const listener of this.listeners) {
+      try { listener(value); } catch { /* Subscribers cannot interrupt queue progress. */ }
+    }
+  }
 }
 
 export function createDownloadQueue(inputs: DownloadQueueInput[], worker: DownloadWorker): DownloadQueue { return new DownloadQueue(inputs, worker); }

@@ -175,6 +175,47 @@ describe("download queue", () => {
     expect(queue.getSnapshot()).toMatchObject({ state: "completed", succeeded: 2, failed: 0 });
     expect(queue.getSnapshot().items.find((item) => item.id === "bad")).toMatchObject({ attempts: 2, state: "succeeded" });
   });
+  it("rolls back a subscriber whose initial callback throws", async () => {
+    const throwing = vi.fn(() => { throw new Error("listener failed"); });
+    const queue = createDownloadQueue([output("safe")], async () => undefined);
+
+    expect(() => queue.subscribe(throwing)).toThrow("listener failed");
+    await expect(queue.start()).resolves.toMatchObject({ state: "completed" });
+    expect(throwing).toHaveBeenCalledTimes(1);
+  });
+
+  it("isolates later subscriber failures so other listeners and completion continue", async () => {
+    const observed: string[] = [];
+    const queue = createDownloadQueue([output("safe")], async () => undefined);
+    queue.subscribe((snapshot) => {
+      if (snapshot.state !== "idle") throw new Error("listener failed");
+    });
+    queue.subscribe((snapshot) => { observed.push(snapshot.state); });
+
+    await expect(queue.start()).resolves.toMatchObject({ state: "completed" });
+    expect(observed).toContain("running");
+    expect(observed.at(-1)).toBe("completed");
+  });
+
+  it("returns deeply frozen snapshots that do not change with later progress", async () => {
+    let release!: () => void;
+    const queue = createDownloadQueue([output("frozen")], async () => {
+      await new Promise<void>((resolve) => { release = resolve; });
+    });
+    const old = queue.getSnapshot();
+
+    expect(Object.isFrozen(old)).toBe(true);
+    expect(Object.isFrozen(old.items)).toBe(true);
+    expect(Object.isFrozen(old.items[0])).toBe(true);
+    const finished = queue.start();
+    await flush();
+    expect(old).toMatchObject({ state: "idle", completed: 0 });
+    expect(old.items[0]).toMatchObject({ state: "pending", attempts: 0 });
+    release();
+    await finished;
+    expect(old).toMatchObject({ state: "idle", completed: 0 });
+    expect(old.items[0]).toMatchObject({ state: "pending", attempts: 0 });
+  });
 });
 
 describe("retryableDownloadError", () => {
