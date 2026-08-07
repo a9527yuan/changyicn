@@ -1,4 +1,4 @@
-﻿import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DownloadHttpError,
   createDownloadQueue,
@@ -78,6 +78,24 @@ describe("download queue", () => {
     expect(queue.getSnapshot().items[0]).toMatchObject({ state: "succeeded", attempts: 4, error: null });
   });
 
+  it("does not start a retry while paused during backoff", async () => {
+    vi.useFakeTimers();
+    const worker = vi.fn()
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValue(undefined);
+    const queue = createDownloadQueue([output("paused-retry")], worker);
+
+    const finished = queue.start();
+    await flush();
+    queue.pause();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(worker).toHaveBeenCalledTimes(1);
+    expect(queue.getSnapshot()).toMatchObject({ state: "paused" });
+    queue.resume();
+    await finished;
+    expect(worker).toHaveBeenCalledTimes(2);
+  });
   it("does not retry 404 or 410 and stops retrying after three retries", async () => {
     vi.useFakeTimers();
     for (const status of [404, 410]) {
@@ -170,4 +188,3 @@ describe("retryableDownloadError", () => {
     expect(retryableDownloadError(new Error("bad data"))).toBe(false);
   });
 });
-

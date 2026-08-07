@@ -1,4 +1,4 @@
-﻿import type { DownloadOutput } from "./stream-download";
+import type { DownloadOutput } from "./stream-download";
 
 export type DownloadQueueInput = DownloadOutput & { id: string; groupName: string };
 export type DownloadItemState = "pending" | "downloading" | "waiting" | "succeeded" | "failed" | "cancelled";
@@ -32,6 +32,7 @@ function wait(delay: number, signal: AbortSignal): Promise<void> {
 export class DownloadQueue {
   private readonly items: DownloadQueueItem[];
   private readonly listeners = new Set<(value: DownloadQueueSnapshot) => void>();
+  private readonly resumeWaiters = new Set<() => void>();
   private controller = new AbortController();
   private state: DownloadQueueState = "idle";
   private active = 0;
@@ -57,7 +58,14 @@ export class DownloadQueue {
   }
 
   pause(): void { if (this.state === "running") { this.state = "paused"; this.publish(); } }
-  resume(): void { if (this.state === "paused") { this.state = "running"; this.publish(); this.launch(); } }
+  resume(): void {
+    if (this.state !== "paused") return;
+    this.state = "running";
+    for (const resume of this.resumeWaiters) resume();
+    this.resumeWaiters.clear();
+    this.publish();
+    this.launch();
+  }
 
   cancel(): void {
     if (this.state === "completed" || this.state === "cancelled") return;
@@ -95,12 +103,25 @@ export class DownloadQueue {
         if (this.controller.signal.aborted) { item.state = "cancelled"; item.error = null; this.publish(); return; }
         if (!retryableDownloadError(error) || retry >= DELAYS.length) { item.state = "failed"; item.error = error; this.publish(); return; }
         item.state = "waiting"; item.error = error; this.publish();
-        try { await wait(DELAYS[retry], this.controller.signal); } catch { item.state = "cancelled"; item.error = null; this.publish(); return; }
+        try {
+          await wait(DELAYS[retry], this.controller.signal);
+          await this.waitUntilResumed(this.controller.signal);
+        } catch { item.state = "cancelled"; item.error = null; this.publish(); return; }
         retry += 1;
       }
     }
   }
 
+  private waitUntilResumed(signal: AbortSignal): Promise<void> {
+    if (this.state !== "paused") return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const resumed = () => { cleanup(); resolve(); };
+      const aborted = () => { cleanup(); reject(signal.reason); };
+      const cleanup = () => { this.resumeWaiters.delete(resumed); signal.removeEventListener("abort", aborted); };
+      this.resumeWaiters.add(resumed);
+      signal.addEventListener("abort", aborted, { once: true });
+    });
+  }
   private finish(): void {
     if (this.active || this.items.some((item) => !TERMINAL.has(item.state))) return;
     if (this.state !== "cancelled") this.state = "completed";
