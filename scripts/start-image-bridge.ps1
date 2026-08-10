@@ -280,7 +280,7 @@ function Invoke-BridgeEnvironmentScope {
         $env:MIHOMO_CONTROLLER_SECRET = $Secret
         $env:CHANGYI_IMAGE_ROUTE_FAILOVER = "true"
 
-        $env:CHANGYI_BRIDGE_MAX_WORKERS = "2"
+        $env:CHANGYI_BRIDGE_MAX_WORKERS = "3"
         if (
             [string]::IsNullOrWhiteSpace(
                 $env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS
@@ -288,7 +288,7 @@ function Invoke-BridgeEnvironmentScope {
         ) {
             $env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS = "1800"
         }
-        $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "false"
+        $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "true"
         $env:CLI_PROXY_IMAGE_MODEL = "gpt-image-2"
 
         & $Operation

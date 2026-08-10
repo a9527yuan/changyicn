@@ -10,6 +10,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 START_SCRIPT = ROOT / "scripts" / "start-image-bridge.ps1"
+RESILIENT_SCRIPT = ROOT / "scripts" / "start-image-bridge-resilient.ps1"
 RUN_BRIDGE = ROOT / "bridge" / "run_bridge.bat"
 ENTRYPOINT_MARKER = "# STARTUP ENTRYPOINT"
 
@@ -30,6 +31,7 @@ class StartupRouteConfigTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.source = START_SCRIPT.read_text(encoding="utf-8")
+        cls.resilient_source = RESILIENT_SCRIPT.read_text(encoding="utf-8")
         cls.batch = RUN_BRIDGE.read_text(encoding="utf-8")
         cls.functions = (
             cls.source.split(ENTRYPOINT_MARKER, 1)[0]
@@ -288,9 +290,9 @@ expected = {
     'MIHOMO_CONTROLLER_URL': 'http://synthetic-controller:9090',
     'MIHOMO_CONTROLLER_SECRET': 'synthetic-child-secret',
     'CHANGYI_IMAGE_ROUTE_FAILOVER': 'true',
-    'CHANGYI_BRIDGE_MAX_WORKERS': '2',
+    'CHANGYI_BRIDGE_MAX_WORKERS': '3',
     'CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS': sys.argv[1],
-    'CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY': 'false',
+    'CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY': 'true',
     'CLI_PROXY_IMAGE_MODEL': 'gpt-image-2',
 }
 sys.exit(0 if all(os.environ.get(key) == value for key, value in expected.items()) else 19)
@@ -508,12 +510,22 @@ try {{
         )
         self.assertTrue(locked_entrypoint < scoped_environment < runner)
         for setting in (
-            '$env:CHANGYI_BRIDGE_MAX_WORKERS = "2"',
+            '$env:CHANGYI_BRIDGE_MAX_WORKERS = "3"',
             '$env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS = "1800"',
-            '$env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "false"',
+            '$env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "true"',
             '$env:CLI_PROXY_IMAGE_MODEL = "gpt-image-2"',
         ):
             self.assertIn(setting, self.source)
+
+    def test_resilient_startup_enables_adaptive_triple_channel(self):
+        self.assertIn(
+            '$env:CHANGYI_BRIDGE_MAX_WORKERS = "3"',
+            self.resilient_source,
+        )
+        self.assertIn(
+            '$env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "true"',
+            self.resilient_source,
+        )
 
     def test_batch_delegates_once_to_powershell(self):
         lines = [line.strip() for line in self.batch.splitlines() if line.strip()]

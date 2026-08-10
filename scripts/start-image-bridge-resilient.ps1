@@ -23,9 +23,9 @@ try {
     if (-not $acquired) { throw "Another Changyi image bridge instance is already running." }
 
     $env:CHANGYI_IMAGE_ROUTE_FAILOVER = "false"
-    $env:CHANGYI_BRIDGE_MAX_WORKERS = "2"
+    $env:CHANGYI_BRIDGE_MAX_WORKERS = "3"
     $env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS = "1800"
-    $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "false"
+    $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "true"
     $env:CLI_PROXY_IMAGE_MODEL = "gpt-image-1.5"
     Set-Location -LiteralPath $project
     & $python -u -m bridge.runner

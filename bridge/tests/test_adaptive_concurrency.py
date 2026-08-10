@@ -202,6 +202,23 @@ class AdaptiveConcurrencyControllerTests(unittest.TestCase):
         self.assertEqual(2, controller.capacity)
         self.assertFalse(controller.snapshot(0)["authBlocked"])
 
+    def test_nonquality_transient_does_not_degrade_capacity(self):
+        controller = AdaptiveConcurrencyController(max_workers=3)
+
+        controller.record_failure(ErrorWithDetails(status=429), quality=False)
+        controller.record_failure(ErrorWithDetails(status=503), quality=False)
+
+        self.assertEqual(3, controller.capacity)
+        self.assertEqual("triple", controller.snapshot(0)["mode"])
+
+    def test_nonquality_authentication_still_blocks(self):
+        controller = AdaptiveConcurrencyController(max_workers=3)
+
+        controller.record_failure(ErrorWithDetails(status=401), quality=False)
+
+        self.assertEqual(0, controller.capacity)
+        self.assertTrue(controller.snapshot(0)["authBlocked"])
+
     def test_clearing_auth_block_retains_existing_degradation(self):
         clock = FakeClock()
         controller = AdaptiveConcurrencyController(max_workers=2, now=clock)

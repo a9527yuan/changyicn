@@ -96,12 +96,14 @@ class AdaptiveConcurrencyController:
             return self.max_workers
         return self._protected_capacity
 
-    def record_failure(self, error):
+    def record_failure(self, error, *, quality=True):
         status, kind = failure_details(error)
         if status in AUTH_STATUSES or kind == "authentication":
             self._auth_blocked = True
             return
 
+        if not quality:
+            return
         if status not in TRANSIENT_STATUSES and kind not in TRANSIENT_KINDS:
             return
         if self.max_workers == 1 or not self.adaptive:

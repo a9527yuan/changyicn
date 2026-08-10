@@ -124,11 +124,11 @@ def run(
     route_manager=None,
     throughput_tracker=None,
 ):
-    max_workers = bounded_int_env("CHANGYI_BRIDGE_MAX_WORKERS", 2, 1, 2)
+    max_workers = bounded_int_env("CHANGYI_BRIDGE_MAX_WORKERS", 3, 1, 3)
     timeout = bounded_int_env(
         "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS", 1800, 60, 1800
     )
-    adaptive = strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", False)
+    adaptive = strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", True)
     throughput_tracker = throughput_tracker or ThroughputTracker()
 
     def image_node_provider():
@@ -334,7 +334,7 @@ def run(
                             model_probe_auth_blocked = False
                             runtime = controller.snapshot(scheduler.active_workers)
                 except Exception as exc:
-                    controller.record_failure(exc)
+                    controller.record_failure(exc, quality=False)
                     _, error_kind = failure_details(exc)
                     if error_kind == "authentication" and (
                         not was_auth_blocked or model_probe_auth_blocked
@@ -344,7 +344,7 @@ def run(
                 try:
                     client.heartbeat(cached_models, runtime=runtime)
                 except Exception as exc:
-                    controller.record_failure(exc)
+                    controller.record_failure(exc, quality=False)
                     record_non_model_auth(exc)
                 next_heartbeat = now + 10
             try:
@@ -356,7 +356,7 @@ def run(
                         scheduler.stop_claiming()
                 scheduler.tick()
             except Exception as exc:
-                controller.record_failure(exc)
+                controller.record_failure(exc, quality=False)
                 record_non_model_auth(exc)
             sleep(1 if scheduler.active_workers else 3)
     except KeyboardInterrupt:
