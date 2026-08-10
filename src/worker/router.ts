@@ -341,7 +341,7 @@ export function createApp() {
   });  app.get("/api/bridge/status", async (c) => {
     const bridgeAuthorized = c.req.header("X-Bridge-Key") === c.env.BRIDGE_KEY;
     if (!bridgeAuthorized) { const denied = await authenticate(c); if (denied) return denied; }
-    const row = await c.env.DB.prepare("SELECT heartbeat_at,models_json,mode,max_workers,active_workers,degraded_until,degrade_reason,auth_blocked FROM bridge_status WHERE singleton=1").first<{ heartbeat_at: string; models_json: string; mode: string; max_workers: 1 | 2; active_workers: number; degraded_until: string | null; degrade_reason: string | null; auth_blocked: number }>();
+    const row = await c.env.DB.prepare("SELECT heartbeat_at,models_json,mode,max_workers,active_workers,degraded_until,degrade_reason,auth_blocked FROM bridge_status WHERE singleton=1").first<{ heartbeat_at: string; models_json: string; mode: string; max_workers: 1 | 2 | 3; active_workers: number; degraded_until: string | null; degrade_reason: string | null; auth_blocked: number }>();
     const models = row ? JSON.parse(row.models_json) as string[] : [];
     const imageModels = models.filter((id) => id.toLowerCase().includes("image"));
     const online = !!row && Date.now() - Date.parse(row.heartbeat_at) < 20_000;
