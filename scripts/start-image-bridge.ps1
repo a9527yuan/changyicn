@@ -1,3 +1,5 @@
+. (Join-Path $PSScriptRoot "bridge-runtime-config.ps1")
+
 function Get-MihomoConfigPathFromCommandLine {
     param(
         [Parameter(Mandatory = $true)]
@@ -280,7 +282,7 @@ function Invoke-BridgeEnvironmentScope {
         $env:MIHOMO_CONTROLLER_SECRET = $Secret
         $env:CHANGYI_IMAGE_ROUTE_FAILOVER = "true"
 
-        $env:CHANGYI_BRIDGE_MAX_WORKERS = "3"
+        Set-BridgeConcurrencyEnvironment
         if (
             [string]::IsNullOrWhiteSpace(
                 $env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS
@@ -288,7 +290,6 @@ function Invoke-BridgeEnvironmentScope {
         ) {
             $env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS = "1800"
         }
-        $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "true"
         $env:CLI_PROXY_IMAGE_MODEL = "gpt-image-2"
 
         & $Operation

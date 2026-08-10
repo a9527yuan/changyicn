@@ -11,6 +11,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 START_SCRIPT = ROOT / "scripts" / "start-image-bridge.ps1"
 RESILIENT_SCRIPT = ROOT / "scripts" / "start-image-bridge-resilient.ps1"
+RUNTIME_CONFIG_SCRIPT = ROOT / "scripts" / "bridge-runtime-config.ps1"
 RUN_BRIDGE = ROOT / "bridge" / "run_bridge.bat"
 ENTRYPOINT_MARKER = "# STARTUP ENTRYPOINT"
 
@@ -32,17 +33,27 @@ class StartupRouteConfigTests(unittest.TestCase):
     def setUpClass(cls):
         cls.source = START_SCRIPT.read_text(encoding="utf-8")
         cls.resilient_source = RESILIENT_SCRIPT.read_text(encoding="utf-8")
+        cls.runtime_config_source = RUNTIME_CONFIG_SCRIPT.read_text(
+            encoding="utf-8"
+        )
         cls.batch = RUN_BRIDGE.read_text(encoding="utf-8")
-        cls.functions = (
+        main_functions = (
             cls.source.split(ENTRYPOINT_MARKER, 1)[0]
             if ENTRYPOINT_MARKER in cls.source
             else ""
         )
+        cls.functions = main_functions.replace(
+            '. (Join-Path $PSScriptRoot "bridge-runtime-config.ps1")\n\n',
+            "",
+            1,
+        )
 
     def run_powershell(self, body, timeout=15):
+        body = "\n".join(line.strip() for line in body.splitlines())
         script = (
             "$ErrorActionPreference = 'Stop'\n"
             "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+            '. ".\\scripts\\bridge-runtime-config.ps1"\n'
             f"{self.functions}\n{body}\n"
         )
         result = subprocess.run(
@@ -50,6 +61,8 @@ class StartupRouteConfigTests(unittest.TestCase):
                 "powershell.exe",
                 "-NoProfile",
                 "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
                 "-EncodedCommand",
                 encode_powershell(script),
             ],
@@ -66,6 +79,38 @@ class StartupRouteConfigTests(unittest.TestCase):
 
     def run_json(self, body):
         returncode, stdout, stderr = self.run_powershell(body)
+        self.assertEqual(0, returncode, stderr)
+        return json.loads(stdout.strip().splitlines()[-1])
+
+    def run_runtime_powershell(self, body):
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+            f"{self.runtime_config_source}\n{body}\n"
+        )
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                encode_powershell(script),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+        return (
+            result.returncode,
+            result.stdout.decode("utf-8-sig", errors="replace"),
+            result.stderr.decode("utf-8-sig", errors="replace"),
+        )
+
+    def run_runtime_json(self, body):
+        returncode, stdout, stderr = self.run_runtime_powershell(body)
         self.assertEqual(0, returncode, stderr)
         return json.loads(stdout.strip().splitlines()[-1])
 
@@ -243,6 +288,45 @@ $env:CHANGYI_PYTHON = $expected
         )
         self.assertEqual(result["expected"].lower(), result["actual"].lower())
 
+    def test_concurrency_defaults_to_adaptive_triple_channel(self):
+        result = self.run_runtime_json(
+            """
+Remove-Item Env:CHANGYI_BRIDGE_MAX_WORKERS -ErrorAction SilentlyContinue
+Remove-Item Env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY -ErrorAction SilentlyContinue
+Set-BridgeConcurrencyEnvironment
+[pscustomobject]@{
+    workers = $env:CHANGYI_BRIDGE_MAX_WORKERS
+    adaptive = $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY
+} | ConvertTo-Json -Compress
+"""
+        )
+        self.assertEqual({"workers": "3", "adaptive": "true"}, result)
+
+    def test_concurrency_preserves_explicit_dual_channel_rollback(self):
+        result = self.run_runtime_json(
+            """
+$env:CHANGYI_BRIDGE_MAX_WORKERS = "2"
+$env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "false"
+Set-BridgeConcurrencyEnvironment
+[pscustomobject]@{
+    workers = $env:CHANGYI_BRIDGE_MAX_WORKERS
+    adaptive = $env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY
+} | ConvertTo-Json -Compress
+"""
+        )
+        self.assertEqual({"workers": "2", "adaptive": "false"}, result)
+
+    def test_concurrency_rejects_invalid_worker_count_fail_closed(self):
+        returncode, stdout, stderr = self.run_runtime_powershell(
+            """
+$env:CHANGYI_BRIDGE_MAX_WORKERS = "4"
+$env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "true"
+Set-BridgeConcurrencyEnvironment
+"""
+        )
+        self.assertNotEqual(0, returncode, stdout)
+        self.assertIn("CHANGYI_BRIDGE_MAX_WORKERS", stderr)
+
     def test_named_mutex_blocks_an_independent_powershell_process(self):
         name = f"Global\\ChangyiImageBridgeTest-{uuid.uuid4()}"
         holder_script = (
@@ -314,7 +398,11 @@ $childCode = [string]({child_code})
 
 $presentValues = @{{}}
 foreach ($name in $names) {{
-    $presentValues[$name] = "original-$name"
+    $presentValues[$name] = switch ($name) {{
+        "CHANGYI_BRIDGE_MAX_WORKERS" {{ "3" }}
+        "CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY" {{ "true" }}
+        default {{ "original-$name" }}
+    }}
     Set-Item -LiteralPath "Env:$name" -Value $presentValues[$name]
 }}
 Invoke-BridgeEnvironmentScope `
@@ -510,19 +598,19 @@ try {{
         )
         self.assertTrue(locked_entrypoint < scoped_environment < runner)
         for setting in (
-            '$env:CHANGYI_BRIDGE_MAX_WORKERS = "3"',
             '$env:CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS = "1800"',
-            '$env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "true"',
             '$env:CLI_PROXY_IMAGE_MODEL = "gpt-image-2"',
         ):
             self.assertIn(setting, self.source)
+        self.assertIn("Set-BridgeConcurrencyEnvironment", self.source)
 
-    def test_resilient_startup_enables_adaptive_triple_channel(self):
-        self.assertIn(
-            '$env:CHANGYI_BRIDGE_MAX_WORKERS = "3"',
-            self.resilient_source,
+    def test_resilient_startup_inherits_valid_concurrency_configuration(self):
+        self.assertIn("bridge-runtime-config.ps1", self.resilient_source)
+        self.assertIn("Set-BridgeConcurrencyEnvironment", self.resilient_source)
+        self.assertNotIn(
+            '$env:CHANGYI_BRIDGE_MAX_WORKERS = "3"', self.resilient_source
         )
-        self.assertIn(
+        self.assertNotIn(
             '$env:CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY = "true"',
             self.resilient_source,
         )
