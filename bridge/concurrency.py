@@ -75,13 +75,14 @@ def failure_details(error):
 
 class AdaptiveConcurrencyController:
     def __init__(self, max_workers=2, *, adaptive=True, now=None):
-        if type(max_workers) is not int or max_workers not in (1, 2):
-            raise ValueError("max_workers must be 1 or 2")
+        if type(max_workers) is not int or max_workers not in (1, 2, 3):
+            raise ValueError("max_workers must be 1, 2, or 3")
 
         self.max_workers = max_workers
         self.adaptive = adaptive
         self._now = now or time.time
         self._auth_blocked = False
+        self._protected_capacity = max_workers
         self._degraded_until = None
         self._degrade_reason = None
         self._recovery_successes = 0
@@ -91,13 +92,9 @@ class AdaptiveConcurrencyController:
     def capacity(self):
         if self._auth_blocked:
             return 0
-        if self.max_workers == 1:
-            return 1
         if not self.adaptive:
-            return 2
-        if self._degraded_until is not None:
-            return 1
-        return 2
+            return self.max_workers
+        return self._protected_capacity
 
     def record_failure(self, error):
         status, kind = failure_details(error)
@@ -107,7 +104,7 @@ class AdaptiveConcurrencyController:
 
         if status not in TRANSIENT_STATUSES and kind not in TRANSIENT_KINDS:
             return
-        if self.max_workers != 2 or not self.adaptive:
+        if self.max_workers == 1 or not self.adaptive:
             return
 
         now = self._now()
@@ -117,11 +114,13 @@ class AdaptiveConcurrencyController:
         self._recent_transients.append(now)
 
         is_rate_limit = status == 429 or kind == "rate_limit"
-        if (
+        should_degrade = (
             is_rate_limit
             or self._degraded_until is not None
             or len(self._recent_transients) >= 2
-        ):
+        )
+        if should_degrade:
+            self._protected_capacity = max(1, self._protected_capacity - 1)
             self._degraded_until = now + 300
             self._degrade_reason = "rate_limit" if is_rate_limit else "upstream"
             self._recovery_successes = 0
@@ -131,31 +130,37 @@ class AdaptiveConcurrencyController:
             return
 
         self._recovery_successes += 1
-        if self._recovery_successes < 3:
+        if self._recovery_successes < 5:
             return
 
-        self._degraded_until = None
-        self._degrade_reason = None
+        self._protected_capacity = min(self.max_workers, self._protected_capacity + 1)
         self._recovery_successes = 0
         self._recent_transients.clear()
+        if self._protected_capacity == self.max_workers:
+            self._degraded_until = None
+            self._degrade_reason = None
+        else:
+            self._degraded_until = self._now() + 300
 
     def clear_auth_block(self):
         self._auth_blocked = False
 
     def snapshot(self, active_workers):
-        if type(active_workers) is not int or not 0 <= active_workers <= 2:
-            raise ValueError("active_workers must be an integer from 0 to 2")
+        if type(active_workers) is not int or not 0 <= active_workers <= self.max_workers:
+            raise ValueError(
+                f"active_workers must be an integer from 0 to {self.max_workers}"
+            )
 
         if self._auth_blocked:
             mode = "auth_blocked"
-        elif self.max_workers == 1:
-            mode = "single"
-        elif not self.adaptive:
-            mode = "dual"
         elif self._degraded_until is not None:
-            mode = "single_protection"
+            mode = (
+                "single_protection"
+                if self._protected_capacity == 1
+                else "dual_protection"
+            )
         else:
-            mode = "dual"
+            mode = {1: "single", 2: "dual", 3: "triple"}[self.max_workers]
 
         return {
             "mode": mode,
