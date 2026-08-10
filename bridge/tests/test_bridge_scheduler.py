@@ -349,6 +349,58 @@ class BridgeSchedulerTests(unittest.TestCase):
             release.set()
             scheduler.close(0.2)
 
+    def test_triple_capacity_claims_three_then_refills_only_one_finished_slot(self):
+        releases = {
+            step_id: threading.Event()
+            for step_id in ("one", "two", "three", "four")
+        }
+        started = queue.Queue()
+        start_counts = {}
+        start_counts_lock = threading.Lock()
+
+        def process(client, claimed_step, model):
+            step_id = claimed_step["id"]
+            with start_counts_lock:
+                start_counts[step_id] = start_counts.get(step_id, 0) + 1
+            started.put(step_id)
+            releases[step_id].wait()
+
+        scheduler, coordinator, _ = self.make_scheduler(
+            [step("one"), step("two"), step("three"), step("four")],
+            process,
+            capacity=3,
+        )
+        try:
+            scheduler.tick()
+
+            first_wave = {started.get(timeout=1) for _ in range(3)}
+            self.assertEqual({"one", "two", "three"}, first_wave)
+            self.assertEqual(3, coordinator.claim_calls)
+            self.assertEqual(3, scheduler.active_workers)
+            self.assertNotIn("four", start_counts)
+
+            releases["one"].set()
+            wait_for(
+                lambda: any(
+                    not thread.is_alive()
+                    for thread in scheduler._in_flight.values()
+                )
+            )
+            scheduler.tick()
+
+            self.assertEqual("four", started.get(timeout=1))
+            self.assertEqual(4, coordinator.claim_calls)
+            self.assertEqual(3, scheduler.active_workers)
+            self.assertEqual(
+                {"one": 1, "two": 1, "three": 1, "four": 1},
+                start_counts,
+            )
+            self.assertTrue(started.empty())
+        finally:
+            for release in releases.values():
+                release.set()
+            scheduler.close(0.2)
+
     def test_finished_worker_is_drained_before_one_replacement_is_claimed(self):
         releases = {
             "one": threading.Event(),
