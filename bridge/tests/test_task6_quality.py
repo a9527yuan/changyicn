@@ -334,6 +334,8 @@ class RunTests(unittest.TestCase):
 
         def scheduler_factory(**kwargs):
             scheduler = FailureScheduler(kwargs["process"])
+            scheduler.is_quality_failure = kwargs["is_quality_failure"]
+            scheduler.is_quality_success = kwargs["is_quality_success"]
             schedulers.append(scheduler)
             return scheduler
 
@@ -414,7 +416,7 @@ class RunTests(unittest.TestCase):
             scheduler_factory=scheduler_factory,
             route_manager=route,
             throughput_tracker=tracker,
-            process=lambda worker, step, model: None,
+            process=lambda worker, step, model: True,
             model="gpt-image-2",
             monotonic=lambda: next(times),
             sleep=lambda seconds: None,
@@ -467,10 +469,8 @@ class RunTests(unittest.TestCase):
             scheduler_factory=scheduler_factory,
             route_manager=route,
             throughput_tracker=tracker,
-            process=lambda worker, step, model: worker.generate(
-                "prompt",
-                model,
-                "square",
+            process=lambda worker, step, model: (
+                worker.generate("prompt", model, "square") and True
             ),
             model="gpt-image-2",
             monotonic=lambda: 0.0,
@@ -523,6 +523,9 @@ class RunTests(unittest.TestCase):
                 self.assertIs(scheduler.caught, original)
                 self.assertEqual([original], route.failure_objects)
                 self.assertIs(worker._last_image_api_error, original)
+                self.assertTrue(
+                    scheduler.is_quality_failure(worker, original)
+                )
 
     def test_non_image_failures_never_reach_route_manager(self):
         for operation in (
@@ -565,6 +568,9 @@ class RunTests(unittest.TestCase):
                 self.assertIs(scheduler.caught, original)
                 self.assertEqual([], route.failure_objects)
                 self.assertIsNone(worker._last_image_api_error)
+                self.assertFalse(
+                    scheduler.is_quality_failure(worker, original)
+                )
 
     def test_blocked_route_stops_new_claims_before_scheduler_tick(self):
         route = FakeRouteManager()

@@ -413,6 +413,7 @@ class BridgeSchedulerTests(unittest.TestCase):
             step_id = claimed_step["id"]
             started.put(step_id)
             releases[step_id].wait()
+            return True
 
         scheduler, coordinator, controller = self.make_scheduler(
             [step("one"), step("two"), step("three")], process
@@ -610,6 +611,7 @@ class BridgeSchedulerTests(unittest.TestCase):
         def process(client, claimed_step, model):
             release.wait()
             worker_done.set()
+            return True
 
         scheduler, _, controller = self.make_scheduler([step("one")], process, capacity=1)
         scheduler.tick()
@@ -759,6 +761,110 @@ class BridgeSchedulerTests(unittest.TestCase):
         self.assertEqual([False], controller.qualities)
         self.assertEqual(0, controller.capacity)
         self.assertEqual("auth_blocked", controller.snapshot(0)["mode"])
+
+    def test_false_and_none_outcomes_do_not_advance_recovery(self):
+        now = [0.0]
+        controller = AdaptiveConcurrencyController(2, now=lambda: now[0])
+        controller.record_failure(TaggedError(429))
+        now[0] = 301.0
+        results = iter((False, None, False, None, False))
+        scheduler = BridgeScheduler(
+            coordinator=FakeCoordinator(),
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=lambda client, claimed_step, model: next(results),
+        )
+
+        for index in range(5):
+            scheduler._run_worker(str(index), step(str(index)))
+        scheduler._drain_outcomes()
+
+        self.assertEqual(1, controller.capacity)
+        self.assertEqual("single_protection", controller.snapshot(0)["mode"])
+
+    def test_explicit_quality_success_five_times_advances_recovery(self):
+        now = [0.0]
+        controller = AdaptiveConcurrencyController(2, now=lambda: now[0])
+        controller.record_failure(TaggedError(429))
+        now[0] = 301.0
+        scheduler = BridgeScheduler(
+            coordinator=FakeCoordinator(),
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=lambda client, claimed_step, model: True,
+        )
+
+        for index in range(5):
+            scheduler._run_worker(str(index), step(str(index)))
+        scheduler._drain_outcomes()
+
+        self.assertEqual(2, controller.capacity)
+        self.assertEqual("dual", controller.snapshot(0)["mode"])
+
+    def test_worker_factory_transient_is_nonquality(self):
+        controller = AdaptiveConcurrencyController(2)
+
+        def failing_factory():
+            raise TaggedError(429)
+
+        scheduler = BridgeScheduler(
+            coordinator=FakeCoordinator(),
+            worker_factory=failing_factory,
+            controller=controller,
+            model="model-a",
+            process=lambda client, claimed_step, model: True,
+        )
+        scheduler._run_worker("one", step("one"))
+        scheduler._drain_outcomes()
+
+        self.assertEqual(2, controller.capacity)
+        self.assertEqual("dual", controller.snapshot(0)["mode"])
+
+    def test_worker_factory_auth_is_nonquality_but_still_blocks(self):
+        controller = AdaptiveConcurrencyController(2)
+
+        def failing_factory():
+            raise TaggedError(401)
+
+        scheduler = BridgeScheduler(
+            coordinator=FakeCoordinator(),
+            worker_factory=failing_factory,
+            controller=controller,
+            model="model-a",
+            process=lambda client, claimed_step, model: True,
+        )
+        scheduler._run_worker("one", step("one"))
+        scheduler._drain_outcomes()
+
+        self.assertEqual(0, controller.capacity)
+        self.assertEqual("auth_blocked", controller.snapshot(0)["mode"])
+
+    def test_failure_classifier_controls_process_error_quality(self):
+        quality_error = TaggedError(429)
+        nonquality_error = TaggedError(503)
+        errors = iter((nonquality_error, quality_error))
+        controller = AdaptiveConcurrencyController(2)
+        scheduler = BridgeScheduler(
+            coordinator=FakeCoordinator(),
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=lambda client, claimed_step, model: (_ for _ in ()).throw(
+                next(errors)
+            ),
+            is_quality_failure=lambda worker, error: error is quality_error,
+        )
+
+        scheduler._run_worker("one", step("one"))
+        scheduler._drain_outcomes()
+        self.assertEqual(2, controller.capacity)
+        scheduler._run_worker("two", step("two"))
+        scheduler._drain_outcomes()
+
+        self.assertEqual(1, controller.capacity)
+        self.assertEqual("single_protection", controller.snapshot(0)["mode"])
 
     def test_real_controller_rate_limit_outcome_enters_protection(self):
         controller = AdaptiveConcurrencyController(2)

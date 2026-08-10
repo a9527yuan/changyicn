@@ -271,7 +271,7 @@ def run(
                 except Exception:
                     pass
             raise
-        if process_result is False:
+        if process_result is not True:
             return False
         completed_at = monotonic()
         node = getattr(worker, "last_image_node", None)
@@ -298,7 +298,10 @@ def run(
                 separators=(",", ":"),
             )
         )
-        return process_result
+        return True
+
+    def is_quality_failure(worker, error):
+        return getattr(worker, "_last_image_api_error", None) is error
 
     scheduler_options = dict(
         coordinator=client,
@@ -308,6 +311,8 @@ def run(
         process=scheduled_process,
         sleep=sleep,
         on_failure=record_non_model_auth,
+        is_quality_success=lambda result: result is True,
+        is_quality_failure=is_quality_failure,
     )
     claim_gate = (
         getattr(route_manager, "claim_guard", None)
