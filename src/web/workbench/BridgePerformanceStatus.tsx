@@ -23,6 +23,10 @@ export function BridgePerformanceStatus({ bridge, task, now = Date.now, compact 
     : null;
   const outputs = task.claimedOutputNames.slice(0, 2);
   const mode = modePresentation(bridge);
+  const heartbeatCapacity = bridge?.online && !bridge.authBlocked && bridge.mode !== "auth_blocked"
+    ? `通道 ${bridge.activeWorkers}/${bridge.maxWorkers}`
+    : null;
+  const recoveryTarget = recoveryTargetPresentation(bridge);
   const protectionReason = bridge
     && (bridge.mode === "single_protection" || bridge.mode === "dual_protection")
     && !bridge.authBlocked
@@ -33,10 +37,11 @@ export function BridgePerformanceStatus({ bridge, task, now = Date.now, compact 
 
   return <Root className={`bridge-performance${compact ? " bridge-performance-compact" : ""}`}>
     <span className={`bridge-mode-pill ${mode.className}`}>{mode.label}</span>
+    {heartbeatCapacity === null ? null : <span data-bridge-metric="capacity">{heartbeatCapacity}</span>}
     {protectionReason === null ? null : <span data-bridge-metric="protection-reason">{protectionReason}</span>}
     {successRate === null ? null : <span data-bridge-metric="success">成功率 {successRate}%</span>}
     {eta === null ? null : <span data-bridge-metric="eta">预计剩余 {formatDuration(eta)}</span>}
-    {recoverySeconds === null ? null : <span data-bridge-metric="recovery">预计 {formatDuration(recoverySeconds)}后恢复双通道</span>}
+    {recoverySeconds === null ? null : <span data-bridge-metric="recovery">预计 {formatDuration(recoverySeconds)}后恢复{recoveryTarget}</span>}
     {outputs.length ? <span className="bridge-current-output">正在生成：{outputs.join("、")}</span> : null}
   </Root>;
 }
@@ -56,6 +61,16 @@ function modePresentation(bridge: BridgeStatus | null) {
     return { className: "bridge-mode-protection", label: "保护模式：单通道" };
   }
   return { className: "bridge-mode-protection", label: "标准模式：单通道" };
+}
+
+function recoveryTargetPresentation(bridge: BridgeStatus | null) {
+  if (!bridge) return "双通道";
+  const targetWorkers = bridge.mode === "single_protection"
+    ? Math.min(2, bridge.maxWorkers)
+    : bridge.maxWorkers;
+  if (targetWorkers === 3) return "三通道";
+  if (targetWorkers === 2) return "双通道";
+  return "单通道";
 }
 
 function formatProtectionReason(reason: string | null) {

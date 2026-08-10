@@ -46,6 +46,7 @@ describe("BridgePerformanceStatus", () => {
     />);
 
     expect(screen.getByText("高速模式：三通道")).toBeInTheDocument();
+    expect(screen.getByText("通道 3/3")).toHaveAttribute("data-bridge-metric", "capacity");
     expect(screen.getByText("预计剩余 1分")).toBeInTheDocument();
   });
 
@@ -64,9 +65,10 @@ describe("BridgePerformanceStatus", () => {
     />);
 
     expect(screen.getByText("保护模式：双通道")).toBeInTheDocument();
+    expect(screen.getByText("通道 2/3")).toHaveAttribute("data-bridge-metric", "capacity");
     expect(screen.getByText("预计剩余 1分30秒")).toBeInTheDocument();
     expect(screen.getByText("限流保护")).toHaveAttribute("data-bridge-metric", "protection-reason");
-    expect(screen.getByText(/预计 1分30秒后恢复/)).toHaveAttribute("data-bridge-metric", "recovery");
+    expect(screen.getByText("预计 1分30秒后恢复三通道")).toHaveAttribute("data-bridge-metric", "recovery");
   });
   it("shows dual-channel throughput, success rate, ETA, and only two current outputs", () => {
     render(<BridgePerformanceStatus bridge={bridge()} task={task()} />);
@@ -83,6 +85,7 @@ describe("BridgePerformanceStatus", () => {
     const now = Date.parse("2026-07-27T02:00:00.000Z");
     const status = bridge({
       mode: "single_protection",
+      maxWorkers: 3,
       activeWorkers: 1,
       degradedUntil: "2026-07-27T02:01:30.000Z",
       degradeReason: "rate_limit",
@@ -121,6 +124,7 @@ describe("BridgePerformanceStatus", () => {
   ])("prioritizes the authorization failure state", (status) => {
     render(<BridgePerformanceStatus bridge={status} task={task()} />);
     expect(screen.getByText("授权已失效，请重新授权")).toBeInTheDocument();
+    expect(screen.queryByText(/^通道 \d+\/\d+$/)).not.toBeInTheDocument();
     expect(screen.queryByText("限流保护")).not.toBeInTheDocument();
   });
 
