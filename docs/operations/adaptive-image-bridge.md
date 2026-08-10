@@ -137,7 +137,7 @@ npx.cmd wrangler d1 execute changyicn-sofa-pipeline --remote --command "SELECT i
 1. 暂停新任务，允许当前在途任务结束。
 2. 将 `CHANGYI_BRIDGE_MAX_WORKERS=2`。
 3. 保持 runner 数量恰好为一个：停止唯一 runner，确认计数为 `0`，然后仅启动一次。
-4. 确认新 runner 计数为 `1`、`maxWorkers=2`。两个通道健康时应为 `mode=dual`；保护性降为一个活动 worker 时可为 `mode=single_protection`。D1 在途数量不得超过当前活动 worker 数，且最多为 `2`。
+4. 确认新 runner 计数为 `1`、`maxWorkers=2`。两个通道健康时应为 `mode=dual`；保护性降为一个活动 worker 时可为 `mode=single_protection`。分别确认 D1 `claimed_count<=2` 和 heartbeat `activeWorkers<=2`；心跳可能滞后，不要求两者相等或互相比较。
 
 不要通过并行保留旧 runner 与新 runner 完成回退。
 
