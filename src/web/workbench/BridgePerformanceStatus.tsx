@@ -11,7 +11,7 @@ export type BridgePerformanceStatusProps = {
 export function BridgePerformanceStatus({ bridge, task, now = Date.now, compact = false }: BridgePerformanceStatusProps) {
   const terminal = task.succeeded + task.failed;
   const successRate = terminal > 0 ? Math.round((task.succeeded / terminal) * 100) : null;
-  const capacity = bridge?.online && bridge.mode === "dual" ? 2 : 1;
+  const capacity = bridge?.online && bridge.activeWorkers > 0 ? bridge.activeWorkers : 1;
   const eta = task.averageSeconds === null
     ? null
     : ((task.pending + task.claimed) * task.averageSeconds) / capacity;
@@ -24,7 +24,7 @@ export function BridgePerformanceStatus({ bridge, task, now = Date.now, compact 
   const outputs = task.claimedOutputNames.slice(0, 2);
   const mode = modePresentation(bridge);
   const protectionReason = bridge
-    && bridge.mode === "single_protection"
+    && (bridge.mode === "single_protection" || bridge.mode === "dual_protection")
     && !bridge.authBlocked
     ? formatProtectionReason(bridge.degradeReason)
     : null;
@@ -47,7 +47,11 @@ function modePresentation(bridge: BridgeStatus | null) {
     return { className: "bridge-mode-auth", label: "授权已失效，请重新授权" };
   }
   if (!bridge.online) return { className: "bridge-mode-auth", label: "桥接离线" };
-  if (bridge.mode === "dual") return { className: "bridge-mode-dual", label: "稳定加速：双通道" };
+  if (bridge.mode === "triple") return { className: "bridge-mode-dual", label: "高速模式：三通道" };
+  if (bridge.mode === "dual") return { className: "bridge-mode-dual", label: "稳定模式：双通道" };
+  if (bridge.mode === "dual_protection") {
+    return { className: "bridge-mode-protection", label: "保护模式：双通道" };
+  }
   if (bridge.mode === "single_protection") {
     return { className: "bridge-mode-protection", label: "保护模式：单通道" };
   }

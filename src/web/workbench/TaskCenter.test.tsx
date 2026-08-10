@@ -307,8 +307,8 @@ describe("TaskCenter bridge performance integration", () => {
     expect(api.listTasks.mock.calls[0][1]).toBe(api.getBridgeStatus.mock.calls[0][0]);
     const activeRow = await screen.findByRole("button", { name: /Active task/ });
     const completedRow = screen.getByRole("button", { name: /Completed task/ });
-    expect(within(activeRow).getByText("稳定加速：双通道")).toBeInTheDocument();
-    expect(within(completedRow).queryByText("稳定加速：双通道")).not.toBeInTheDocument();
+    expect(within(activeRow).getByText("稳定模式：双通道")).toBeInTheDocument();
+    expect(within(completedRow).queryByText("稳定模式：双通道")).not.toBeInTheDocument();
 
     await screen.findByRole("heading", { name: "Active task" });
     const detailPanel = document.querySelector(".task-detail-panel")!;
@@ -331,11 +331,11 @@ describe("TaskCenter bridge performance integration", () => {
     render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
     await act(async () => undefined);
     expect(api.getBridgeStatus).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("稳定加速：双通道")).toBeInTheDocument();
+    expect(screen.getByText("稳定模式：双通道")).toBeInTheDocument();
 
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     expect(api.getBridgeStatus).toHaveBeenCalledTimes(2);
-    expect(screen.getByText("稳定加速：双通道")).toBeInTheDocument();
+    expect(screen.getByText("稳定模式：双通道")).toBeInTheDocument();
   });
 
   it("does not let a pending bridge response block task loading or the next list refresh", async () => {

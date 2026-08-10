@@ -39,10 +39,39 @@ const task = (overrides: Partial<TaskSummary> = {}): TaskSummary => ({
 afterEach(cleanup);
 
 describe("BridgePerformanceStatus", () => {
+  it("shows heartbeat-reported triple capacity and uses all three active workers for ETA", () => {
+    render(<BridgePerformanceStatus
+      bridge={bridge({ mode: "triple", maxWorkers: 3, activeWorkers: 3 })}
+      task={task()}
+    />);
+
+    expect(screen.getByText("高速模式：三通道")).toBeInTheDocument();
+    expect(screen.getByText("预计剩余 1分")).toBeInTheDocument();
+  });
+
+  it("shows dual-channel protection details and uses heartbeat-reported active capacity", () => {
+    const now = Date.parse("2026-07-27T02:00:00.000Z");
+    render(<BridgePerformanceStatus
+      bridge={bridge({
+        mode: "dual_protection",
+        maxWorkers: 3,
+        activeWorkers: 2,
+        degradedUntil: "2026-07-27T02:01:30.000Z",
+        degradeReason: "rate_limit",
+      })}
+      task={task()}
+      now={() => now}
+    />);
+
+    expect(screen.getByText("保护模式：双通道")).toBeInTheDocument();
+    expect(screen.getByText("预计剩余 1分30秒")).toBeInTheDocument();
+    expect(screen.getByText("限流保护")).toHaveAttribute("data-bridge-metric", "protection-reason");
+    expect(screen.getByText(/预计 1分30秒后恢复/)).toHaveAttribute("data-bridge-metric", "recovery");
+  });
   it("shows dual-channel throughput, success rate, ETA, and only two current outputs", () => {
     render(<BridgePerformanceStatus bridge={bridge()} task={task()} />);
 
-    expect(screen.getByText("稳定加速：双通道")).toBeInTheDocument();
+    expect(screen.getByText("稳定模式：双通道")).toBeInTheDocument();
     expect(screen.getByText("成功率 67%")).toBeInTheDocument();
     expect(screen.getByText("预计剩余 1分30秒")).toBeInTheDocument();
     expect(screen.getByText(/正面\.png/)).toBeInTheDocument();
