@@ -25,9 +25,27 @@ describe("parseBridgeRuntime", () => {
   });
 
   it.each([
+    ["triple", 3],
+    ["dual_protection", 2],
+  ] as const)("accepts %s with three configured workers and %i active workers", (mode, activeWorkers) => {
+    expect(parseBridgeRuntime({
+      mode,
+      maxWorkers: 3,
+      activeWorkers,
+      degradedUntil: null,
+      degradeReason: null,
+      authBlocked: false,
+    })).toMatchObject({ mode, maxWorkers: 3, activeWorkers });
+  });
+
+  it.each([
     { mode: "fast" },
-    { mode: "dual", maxWorkers: 3, activeWorkers: 0 },
+    { mode: "triple", maxWorkers: 0, activeWorkers: 0 },
+    { mode: "triple", maxWorkers: 4, activeWorkers: 0 },
+    { mode: "triple", maxWorkers: 3, activeWorkers: 4 },
     { mode: "dual", maxWorkers: 2, activeWorkers: 3 },
+    { mode: "dual", maxWorkers: 2, activeWorkers: 0.5 },
+    { mode: "dual", maxWorkers: 2, activeWorkers: true },
     { mode: "single_protection", maxWorkers: 1, activeWorkers: 1, degradeReason: "x".repeat(257) },
   ])("rejects unsafe runtime payload %#", (value) => {
     expect(parseBridgeRuntime(value)).toBeNull();

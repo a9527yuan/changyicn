@@ -1,11 +1,11 @@
-export type BridgeMode = "single" | "dual" | "single_protection" | "auth_blocked";
+export type BridgeMode = "single" | "dual" | "triple" | "single_protection" | "dual_protection" | "auth_blocked";
 
 export type BridgeStatus = {
   online: boolean;
   lastHeartbeat: string | null;
   models: string[];
   mode: BridgeMode;
-  maxWorkers: 1 | 2;
+  maxWorkers: 1 | 2 | 3;
   activeWorkers: number;
   degradedUntil: string | null;
   degradeReason: string | null;
@@ -19,13 +19,16 @@ export function parseBridgeStatus(value: unknown): BridgeStatus {
   const candidate = value as Record<string, unknown>;
   const validMode = candidate.mode === "single"
     || candidate.mode === "dual"
+    || candidate.mode === "triple"
     || candidate.mode === "single_protection"
+    || candidate.mode === "dual_protection"
     || candidate.mode === "auth_blocked";
-  const validMaxWorkers = candidate.maxWorkers === 1 || candidate.maxWorkers === 2;
+  const validMaxWorkers = candidate.maxWorkers === 1 || candidate.maxWorkers === 2 || candidate.maxWorkers === 3;
   const validActiveWorkers = typeof candidate.activeWorkers === "number"
     && Number.isInteger(candidate.activeWorkers)
     && candidate.activeWorkers >= 0
-    && candidate.activeWorkers <= 2;
+    && validMaxWorkers
+    && candidate.activeWorkers <= Number(candidate.maxWorkers);
   const validDegradeReason = candidate.degradeReason === null
     || (typeof candidate.degradeReason === "string" && candidate.degradeReason.length <= 256);
 

@@ -358,9 +358,9 @@ describe("unified web sessions", () => {
       body: JSON.stringify({
         models: ["gpt-image-2"],
         timestamp: Math.floor(Date.now() / 1000),
-        mode: "dual",
-        maxWorkers: 2,
-        activeWorkers: 1,
+        mode: "triple",
+        maxWorkers: 3,
+        activeWorkers: 3,
         degradedUntil: null,
         degradeReason: null,
         authBlocked: false,
@@ -374,9 +374,9 @@ describe("unified web sessions", () => {
     expect(bridge.status).toBe(200);
     expect(await bridge.json()).toMatchObject({
       online: true,
-      mode: "dual",
-      maxWorkers: 2,
-      activeWorkers: 1,
+      mode: "triple",
+      maxWorkers: 3,
+      activeWorkers: 3,
       degradedUntil: null,
       degradeReason: null,
       authBlocked: false,

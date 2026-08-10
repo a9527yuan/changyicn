@@ -55,12 +55,21 @@ describe("parseBridgeStatus", () => {
   });
 
   it.each([
+    ["triple", 3],
+    ["dual_protection", 2],
+  ] as const)("accepts %s with three configured workers and %i active workers", (mode, activeWorkers) => {
+    const status = { ...validStatus, mode, maxWorkers: 3, activeWorkers };
+    expect(parseBridgeStatus(status)).toEqual(status);
+  });
+
+  it.each([
     null,
     [],
     { ...validStatus, mode: "turbo" },
     { ...validStatus, maxWorkers: 0 },
-    { ...validStatus, maxWorkers: 3 },
-    { ...validStatus, activeWorkers: 3 },
+    { ...validStatus, maxWorkers: 4 },
+    { ...validStatus, maxWorkers: 3, activeWorkers: 4 },
+    { ...validStatus, maxWorkers: 1, activeWorkers: 2 },
     { ...validStatus, activeWorkers: 0.5 },
     { ...validStatus, activeWorkers: true },
     { ...validStatus, authBlocked: "false" },
