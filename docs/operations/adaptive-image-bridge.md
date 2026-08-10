@@ -13,6 +13,8 @@
 - `CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY=true`
 - `CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS=1800`（没有外部设置时）
 
+`MAX_WORKERS=3` 和自适应 `true` 是未设置环境变量时的默认值。启动脚本会保留外部显式配置：`CHANGYI_BRIDGE_MAX_WORKERS` 只接受 `1`、`2`、`3`，`CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY` 只接受 `true`、`false`；其他值 fail closed，runner 不启动。
+
 所有图片步骤直接调用 GPT Image 2。任务中遗留的旧模型字段不会改变生产路由。每个参考图在上传前只在内存中处理：最长边超过 2048 像素时等比缩小并校正 EXIF 方向；不会修改、移动或覆盖用户原图，也不会写入临时预处理文件。
 
 三个 CLIProxy Codex 授权必须都处于有效状态。只检查授权是否有效及通道健康，不复制、打印或记录令牌内容；运维记录中仅写通道编号、检查时间和有效/无效结果。
@@ -45,41 +47,63 @@ bridge\run_bridge.bat
 
 启动后计数必须为 `1`。重启时，只停止命令行为 `python -u -m bridge.runner` 的进程，确认计数为 `0` 后再启动一次。不要停止 CLIProxy 或其他 Python 程序，也不要在旧 runner 尚未退出时启动新 runner。
 
-## 运行模式
+## 状态语义与账号健康
 
-登录 `https://app.changyicn.com/`，在“结果”页查看桥接状态。`CHANGYI_BRIDGE_MAX_WORKERS=3` 的三通道目标配置中，状态的 `mode` 应为以下之一：
+登录 `https://app.changyicn.com/`，在“结果”页查看桥接状态。`mode` 表示并发控制器当前允许的容量状态，不是逐账号健康探针：
 
-- `triple`：三个通道均可用，目标生产模式，`maxWorkers=3`。
-- `dual_protection`：一个通道不健康，保护性降为两个活动 worker。
-- `single_protection`：仅一个通道健康，保护性降为一个活动 worker。
-- `auth_blocked`：授权不足或无有效授权；停止领取新任务，先修复授权。
+- `triple`：控制器容量上限为三个 worker。
+- `dual_protection`：保护性容量为两个 worker。
+- `single_protection`：保护性容量为一个 worker。
+- `auth_blocked`：授权不足，停止领取新任务。
+- 回退到 `MAX_WORKERS=2` 后，正常容量状态为 `dual`；保护时仍可为 `single_protection`。
 
-无论处于哪种模式，本机都必须恰好只有一个 runner。最近心跳应持续更新，`activeWorkers` 不得超过当前可用通道数或配置上限。
+`activeWorkers` 是当前正在处理的在途步骤数，不是健康账号数。空闲或队列不足时，即使三个账号均健康，`activeWorkers` 也可能小于 `3`。只有候选窗口内队列持续饱和时观察到峰值 `activeWorkers=3`，才能证明三个 worker 曾实际并发；不能据此证明三个 CLIProxy Codex 账号分别健康。
 
-使用 D1 检查在途数量：
+逐账号健康必须单独检查：
+
+1. 优先在 CLIProxy 管理面板或 Management API 中逐一确认三个账号授权可用且配额正常，只记录脱敏账号标识和有效/无效结果，禁止输出 token。
+2. 如果当前管理面板或 Management API 不可用，先验证三个 auth JSON 均可解析且各自存在 refresh token；只记录文件或账号的脱敏标识和结构检查结果，不显示字段值。
+3. 随后的 canary 必须通过请求日志确认三份凭据都被选择过；日志只记录脱敏账号标识，禁止记录 access token、refresh token 或完整 auth JSON。
+
+无论处于哪种模式，本机都必须恰好只有一个 runner，最近心跳应持续更新。使用 D1 检查在途数量：
 
 ```powershell
 npx.cmd wrangler d1 execute changyicn-sofa-pipeline --remote --command "SELECT COUNT(*) AS claimed_count FROM steps WHERE status='claimed';"
 ```
 
-正常三通道时 `claimed_count` 应在 `0` 到 `3` 之间；保护模式下不得超过相应活动 worker 数。查看在途步骤：
+`claimed_count` 不得超过当前容量上限。查看在途步骤：
 
 ```powershell
 npx.cmd wrangler d1 execute changyicn-sofa-pipeline --remote --command "SELECT id,job_id,output_name,claimed_at,lease_until FROM steps WHERE status='claimed' ORDER BY claimed_at;"
 ```
 
-## 监控与验收
+## 固定生产 canary
 
-生产 canary 的最低验收条件为：
+双通道基线与三通道候选必须使用相同模型、相同质量设置和同一代表性批次定义。两组按以下固定口径分别执行：
 
-- 通道健康度为 `3/3`，并稳定处于 `mode=triple`。
-- 真实任务成功率 `>=95%`；统计窗口、样本数、成功数和失败数必须一并记录。
-- 与同一任务类型、同等输入规模和相近时间窗口的双通道基线相比，吞吐提升 `>=30%`。
-- runner 进程数始终为 `1`，且没有重复领取或覆盖已成功结果。
+1. 保持候选窗口内至少 `3` 个 `ready` 步骤，避免队列不足掩盖并发能力。
+2. 跳过前 `3` 个 terminal outputs 作为 warmup，不计入成功率和吞吐。
+3. warmup 后收集恰好 `60` 个 terminal outputs，不多取也不少取；记录成功、失败、完成时间和脱敏凭据标识。
+4. 成功率门槛为至少 `57/60`。
+5. 吞吐从第 `1` 个到第 `60` 个 terminal output 的完成时间计算：`吞吐 = 59 /（第60个完成时间 - 第1个完成时间）`。三通道吞吐必须比双通道基线提升 `>=30%`。
+6. 三通道候选窗口必须观察到 `activeWorkers` 峰值 `3`，并从脱敏请求日志确认三份凭据均被选择。
 
-吞吐按单位时间内真实成功步骤数计算；模型探测、心跳、授权检查和线路试探不计入。单次 API 用时只用于诊断，不能替代批量吞吐对比。
+### Go
 
-本隔离 worktree 不执行真实 canary、不领取真实任务，也不部署。真实 canary 必须在改动集成到目标分支、解决主工作区脏改动并完成部署后，由生产运维按上述条件执行。
+只有以下条件全部成立才可继续三通道生产配置：
+
+- 恰好 `60` 个计量样本中至少 `57` 个成功。
+- 三通道吞吐较双通道提升 `>=30%`。
+- 队列在候选窗口保持 `>=3 ready`，且 `activeWorkers` 峰值为 `3`。
+- 三个账号均通过管理面板/Management API 健康检查；若管理接口不可用，则三个 auth JSON 结构及 refresh token 存在性检查通过，并且 canary 日志确认三份凭据均被选择。
+- runner 始终恰好一个，没有重复 step，也没有覆盖已成功结果。
+- 任一凭据失败或出现重复 step 均直接判定不通过，不得用总体成功率抵消。
+
+### No-Go
+
+任一 Go 条件不满足即 No-Go：停止扩大三通道流量，按“回退步骤”设置 `CHANGYI_BRIDGE_MAX_WORKERS=2` 并重启唯一 runner。保存样本数、成功数、时间窗口、吞吐计算、峰值并发及脱敏账号选择证据；不得保存任何 token。
+
+本隔离 worktree 不执行真实 canary、不领取真实任务，也不部署。真实 canary 必须在改动集成到目标分支、解决主工作区脏改动并完成部署后，由生产运维执行。
 
 ## 重试与线路恢复
 
@@ -96,7 +120,7 @@ npx.cmd wrangler d1 execute changyicn-sofa-pipeline --remote --command "SELECT i
 
 ### `auth_blocked` 或 HTTP 401/403
 
-不要普通重试。按 CLIProxy 既有流程逐一恢复三个 Codex 授权，只记录有效性结果，不记录令牌。确认本地 `/v1/models` 正常返回后，只重启唯一 runner，并检查是否恢复为 `3/3` 和 `mode=triple`。
+不要普通重试。按 CLIProxy 既有流程逐一恢复三个 Codex 授权，只记录有效性结果，不记录令牌。确认本地 `/v1/models` 正常返回后，只重启唯一 runner；随后按逐账号健康流程验证三份凭据，并确认控制器容量恢复为 `mode=triple`。
 
 ### HTTP 429
 
@@ -108,7 +132,7 @@ npx.cmd wrangler d1 execute changyicn-sofa-pipeline --remote --command "SELECT i
 
 ## 回退步骤
 
-若三通道 canary 未达到 `3/3`、成功率 `>=95%` 或相对双通道吞吐提升 `>=30%`，回退到双 worker：
+若固定三通道 canary 任一 Go 条件不满足，回退到双 worker：
 
 1. 暂停新任务，允许当前在途任务结束。
 2. 将 `CHANGYI_BRIDGE_MAX_WORKERS=2`。
@@ -122,6 +146,6 @@ npx.cmd wrangler d1 execute changyicn-sofa-pipeline --remote --command "SELECT i
 1. `python -u -m bridge.runner` 进程恰好一个。
 2. 生产配置为 `CHANGYI_BRIDGE_MAX_WORKERS=3`、`CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY=true`；若已回退则明确记录 `MAX_WORKERS=2`。
 3. 三个 CLIProxy Codex 授权有效，运维输出中没有令牌。
-4. `MAX_WORKERS=3` 时，正常状态为 `3/3`、`mode=triple`，保护状态为 `dual_protection`、`single_protection` 或 `auth_blocked`；回退到 `MAX_WORKERS=2` 后，健康状态应为 `mode=dual`、`maxWorkers=2`，保护时可为 `mode=single_protection`。
-5. `activeWorkers` 和 D1 的 `claimed_count` 不超过当前模式上限。
+4. `MAX_WORKERS=3` 时，目标容量状态为 `mode=triple`，保护状态为 `dual_protection`、`single_protection` 或 `auth_blocked`；回退到 `MAX_WORKERS=2` 后，健康容量状态应为 `mode=dual`、`maxWorkers=2`，保护时可为 `mode=single_protection`。账号健康按管理面板/Management API 或规定的降级检查单独判定。
+5. `activeWorkers` 表示当前在途数，并与 D1 的 `claimed_count` 一样不得超过当前容量上限；仅在队列饱和的三通道 canary 中要求观察到峰值 `3`。
 6. 已成功结果没有被重新生成或覆盖。
