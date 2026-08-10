@@ -47,7 +47,7 @@ bridge\run_bridge.bat
 
 ## 运行模式
 
-登录 `https://app.changyicn.com/`，在“结果”页查看桥接状态。状态中的 `mode` 应为以下之一：
+登录 `https://app.changyicn.com/`，在“结果”页查看桥接状态。`CHANGYI_BRIDGE_MAX_WORKERS=3` 的三通道目标配置中，状态的 `mode` 应为以下之一：
 
 - `triple`：三个通道均可用，目标生产模式，`maxWorkers=3`。
 - `dual_protection`：一个通道不健康，保护性降为两个活动 worker。
@@ -113,7 +113,7 @@ npx.cmd wrangler d1 execute changyicn-sofa-pipeline --remote --command "SELECT i
 1. 暂停新任务，允许当前在途任务结束。
 2. 将 `CHANGYI_BRIDGE_MAX_WORKERS=2`。
 3. 保持 runner 数量恰好为一个：停止唯一 runner，确认计数为 `0`，然后仅启动一次。
-4. 确认新 runner 计数为 `1`、`maxWorkers=2`，且 D1 在途数量不超过 `2`。
+4. 确认新 runner 计数为 `1`、`maxWorkers=2`。两个通道健康时应为 `mode=dual`；保护性降为一个活动 worker 时可为 `mode=single_protection`。D1 在途数量不得超过当前活动 worker 数，且最多为 `2`。
 
 不要通过并行保留旧 runner 与新 runner 完成回退。
 
@@ -122,6 +122,6 @@ npx.cmd wrangler d1 execute changyicn-sofa-pipeline --remote --command "SELECT i
 1. `python -u -m bridge.runner` 进程恰好一个。
 2. 生产配置为 `CHANGYI_BRIDGE_MAX_WORKERS=3`、`CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY=true`；若已回退则明确记录 `MAX_WORKERS=2`。
 3. 三个 CLIProxy Codex 授权有效，运维输出中没有令牌。
-4. 正常状态为 `3/3`、`mode=triple`；降级状态只可能是 `dual_protection`、`single_protection` 或 `auth_blocked`。
+4. `MAX_WORKERS=3` 时，正常状态为 `3/3`、`mode=triple`，保护状态为 `dual_protection`、`single_protection` 或 `auth_blocked`；回退到 `MAX_WORKERS=2` 后，健康状态应为 `mode=dual`、`maxWorkers=2`，保护时可为 `mode=single_protection`。
 5. `activeWorkers` 和 D1 的 `claimed_count` 不超过当前模式上限。
 6. 已成功结果没有被重新生成或覆盖。
