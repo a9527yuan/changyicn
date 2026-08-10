@@ -65,7 +65,7 @@ class BridgeScheduler:
                 thread.start()
             except Exception as exc:
                 self._in_flight.pop(step_id, None)
-                self._record_failure(exc)
+                self._record_failure(exc, quality=False)
                 break
 
     def stop_claiming(self):
@@ -105,9 +105,9 @@ class BridgeScheduler:
             else:
                 self._record_failure(outcome.error)
 
-    def _record_failure(self, error):
+    def _record_failure(self, error, *, quality=True):
         try:
-            self.controller.record_failure(error)
+            self.controller.record_failure(error, quality=quality)
         finally:
             self.on_failure(error)
 

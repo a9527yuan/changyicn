@@ -34,10 +34,10 @@ class FakeController:
         self.record_threads.append(threading.get_ident())
         self.successes.append(True)
 
-    def record_failure(self, error):
+    def record_failure(self, error, *, quality=True):
         self.record_threads.append(threading.get_ident())
         self.failures.append(error)
-        if getattr(error, "status", None) == 429:
+        if quality and getattr(error, "status", None) == 429:
             self.capacity = 1
         elif getattr(error, "status", None) == 401:
             self.capacity = 0
@@ -696,6 +696,69 @@ class BridgeSchedulerTests(unittest.TestCase):
         self.assertEqual(0, scheduler.active_workers)
         self.assertIsInstance(controller.failures[0], StartFailure)
         self.assertIs(reported[0], controller.failures[0])
+
+    def test_thread_start_transient_is_nonquality_and_does_not_degrade(self):
+        class RecordingController(AdaptiveConcurrencyController):
+            def __init__(self):
+                super().__init__(2)
+                self.qualities = []
+
+            def record_failure(self, error, *, quality=True):
+                self.qualities.append(quality)
+                super().record_failure(error, quality=quality)
+
+        class BrokenThread:
+            def start(self):
+                raise TaggedError(429)
+
+        controller = RecordingController()
+        reported = []
+        scheduler = BridgeScheduler(
+            coordinator=FakeCoordinator([step("one")]),
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=lambda client, claimed_step, model: None,
+            thread_factory=lambda **kwargs: BrokenThread(),
+            on_failure=reported.append,
+        )
+
+        scheduler.tick()
+
+        self.assertEqual([False], controller.qualities)
+        self.assertEqual(2, controller.capacity)
+        self.assertEqual("dual", controller.snapshot(0)["mode"])
+        self.assertEqual(1, len(reported))
+
+    def test_thread_start_auth_is_nonquality_but_still_blocks(self):
+        class RecordingController(AdaptiveConcurrencyController):
+            def __init__(self):
+                super().__init__(2)
+                self.qualities = []
+
+            def record_failure(self, error, *, quality=True):
+                self.qualities.append(quality)
+                super().record_failure(error, quality=quality)
+
+        class BrokenThread:
+            def start(self):
+                raise TaggedError(401)
+
+        controller = RecordingController()
+        scheduler = BridgeScheduler(
+            coordinator=FakeCoordinator([step("one")]),
+            worker_factory=lambda: object(),
+            controller=controller,
+            model="model-a",
+            process=lambda client, claimed_step, model: None,
+            thread_factory=lambda **kwargs: BrokenThread(),
+        )
+
+        scheduler.tick()
+
+        self.assertEqual([False], controller.qualities)
+        self.assertEqual(0, controller.capacity)
+        self.assertEqual("auth_blocked", controller.snapshot(0)["mode"])
 
     def test_real_controller_rate_limit_outcome_enters_protection(self):
         controller = AdaptiveConcurrencyController(2)
