@@ -45,7 +45,8 @@ describe("BridgePerformanceStatus", () => {
       task={task()}
     />);
 
-    expect(screen.getByText("高速模式：三通道")).toBeInTheDocument();
+    expect(screen.getByText("高速模式：三通道")).toHaveClass("bridge-mode-triple");
+    expect(screen.getByText("高速模式：三通道")).not.toHaveClass("bridge-mode-dual");
     expect(screen.getByText("通道 3/3")).toHaveAttribute("data-bridge-metric", "capacity");
     expect(screen.getByText("预计剩余 1分")).toBeInTheDocument();
   });
@@ -119,13 +120,14 @@ describe("BridgePerformanceStatus", () => {
   });
 
   it.each([
-    bridge({ mode: "auth_blocked", authBlocked: false }),
-    bridge({ mode: "single", authBlocked: true, degradeReason: "rate_limit" }),
+    bridge({ mode: "auth_blocked", authBlocked: false, degradedUntil: "2026-07-27T02:01:30.000Z" }),
+    bridge({ mode: "single_protection", authBlocked: true, degradeReason: "rate_limit", degradedUntil: "2026-07-27T02:01:30.000Z" }),
   ])("prioritizes the authorization failure state", (status) => {
     render(<BridgePerformanceStatus bridge={status} task={task()} />);
     expect(screen.getByText("授权已失效，请重新授权")).toBeInTheDocument();
     expect(screen.queryByText(/^通道 \d+\/\d+$/)).not.toBeInTheDocument();
     expect(screen.queryByText("限流保护")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-bridge-metric="recovery"]')).not.toBeInTheDocument();
   });
 
   it("omits success rate without terminal work and ETA without an average", () => {
@@ -139,8 +141,9 @@ describe("BridgePerformanceStatus", () => {
     expect(container.firstElementChild?.tagName).toBe("SPAN");
   });
   it("renders offline and unavailable states safely without controls", () => {
-    const { rerender } = render(<BridgePerformanceStatus bridge={bridge({ online: false, mode: "single", activeWorkers: 0 })} task={task()} />);
+    const { rerender } = render(<BridgePerformanceStatus bridge={bridge({ online: false, mode: "single_protection", activeWorkers: 0, degradedUntil: "2026-07-27T02:01:30.000Z" })} task={task()} />);
     expect(screen.getByText("桥接离线")).toBeInTheDocument();
+    expect(document.querySelector('[data-bridge-metric="recovery"]')).not.toBeInTheDocument();
     expect(screen.queryAllByRole("button")).toHaveLength(0);
 
     rerender(<BridgePerformanceStatus bridge={null} task={task()} compact />);

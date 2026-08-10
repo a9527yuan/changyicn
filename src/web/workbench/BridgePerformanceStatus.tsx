@@ -18,7 +18,11 @@ export function BridgePerformanceStatus({ bridge, task, now = Date.now, compact 
   const recoveryAt = bridge?.degradedUntil === null || bridge?.degradedUntil === undefined
     ? null
     : Date.parse(bridge.degradedUntil);
-  const recoverySeconds = recoveryAt !== null && Number.isFinite(recoveryAt)
+  const recoverySeconds = bridge?.online
+    && !bridge.authBlocked
+    && (bridge.mode === "single_protection" || bridge.mode === "dual_protection")
+    && recoveryAt !== null
+    && Number.isFinite(recoveryAt)
     ? Math.max(0, (recoveryAt - now()) / 1000)
     : null;
   const outputs = task.claimedOutputNames.slice(0, 2);
@@ -52,7 +56,7 @@ function modePresentation(bridge: BridgeStatus | null) {
     return { className: "bridge-mode-auth", label: "授权已失效，请重新授权" };
   }
   if (!bridge.online) return { className: "bridge-mode-auth", label: "桥接离线" };
-  if (bridge.mode === "triple") return { className: "bridge-mode-dual", label: "高速模式：三通道" };
+  if (bridge.mode === "triple") return { className: "bridge-mode-triple", label: "高速模式：三通道" };
   if (bridge.mode === "dual") return { className: "bridge-mode-dual", label: "稳定模式：双通道" };
   if (bridge.mode === "dual_protection") {
     return { className: "bridge-mode-protection", label: "保护模式：双通道" };
