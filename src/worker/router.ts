@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { buildScenePlan, safeGroupName } from "../shared/naming";
 import type { CreateBatchJobInput, ImageJobInput, ImageJobOutput, ImageRatio, TaskKind } from "../shared/contracts";
 import { SESSION_COOKIE, clearSessionCookie, createSession, passwordMatches, readSession, revokeSession, sessionCookie } from "./auth-session";
+import { issueCanvasSSOTicket } from "./canvas-sso";
 import { parseBridgeRuntime } from "./bridge-runtime";
 import { bridgeRetryDecision } from "./retry-policy";
 import { deleteOwnedTask } from "./task-deletion";
@@ -10,6 +11,7 @@ export type Env = {
   DB: D1Database;
   ASSETS_KV: KVNamespace;
   OWNER_KEY: string;
+  CANVAS_SSO_SECRET: string;
   BRIDGE_KEY: string;
 };
 
@@ -297,6 +299,20 @@ export function createApp() {
       c.header("Set-Cookie", clearSessionCookie());
     }
     return revokeFailed ? c.json({ error: "session-storage-unavailable" }, 503) : c.json({ ok: true });
+  });
+
+  app.post("/api/canvas/sso-ticket", async (c) => {
+    const cookieHeader = c.req.header("Cookie");
+    if (!hasSessionCookie(cookieHeader)) return c.json({ error: "admin-required" }, 403);
+    const denied = rejectCrossSiteCookieMutation(c); if (denied) return denied;
+    if (hasExplicitLegacyCredentials(c)) return c.json({ error: "admin-required" }, 403);
+    try {
+      const session = await readSession(c.env.DB, cookieHeader, new Date(), c.env.OWNER_KEY);
+      if (!session) return c.json({ error: "admin-required" }, 403);
+      return c.json(await issueCanvasSSOTicket(c.env.CANVAS_SSO_SECRET, new Date()));
+    } catch {
+      return c.json({ error: "canvas-sso-unavailable" }, 503);
+    }
   });
 
   app.get("/api/session", async (c) => {

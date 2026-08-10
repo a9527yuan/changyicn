@@ -1,3 +1,4 @@
+import { verify } from "hono/jwt";
 import { describe, expect, it } from "vitest";
 import { createApp } from "./router";
 
@@ -140,6 +141,7 @@ class AuthSessionDb {
   bridgeStatus: Record<string, unknown> | null = null;
   legacyActor: "staff" | "customer" | null = null;
   failRevoke = false;
+  failRead = false;
 
   prepare(sql: string) {
     const statement = {
@@ -151,6 +153,7 @@ class AuthSessionDb {
       first: async () => {
         if (sql.includes("FROM bridge_status")) return this.bridgeStatus;
         if (sql.includes("FROM auth_sessions")) {
+          if (this.failRead) throw new Error("simulated session read failure");
           const [tokenHash, now] = statement.args.map(String);
           const session = this.sessions.get(tokenHash);
           if (!session || session.revoked_at || session.expires_at <= now) return null;
@@ -238,9 +241,10 @@ class AuthSessionDb {
 
 describe("unified web sessions", () => {
   const configuredSecret = ["fixture", "owner", "secret"].join(":");
+  const canvasSecret = "canvas-sso-secret-that-is-at-least-32-characters";
   const setup = () => {
     const DB = new AuthSessionDb();
-    const sessionEnv = { OWNER_KEY: configuredSecret, BRIDGE_KEY: "bridge", DB } as never;
+    const sessionEnv = { OWNER_KEY: configuredSecret, BRIDGE_KEY: "bridge", CANVAS_SSO_SECRET: canvasSecret, DB } as never;
     return { app: createApp(), DB, env: sessionEnv };
   };
   const login = (context: ReturnType<typeof setup>) => context.app.request("/api/auth/login", {
@@ -345,6 +349,135 @@ describe("unified web sessions", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ kind: "admin", ownerId: "owner" });
+  });
+
+  it("issues an infinite canvas ticket for an administrator session cookie", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    }, context.env);
+
+    expect(response.status).toBe(200);
+    const body = await response.json() as { ticket: string; expiresAt: string };
+    expect(body.expiresAt).toEqual(expect.any(String));
+    await expect(verify(body.ticket, canvasSecret, "HS256")).resolves.toMatchObject({
+      aud: "infinite-canvas",
+      role: "admin",
+    });
+  });
+
+  it.each([
+    ["missing credentials", {}],
+    ["owner bearer credentials", { Authorization: `Bearer ${configuredSecret}` }],
+    ["staff credentials", { "X-Staff-Code": "STAFF1", "X-Device-Id": "staff-browser" }],
+    ["customer credentials", { "X-Access-Code": "CUSTOMER1", "X-Device-Id": "customer-browser" }],
+  ])("rejects %s when issuing an infinite canvas ticket", async (_label, headers) => {
+    const context = setup();
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers,
+    }, context.env);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "admin-required" });
+  });
+
+  it("rejects invalid and expired administrator session cookies for canvas tickets", async () => {
+    const invalidContext = setup();
+    const invalid = await invalidContext.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: `changyi_session=${"i".repeat(43)}` },
+    }, invalidContext.env);
+
+    const expiredContext = setup();
+    const loggedIn = await login(expiredContext);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+    const stored = [...expiredContext.DB.sessions.values()][0];
+    if (stored) stored.expires_at = "2000-01-01T00:00:00.000Z";
+    const expired = await expiredContext.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    }, expiredContext.env);
+
+    expect(invalid.status).toBe(403);
+    expect(await invalid.json()).toEqual({ error: "admin-required" });
+    expect(expired.status).toBe(403);
+    expect(await expired.json()).toEqual({ error: "admin-required" });
+  });
+
+  it.each([
+    { Authorization: `Bearer ${configuredSecret}` },
+    { "X-Staff-Code": "STAFF1", "X-Device-Id": "staff-browser" },
+    { "X-Access-Code": "CUSTOMER1", "X-Device-Id": "customer-browser" },
+  ])("rejects explicit legacy credentials even alongside an administrator cookie", async (legacyHeaders) => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie, ...legacyHeaders },
+    }, context.env);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "admin-required" });
+  });
+
+  it.each([
+    { Origin: "https://attacker.invalid" },
+    { "Sec-Fetch-Site": "cross-site" },
+  ])("rejects cross-site administrator cookie requests for canvas tickets", async (crossSiteHeaders) => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie, ...crossSiteHeaders },
+    }, context.env);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "cross-site-request" });
+  });
+
+  it.each([
+    ["missing secret", undefined],
+    ["short secret", "short-secret"],
+  ])("returns canvas SSO unavailable for a %s without exposing it", async (_label, invalidSecret) => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+    (context.env as { CANVAS_SSO_SECRET?: string }).CANVAS_SSO_SECRET = invalidSecret;
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    }, context.env);
+    const text = await response.text();
+
+    expect(response.status).toBe(503);
+    expect(JSON.parse(text)).toEqual({ error: "canvas-sso-unavailable" });
+    if (invalidSecret) expect(text).not.toContain(invalidSecret);
+  });
+
+  it("returns canvas SSO unavailable when session storage fails", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+    context.DB.failRead = true;
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    }, context.env);
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "canvas-sso-unavailable" });
   });
 
   it("allows cookie sessions to read bridge status and image models", async () => {
