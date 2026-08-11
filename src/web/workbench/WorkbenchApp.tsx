@@ -3,15 +3,13 @@ import { WorkbenchApi } from "../lib/workbench-api";
 import { AuthProvider, useAuth } from "./AuthProvider";
 import { TaskCenter } from "./TaskCenter";
 import { UploadWorkspace } from "./UploadWorkspace";
-import type { NavPage, UploadMode } from "./types";
+import type { NavPage } from "./types";
 
 export type WorkbenchRoute = {
   page: NavPage;
-  uploadMode?: UploadMode;
   taskId?: string;
 };
 
-const UPLOAD_MODES = new Set<UploadMode>(["batch", "reference", "prompt"]);
 
 function decoded(value: string | undefined): string | undefined {
   if (!value) return undefined;
@@ -29,15 +27,8 @@ export function routeFromHash(hash = window.location.hash): WorkbenchRoute {
   if (section === "results" || section === "tasks") {
     return { page: "results", ...(decoded(rawValue) ? { taskId: decoded(rawValue) } : {}) };
   }
-  if (section === "upload") {
-    const mode = rawValue as UploadMode;
-    return { page: "upload", ...(UPLOAD_MODES.has(mode) ? { uploadMode: mode } : {}) };
-  }
-  if (section === "create") {
-    const legacyMode = rawValue === "generate" ? "prompt" : rawValue;
-    const mode = legacyMode as UploadMode;
-    return { page: "upload", ...(UPLOAD_MODES.has(mode) ? { uploadMode: mode } : {}) };
-  }
+  if (section === "upload") return { page: "upload" };
+  if (section === "create") return { page: "upload" };
   return { page: "upload" };
 }
 
@@ -45,9 +36,7 @@ function routeHash(route: WorkbenchRoute): string {
   if (route.page === "results") {
     return route.taskId ? `#/results/${encodeURIComponent(route.taskId)}` : "#/results";
   }
-  return route.uploadMode && route.uploadMode !== "batch"
-    ? `#/upload/${route.uploadMode}`
-    : "#/upload";
+  return "#/upload";
 }
 
 export function WorkbenchApp() {
@@ -88,7 +77,7 @@ function WorkbenchShell({ api }: { api: WorkbenchApi }) {
     <section className="workbench-frame">
       <main className="workbench-main" tabIndex={-1}>
         {route.page === "upload"
-          ? <UploadWorkspace api={api} initialMode={route.uploadMode} onOpenTask={openTask} />
+          ? <UploadWorkspace api={api} onOpenTask={openTask} />
           : <TaskCenter api={api} initialTaskId={route.taskId} onSelectTask={openTask} onViewResults={openTask} />}
       </main>
     </section>

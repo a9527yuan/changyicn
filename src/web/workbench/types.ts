@@ -6,7 +6,7 @@ export type Session = {
 };
 
 export type NavPage = "upload" | "results";
-export type UploadMode = "batch" | "reference" | "prompt";
+export type UploadMode = "batch";
 export type CreateMode = "batch" | "generate" | "prompt" | "reference";
 export type TaskType = "sofa_pipeline" | "image_generation" | "image_reference_edit";
 export type TaskStatus = "draft" | "queued" | "running" | "paused" | "stopped" | "completed" | "failed";
