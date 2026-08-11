@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { WorkbenchApi } from "../lib/workbench-api";
 import { AuthProvider, useAuth } from "./AuthProvider";
+import { InfiniteCanvasPage } from "./InfiniteCanvasPage";
 import { TaskCenter } from "./TaskCenter";
 import { UploadWorkspace } from "./UploadWorkspace";
 import type { NavPage, UploadMode } from "./types";
@@ -33,6 +34,7 @@ export function routeFromHash(hash = window.location.hash): WorkbenchRoute {
     const mode = rawValue as UploadMode;
     return { page: "upload", ...(UPLOAD_MODES.has(mode) ? { uploadMode: mode } : {}) };
   }
+  if (section === "infinite-canvas") return { page: "infinite-canvas" };
   if (section === "create") {
     const legacyMode = rawValue === "generate" ? "prompt" : rawValue;
     const mode = legacyMode as UploadMode;
@@ -45,6 +47,7 @@ function routeHash(route: WorkbenchRoute): string {
   if (route.page === "results") {
     return route.taskId ? `#/results/${encodeURIComponent(route.taskId)}` : "#/results";
   }
+  if (route.page === "infinite-canvas") return "#/infinite-canvas";
   return route.uploadMode && route.uploadMode !== "batch"
     ? `#/upload/${route.uploadMode}`
     : "#/upload";
@@ -76,12 +79,14 @@ function WorkbenchShell({ api }: { api: WorkbenchApi }) {
   }, []);
 
   const openTask = (taskId: string) => commitRoute({ page: "results", taskId });
+  const canvasUrl = import.meta.env.VITE_INFINITE_CANVAS_URL || "https://canvas.changyicn.com/";
 
-  return <div className="workbench-shell two-page-shell">
+  return <div className={`workbench-shell two-page-shell${route.page === "infinite-canvas" ? " canvas-route" : ""}`}>
     <header className="v2-appbar compact-appbar">
       <nav className="primary-nav two-tab-nav" aria-label="主导航">
         <button type="button" aria-current={route.page === "upload" ? "page" : undefined} onClick={() => commitRoute({ page: "upload" })}>上传</button>
         <button type="button" aria-current={route.page === "results" ? "page" : undefined} onClick={() => commitRoute({ page: "results" })}>结果</button>
+        <button type="button" aria-current={route.page === "infinite-canvas" ? "page" : undefined} onClick={() => commitRoute({ page: "infinite-canvas" })}>无限画布</button>
       </nav>
       <button className="quiet-action" type="button" onClick={() => void logout()}>退出登录</button>
     </header>
@@ -89,7 +94,9 @@ function WorkbenchShell({ api }: { api: WorkbenchApi }) {
       <main className="workbench-main" tabIndex={-1}>
         {route.page === "upload"
           ? <UploadWorkspace api={api} initialMode={route.uploadMode} onOpenTask={openTask} />
-          : <TaskCenter api={api} initialTaskId={route.taskId} onSelectTask={openTask} onViewResults={openTask} />}
+          : route.page === "results"
+            ? <TaskCenter api={api} initialTaskId={route.taskId} onSelectTask={openTask} onViewResults={openTask} />
+            : <InfiniteCanvasPage src={canvasUrl} api={api} />}
       </main>
     </section>
   </div>;

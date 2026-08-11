@@ -5,7 +5,12 @@ export type Session = {
   permissions: readonly Permission[];
 };
 
-export type NavPage = "upload" | "results";
+export type CanvasSSOTicket = {
+  ticket: string;
+  expiresAt: string;
+};
+
+export type NavPage = "upload" | "results" | "infinite-canvas";
 export type UploadMode = "batch" | "reference" | "prompt";
 export type CreateMode = "batch" | "generate" | "prompt" | "reference";
 export type TaskType = "sofa_pipeline" | "image_generation" | "image_reference_edit";

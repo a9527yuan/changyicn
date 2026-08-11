@@ -1,4 +1,4 @@
-import type { CreateBatchJobInput, CreatedBatchJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, ResultFilter, ResultSummaryGroup, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
+import type { CanvasSSOTicket, CreateBatchJobInput, CreatedBatchJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, ResultFilter, ResultSummaryGroup, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
 import { parseBridgeStatus, type BridgeStatus } from "../workbench/service-status";
 
 export class WorkbenchApiError extends Error {
@@ -37,6 +37,10 @@ export class WorkbenchApi {
 
   async logout(): Promise<void> {
     await this.request("/auth/logout", { method: "POST" });
+  }
+
+  canvasSSOTicket(): Promise<CanvasSSOTicket> {
+    return this.postJson<CanvasSSOTicket>("/canvas/sso-ticket");
   }
 
   async listTasks(filters: TaskListFilters = {}, signal?: AbortSignal): Promise<TaskSummary[]> {
