@@ -176,6 +176,46 @@ describe("InfiniteCanvasPage", () => {
     );
   });
 
+  it("keeps the canvas signed out when the iframe is reloaded after logout", async () => {
+    vi.useFakeTimers();
+    const { api, canvasSSOTicket } = createApi();
+    render(<InfiniteCanvasPage src="https://canvas.changyicn.com/" api={api} />);
+    const frame = document.querySelector("iframe") as HTMLIFrameElement;
+    const postMessage = vi.spyOn(frame.contentWindow!, "postMessage");
+
+    act(() => dispatchCanvasMessage(frame, "canvas:sso-ready"));
+    await flushAsyncWork();
+    expect(canvasSSOTicket).toHaveBeenCalledTimes(1);
+
+    act(() => window.dispatchEvent(new Event(InfiniteCanvasModule.CANVAS_LOGOUT_EVENT)));
+    expect(postMessage).toHaveBeenLastCalledWith(
+      { type: "canvas:sso-logout" },
+      "https://canvas.changyicn.com",
+    );
+
+    act(() => vi.advanceTimersByTime(15_000));
+    fireEvent.click(screen.getByRole("button", { name: "\u91cd\u65b0\u52a0\u8f7d" }));
+    const reloadedFrame = document.querySelector("iframe") as HTMLIFrameElement;
+    expect(reloadedFrame).not.toBe(frame);
+    const reloadedPostMessage = vi.spyOn(reloadedFrame.contentWindow!, "postMessage");
+
+    act(() => {
+      dispatchCanvasMessage(reloadedFrame, "canvas:sso-ready");
+      dispatchCanvasMessage(reloadedFrame, "canvas:sso-required");
+    });
+    await flushAsyncWork();
+    act(() => vi.advanceTimersByTime(10 * 60_000));
+    await flushAsyncWork();
+
+    expect(canvasSSOTicket).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(postMessage).toHaveBeenLastCalledWith(
+      { type: "canvas:sso-logout" },
+      "https://canvas.changyicn.com",
+    );
+    expect(reloadedPostMessage).not.toHaveBeenCalled();
+  });
+
   it("deduplicates concurrent ready requests and maintains one ten-minute refresh interval", async () => {
     vi.useFakeTimers();
     const { api, canvasSSOTicket } = createApi();

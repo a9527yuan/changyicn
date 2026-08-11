@@ -9,6 +9,7 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
   const [authFailed, setAuthFailed] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const authDisabledRef = useRef(false);
   const canvasOrigin = new URL(src).origin;
 
   useEffect(() => {
@@ -20,7 +21,6 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
 
   useEffect(() => {
     let disposed = false;
-    let authDisabled = false;
     let generation = 0;
     let inFlight: Promise<void> | null = null;
     let refreshTimer: number | undefined;
@@ -32,19 +32,19 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
     };
 
     const requestTicket = (): Promise<void> => {
-      if (disposed || authDisabled) return Promise.resolve();
+      if (disposed || authDisabledRef.current) return Promise.resolve();
       if (inFlight) return inFlight;
 
       const requestGeneration = generation;
       let request: Promise<void>;
       request = api.canvasSSOTicket()
         .then(({ ticket }) => {
-          if (disposed || authDisabled || generation !== requestGeneration) return;
+          if (disposed || authDisabledRef.current || generation !== requestGeneration) return;
           const target = iframeRef.current?.contentWindow;
           if (!target) return;
           target.postMessage({ type: "canvas:sso-ticket", ticket }, canvasOrigin);
           setAuthFailed(false);
-          if (!authDisabled && refreshTimer === undefined) {
+          if (!authDisabledRef.current && refreshTimer === undefined) {
             refreshTimer = window.setInterval(() => void requestTicket(), 10 * 60_000);
           }
         })
@@ -67,7 +67,7 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
     };
 
     const handleLogout = () => {
-      authDisabled = true;
+      authDisabledRef.current = true;
       generation += 1;
       clearRefreshTimer();
       iframeRef.current?.contentWindow?.postMessage({ type: "canvas:sso-logout" }, canvasOrigin);
@@ -77,7 +77,6 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
     window.addEventListener(CANVAS_LOGOUT_EVENT, handleLogout);
     return () => {
       disposed = true;
-      authDisabled = true;
       generation += 1;
       clearRefreshTimer();
       window.removeEventListener("message", handleMessage);
