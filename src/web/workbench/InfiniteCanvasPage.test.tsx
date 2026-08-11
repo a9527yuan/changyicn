@@ -141,6 +141,41 @@ describe("InfiniteCanvasPage", () => {
     expect(canvasSSOTicket).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the canvas signed out when it requests auth again after logout", async () => {
+    vi.useFakeTimers();
+    const { api, canvasSSOTicket } = createApi();
+    render(<InfiniteCanvasPage src="https://canvas.changyicn.com/" api={api} />);
+    const frame = document.querySelector("iframe") as HTMLIFrameElement;
+    const postMessage = vi.spyOn(frame.contentWindow!, "postMessage");
+
+    act(() => dispatchCanvasMessage(frame, "canvas:sso-ready"));
+    await flushAsyncWork();
+    expect(canvasSSOTicket).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledTimes(1);
+
+    act(() => window.dispatchEvent(new Event(InfiniteCanvasModule.CANVAS_LOGOUT_EVENT)));
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(postMessage).toHaveBeenLastCalledWith(
+      { type: "canvas:sso-logout" },
+      "https://canvas.changyicn.com",
+    );
+
+    act(() => {
+      dispatchCanvasMessage(frame, "canvas:sso-ready");
+      dispatchCanvasMessage(frame, "canvas:sso-required");
+    });
+    await flushAsyncWork();
+    act(() => vi.advanceTimersByTime(10 * 60_000));
+    await flushAsyncWork();
+
+    expect(canvasSSOTicket).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(postMessage).toHaveBeenLastCalledWith(
+      { type: "canvas:sso-logout" },
+      "https://canvas.changyicn.com",
+    );
+  });
+
   it("deduplicates concurrent ready requests and maintains one ten-minute refresh interval", async () => {
     vi.useFakeTimers();
     const { api, canvasSSOTicket } = createApi();
