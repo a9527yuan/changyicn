@@ -2549,6 +2549,7 @@ button:disabled {
   font-weight: 700;
 }
 .bridge-mode-dual { color: #12695e; background: rgba(23, 169, 142, .13); }
+.bridge-mode-triple { color: #0d5f55; background: rgba(23, 169, 142, .2); }
 .bridge-mode-protection { color: #8a5b0a; background: rgba(220, 154, 36, .14); }
 .bridge-mode-auth { color: #a53b32; background: rgba(199, 70, 59, .12); }
 .bridge-current-output {

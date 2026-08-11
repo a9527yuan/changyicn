@@ -39,10 +39,42 @@ const task = (overrides: Partial<TaskSummary> = {}): TaskSummary => ({
 afterEach(cleanup);
 
 describe("BridgePerformanceStatus", () => {
+  it("shows heartbeat-reported triple capacity and uses all three active workers for ETA", () => {
+    render(<BridgePerformanceStatus
+      bridge={bridge({ mode: "triple", maxWorkers: 3, activeWorkers: 3 })}
+      task={task()}
+    />);
+
+    expect(screen.getByText("高速模式：三通道")).toHaveClass("bridge-mode-triple");
+    expect(screen.getByText("高速模式：三通道")).not.toHaveClass("bridge-mode-dual");
+    expect(screen.getByText("通道 3/3")).toHaveAttribute("data-bridge-metric", "capacity");
+    expect(screen.getByText("预计剩余 1分")).toBeInTheDocument();
+  });
+
+  it("shows dual-channel protection details and uses heartbeat-reported active capacity", () => {
+    const now = Date.parse("2026-07-27T02:00:00.000Z");
+    render(<BridgePerformanceStatus
+      bridge={bridge({
+        mode: "dual_protection",
+        maxWorkers: 3,
+        activeWorkers: 2,
+        degradedUntil: "2026-07-27T02:01:30.000Z",
+        degradeReason: "rate_limit",
+      })}
+      task={task()}
+      now={() => now}
+    />);
+
+    expect(screen.getByText("保护模式：双通道")).toBeInTheDocument();
+    expect(screen.getByText("通道 2/3")).toHaveAttribute("data-bridge-metric", "capacity");
+    expect(screen.getByText("预计剩余 1分30秒")).toBeInTheDocument();
+    expect(screen.getByText("限流保护")).toHaveAttribute("data-bridge-metric", "protection-reason");
+    expect(screen.getByText("预计 1分30秒后恢复三通道")).toHaveAttribute("data-bridge-metric", "recovery");
+  });
   it("shows dual-channel throughput, success rate, ETA, and only two current outputs", () => {
     render(<BridgePerformanceStatus bridge={bridge()} task={task()} />);
 
-    expect(screen.getByText("稳定加速：双通道")).toBeInTheDocument();
+    expect(screen.getByText("稳定模式：双通道")).toBeInTheDocument();
     expect(screen.getByText("成功率 67%")).toBeInTheDocument();
     expect(screen.getByText("预计剩余 1分30秒")).toBeInTheDocument();
     expect(screen.getByText(/正面\.png/)).toBeInTheDocument();
@@ -54,6 +86,7 @@ describe("BridgePerformanceStatus", () => {
     const now = Date.parse("2026-07-27T02:00:00.000Z");
     const status = bridge({
       mode: "single_protection",
+      maxWorkers: 3,
       activeWorkers: 1,
       degradedUntil: "2026-07-27T02:01:30.000Z",
       degradeReason: "rate_limit",
@@ -87,12 +120,14 @@ describe("BridgePerformanceStatus", () => {
   });
 
   it.each([
-    bridge({ mode: "auth_blocked", authBlocked: false }),
-    bridge({ mode: "single", authBlocked: true, degradeReason: "rate_limit" }),
+    bridge({ mode: "auth_blocked", authBlocked: false, degradedUntil: "2026-07-27T02:01:30.000Z" }),
+    bridge({ mode: "single_protection", authBlocked: true, degradeReason: "rate_limit", degradedUntil: "2026-07-27T02:01:30.000Z" }),
   ])("prioritizes the authorization failure state", (status) => {
     render(<BridgePerformanceStatus bridge={status} task={task()} />);
     expect(screen.getByText("授权已失效，请重新授权")).toBeInTheDocument();
+    expect(screen.queryByText(/^通道 \d+\/\d+$/)).not.toBeInTheDocument();
     expect(screen.queryByText("限流保护")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-bridge-metric="recovery"]')).not.toBeInTheDocument();
   });
 
   it("omits success rate without terminal work and ETA without an average", () => {
@@ -106,8 +141,9 @@ describe("BridgePerformanceStatus", () => {
     expect(container.firstElementChild?.tagName).toBe("SPAN");
   });
   it("renders offline and unavailable states safely without controls", () => {
-    const { rerender } = render(<BridgePerformanceStatus bridge={bridge({ online: false, mode: "single", activeWorkers: 0 })} task={task()} />);
+    const { rerender } = render(<BridgePerformanceStatus bridge={bridge({ online: false, mode: "single_protection", activeWorkers: 0, degradedUntil: "2026-07-27T02:01:30.000Z" })} task={task()} />);
     expect(screen.getByText("桥接离线")).toBeInTheDocument();
+    expect(document.querySelector('[data-bridge-metric="recovery"]')).not.toBeInTheDocument();
     expect(screen.queryAllByRole("button")).toHaveLength(0);
 
     rerender(<BridgePerformanceStatus bridge={null} task={task()} compact />);

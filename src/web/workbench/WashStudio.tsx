@@ -4,6 +4,7 @@ import type { CreateBatchJobInput, CreatedBatchJob, DuplicateBatchScene } from "
 import { DRAFT_SCHEMA_VERSION, createDraftStore, sha256Blob, type DraftImageAsset, type DraftStore, type WashDraft } from "./draft-store";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
+export const BATCH_UPLOAD_CONCURRENCY = 3;
 const OUTPUT_LABELS = ["替换基础", "正面", "侧面", "近景", "远景"] as const;
 const SUPPORTED_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
 
@@ -554,10 +555,10 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       await uploadAsset("product", draftRef.current.product!, jobId, execution);
       if (!isCurrentExecution(execution)) return;
       setCurrentStatus("正在上传结构参考图…");
-      await runWithLimit(draftRef.current.supports.filter((asset) => asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("supports", asset, jobId!, execution));
+      await runWithLimit(draftRef.current.supports.filter((asset) => asset.uploadStatus !== "uploaded"), BATCH_UPLOAD_CONCURRENCY, (asset) => uploadAsset("supports", asset, jobId!, execution));
       if (!isCurrentExecution(execution)) return;
       setCurrentStatus("正在上传场景图…");
-      await runWithLimit(draftRef.current.scenes.filter((asset) => asset.selected !== false && !!asset.remoteId && asset.uploadStatus !== "uploaded"), 2, (asset) => uploadAsset("scenes", asset, jobId!, execution));
+      await runWithLimit(draftRef.current.scenes.filter((asset) => asset.selected !== false && !!asset.remoteId && asset.uploadStatus !== "uploaded"), BATCH_UPLOAD_CONCURRENCY, (asset) => uploadAsset("scenes", asset, jobId!, execution));
       if (!isCurrentExecution(execution)) return;
       setCurrentStatus("正在确认任务…");
       await api.confirmBatchJob(jobId, execution.controller.signal);

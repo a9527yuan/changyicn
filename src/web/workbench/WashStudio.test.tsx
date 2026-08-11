@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DraftStore, WashDraft } from "./draft-store";
 import type { CreateBatchJobInput } from "./types";
-import { WashStudio, runWithLimit } from "./WashStudio";
+import { BATCH_UPLOAD_CONCURRENCY, WashStudio, runWithLimit } from "./WashStudio";
 
 const file = (name: string, bytes = name, type = name.endsWith(".webp") ? "image/webp" : name.endsWith(".png") ? "image/png" : "image/jpeg") =>
   new File([bytes], name, { type });
@@ -181,21 +181,25 @@ describe("WashStudio", () => {
     expect(api.createBatchJob).not.toHaveBeenCalled();
   });
 
-  it("submits the strict payload only after confirmation and caps support and scene uploads at two", async () => {
+  it("uploads support and scene batches with exactly three workers while keeping the product first", async () => {
     const api = apiMock();
     const onOpenTask = vi.fn();
     let active = 0;
-    let peak = 0;
-    const upload = async () => {
+    let maxActiveUploads = 0;
+    const supportUploads = Array.from({ length: 4 }, () => deferred<void>());
+    const sceneUploads = Array.from({ length: 4 }, () => deferred<void>());
+    const upload = (gates: Array<ReturnType<typeof deferred<void>>>) => vi.fn(async (_jobId: string, id: string) => {
+      const index = Number(id.split("-").at(-1));
       active += 1;
-      peak = Math.max(peak, active);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      active -= 1;
-    };
-    const supportUpload = vi.fn(upload);
-    const sceneUpload = vi.fn(upload);
-    api.uploadBatchSupport = supportUpload;
-    api.uploadBatchScene = sceneUpload;
+      maxActiveUploads = Math.max(maxActiveUploads, active);
+      try {
+        await gates[index].promise;
+      } finally {
+        active -= 1;
+      }
+    });
+    api.uploadBatchSupport = upload(supportUploads);
+    api.uploadBatchScene = upload(sceneUploads);
     api.createBatchJob.mockResolvedValue({
       id: "job-1", status: "draft", sceneCount: 4,
       scenes: ["1.jpg", "2.jpg", "3.jpg", "4.jpg"].map((sourceName, index) => ({ id: `scene-${index}`, position: index, sourceName })),
@@ -213,6 +217,20 @@ describe("WashStudio", () => {
     expect(api.createBatchJob).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
 
+    await waitFor(() => expect(api.uploadBatchSupport).toHaveBeenCalledTimes(3));
+    expect(api.uploadBatchMain).toHaveBeenCalledTimes(1);
+    expect(api.uploadBatchSupport).toHaveBeenCalledTimes(3);
+    expect(api.uploadBatchScene).not.toHaveBeenCalled();
+    supportUploads[0].resolve(undefined);
+    await waitFor(() => expect(api.uploadBatchSupport).toHaveBeenCalledTimes(4));
+    supportUploads.slice(1).forEach((pending) => pending.resolve(undefined));
+
+    await waitFor(() => expect(api.uploadBatchScene).toHaveBeenCalledTimes(3));
+    expect(api.uploadBatchScene).toHaveBeenCalledTimes(3);
+    sceneUploads[0].resolve(undefined);
+    await waitFor(() => expect(api.uploadBatchScene).toHaveBeenCalledTimes(4));
+    sceneUploads.slice(1).forEach((pending) => pending.resolve(undefined));
+
     await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledWith("job-1", expect.any(AbortSignal)));
     expect(api.createBatchJob).toHaveBeenCalledTimes(1);
     expect(api.createBatchJob).toHaveBeenCalledWith({
@@ -229,11 +247,47 @@ describe("WashStudio", () => {
     expect(api.uploadBatchMain).toHaveBeenCalledTimes(1);
     expect(api.uploadBatchSupport).toHaveBeenCalledTimes(4);
     expect(api.uploadBatchScene).toHaveBeenCalledTimes(4);
-    expect(peak).toBe(2);
+    expect(BATCH_UPLOAD_CONCURRENCY).toBe(3);
+    expect(maxActiveUploads).toBe(BATCH_UPLOAD_CONCURRENCY);
     expect(onOpenTask).toHaveBeenCalledWith("job-1");
     expect(store.clear, "clears the completed local draft so the next batch is not locked").toHaveBeenCalledTimes(1);
   });
 
+  it("marks only the failed scene and retries that asset from the locked draft", async () => {
+    const api = apiMock();
+    api.createBatchJob.mockResolvedValue({
+      id: "job-retry", status: "draft", sceneCount: 4,
+      scenes: ["1.jpg", "2.jpg", "3.jpg", "4.jpg"].map((sourceName, position) => ({ id: `scene-${position}`, position, sourceName })),
+      references: [],
+    });
+    api.uploadBatchScene.mockImplementation(async (_jobId, sceneId) => {
+      if (sceneId === "scene-1" && api.uploadBatchScene.mock.calls.filter(([, id]) => id === sceneId).length === 1) {
+        throw new Error("temporary scene failure");
+      }
+    });
+    const store = memoryStore();
+    render(<WashStudio api={api} draftStore={store} inspectImage={inspectImage} />);
+    await choose("选择主产品图片", [file("sofa.png", "product")]);
+    await choose("选择场景图片", [file("1.jpg"), file("2.jpg"), file("3.jpg"), file("4.jpg")]);
+    fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+
+    expect(await screen.findByText("temporary scene failure")).toBeInTheDocument();
+    await waitFor(() => expect(api.uploadBatchScene).toHaveBeenCalledTimes(4));
+    const savedDrafts = store.save.mock.calls.map(([saved]) => saved as WashDraft);
+    const locked = savedDrafts.filter((saved) => saved.scenes.some((asset) => asset.uploadStatus === "failed")).at(-1);
+    expect(locked?.scenes.map((asset) => [asset.name, asset.uploadStatus])).toEqual([
+      ["1.jpg", "uploaded"], ["2.jpg", "failed"], ["3.jpg", "uploaded"], ["4.jpg", "uploaded"],
+    ]);
+    expect(api.confirmBatchJob).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "继续上传缺失文件" }));
+    await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledWith("job-retry", expect.any(AbortSignal)));
+    expect(api.createBatchJob).toHaveBeenCalledTimes(1);
+    expect(api.uploadBatchScene.mock.calls.map(([, sceneId]) => sceneId)).toEqual([
+      "scene-0", "scene-1", "scene-2", "scene-3", "scene-1",
+    ]);
+  });
   it("uploads only new scenes returned by hash and reports mixed duplicate counts", async () => {
     const api = apiMock();
     let expectedUploads: Array<[string, string]> = [];

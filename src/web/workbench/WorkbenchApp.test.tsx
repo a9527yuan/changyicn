@@ -57,8 +57,8 @@ describe("WorkbenchApp two-page shell", () => {
 
   it("maps old and new hashes into the two-page route", () => {
     expect(routeFromHash("#/home")).toEqual({ page: "upload" });
-    expect(routeFromHash("#/create/reference")).toEqual({ page: "upload", uploadMode: "reference" });
-    expect(routeFromHash("#/create/generate")).toEqual({ page: "upload", uploadMode: "prompt" });
+    expect(routeFromHash("#/create/reference")).toEqual({ page: "upload" });
+    expect(routeFromHash("#/create/generate")).toEqual({ page: "upload" });
     expect(routeFromHash("#/tasks/job-1")).toEqual({ page: "results", taskId: "job-1" });
     expect(routeFromHash("#/results/job%2F1")).toEqual({ page: "results", taskId: "job/1" });
     expect(routeFromHash("#/unknown")).toEqual({ page: "upload" });

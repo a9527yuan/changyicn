@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkbenchApp } from "./WorkbenchApp";
 
@@ -53,13 +53,13 @@ describe("WorkbenchApp legacy links in the two-page workflow", () => {
     expect(window.location.hash).toBe("#/results/job-1");
   });
 
-  it("maps an old creation URL to the matching Upload mode", async () => {
+  it("maps an old creation URL to the batch Upload root", async () => {
     window.history.replaceState({}, "", "/#/create/reference");
     render(<WorkbenchApp />);
 
-    const modes = await screen.findByRole("navigation", { name: "上传模式" });
-    expect(within(modes).getByRole("button", { name: "单张改图" })).toHaveAttribute("aria-pressed", "true");
-    await waitFor(() => expect(window.location.hash).toBe("#/upload/reference"));
+    expect(await screen.findByTestId("upload-pane-batch")).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "上传模式" })).not.toBeInTheDocument();
+    await waitFor(() => expect(window.location.hash).toBe("#/upload"));
   });
 
   it("treats malformed legacy task ids as Results without a selection", async () => {

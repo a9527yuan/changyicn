@@ -169,8 +169,8 @@ class FakeRuntimeController:
         self.auth_blocked = False
         self.capacity = 2
 
-    def record_failure(self, error):
-        self.failures.append(error)
+    def record_failure(self, error, *, quality=True):
+        self.failures.append((error, quality))
 
 
 class RuntimeClient:
@@ -241,23 +241,23 @@ class FakeTracker:
 class EnvironmentTests(unittest.TestCase):
     def test_bridge_runtime_environment_defaults(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(2, bounded_int_env("CHANGYI_BRIDGE_MAX_WORKERS", 2, 1, 2))
+            self.assertEqual(3, bounded_int_env("CHANGYI_BRIDGE_MAX_WORKERS", 3, 1, 3))
             self.assertEqual(
                 1800,
                 bounded_int_env(
                     "CHANGYI_BRIDGE_REQUEST_TIMEOUT_SECONDS", 1800, 60, 1800
                 ),
             )
-            self.assertFalse(
-                strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", False)
+            self.assertTrue(
+                strict_bool_env("CHANGYI_BRIDGE_ADAPTIVE_CONCURRENCY", True)
             )
 
     def test_bridge_runtime_environment_accepts_bounds_and_clear_booleans(self):
-        for value, expected in (("1", 1), ("2", 2)):
+        for value, expected in (("1", 1), ("2", 2), ("3", 3)):
             with self.subTest(max_workers=value), patch.dict(
                 os.environ, {"MAX": value}, clear=True
             ):
-                self.assertEqual(expected, bounded_int_env("MAX", 2, 1, 2))
+                self.assertEqual(expected, bounded_int_env("MAX", 3, 1, 3))
         for value, expected in (("60", 60), ("1800", 1800)):
             with self.subTest(timeout=value), patch.dict(
                 os.environ, {"TIMEOUT": value}, clear=True
@@ -284,9 +284,9 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_bridge_runtime_environment_rejects_invalid_values(self):
         cases = (
-            ("MAX", "0", lambda: bounded_int_env("MAX", 2, 1, 2)),
-            ("MAX", "3", lambda: bounded_int_env("MAX", 2, 1, 2)),
-            ("MAX", "1.5", lambda: bounded_int_env("MAX", 2, 1, 2)),
+            ("MAX", "0", lambda: bounded_int_env("MAX", 3, 1, 3)),
+            ("MAX", "4", lambda: bounded_int_env("MAX", 3, 1, 3)),
+            ("MAX", "1.5", lambda: bounded_int_env("MAX", 3, 1, 3)),
             ("TIMEOUT", "59", lambda: bounded_int_env("TIMEOUT", 1800, 60, 1800)),
             (
                 "TIMEOUT",
@@ -334,6 +334,8 @@ class RunTests(unittest.TestCase):
 
         def scheduler_factory(**kwargs):
             scheduler = FailureScheduler(kwargs["process"])
+            scheduler.is_quality_failure = kwargs["is_quality_failure"]
+            scheduler.is_quality_success = kwargs["is_quality_success"]
             schedulers.append(scheduler)
             return scheduler
 
@@ -414,7 +416,7 @@ class RunTests(unittest.TestCase):
             scheduler_factory=scheduler_factory,
             route_manager=route,
             throughput_tracker=tracker,
-            process=lambda worker, step, model: None,
+            process=lambda worker, step, model: True,
             model="gpt-image-2",
             monotonic=lambda: next(times),
             sleep=lambda seconds: None,
@@ -467,10 +469,8 @@ class RunTests(unittest.TestCase):
             scheduler_factory=scheduler_factory,
             route_manager=route,
             throughput_tracker=tracker,
-            process=lambda worker, step, model: worker.generate(
-                "prompt",
-                model,
-                "square",
+            process=lambda worker, step, model: (
+                worker.generate("prompt", model, "square") and True
             ),
             model="gpt-image-2",
             monotonic=lambda: 0.0,
@@ -523,6 +523,9 @@ class RunTests(unittest.TestCase):
                 self.assertIs(scheduler.caught, original)
                 self.assertEqual([original], route.failure_objects)
                 self.assertIs(worker._last_image_api_error, original)
+                self.assertTrue(
+                    scheduler.is_quality_failure(worker, original)
+                )
 
     def test_non_image_failures_never_reach_route_manager(self):
         for operation in (
@@ -565,6 +568,9 @@ class RunTests(unittest.TestCase):
                 self.assertIs(scheduler.caught, original)
                 self.assertEqual([], route.failure_objects)
                 self.assertIsNone(worker._last_image_api_error)
+                self.assertFalse(
+                    scheduler.is_quality_failure(worker, original)
+                )
 
     def test_blocked_route_stops_new_claims_before_scheduler_tick(self):
         route = FakeRouteManager()
@@ -909,6 +915,38 @@ class RunTests(unittest.TestCase):
         self.assertEqual([0, 0, 1], controller.snapshots)
         self.assertEqual(1, client.heartbeats[1][1]["activeWorkers"])
 
+    def test_infrastructure_failures_are_not_quality_failures(self):
+        class FailingHeartbeatClient(RuntimeClient):
+            def heartbeat(self, models, runtime=None):
+                raise RuntimeError("heartbeat offline")
+
+        class FailingTickScheduler(FakeScheduler):
+            def tick(self):
+                self.ticks += 1
+                if self.ticks == 1:
+                    raise RuntimeError("coordinator offline")
+                raise KeyboardInterrupt
+
+        controller = FakeRuntimeController()
+        run(
+            client=FailingHeartbeatClient((RuntimeError("models offline"),)),
+            worker_factory=lambda: object(),
+            controller=controller,
+            scheduler_factory=lambda **kwargs: FailingTickScheduler(),
+            model="image-model",
+            sleep=lambda seconds: None,
+            monotonic=lambda: 0.0,
+        )
+
+        self.assertEqual(
+            [
+                ("models offline", False),
+                ("heartbeat offline", False),
+                ("coordinator offline", False),
+            ],
+            [(str(error), quality) for error, quality in controller.failures],
+        )
+
     def test_non_auth_model_failure_does_not_authorize_clearing_auth_block(self):
         clock = FakeClock()
         scheduler = FakeScheduler(active_sequence=(0,), interrupt_after=5)
@@ -974,7 +1012,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(1, scheduler.stop_calls)
         self.assertEqual([10], scheduler.close_calls)
 
-    def test_runner_tick_rate_limit_is_recorded_by_real_controller(self):
+    def test_runner_tick_rate_limit_does_not_degrade_quality_capacity(self):
         class RateLimitScheduler(FakeScheduler):
             def tick(self):
                 self.ticks += 1
@@ -993,8 +1031,8 @@ class RunTests(unittest.TestCase):
             monotonic=lambda: 0.0,
         )
 
-        self.assertEqual(1, controller.capacity)
-        self.assertEqual("single_protection", controller.snapshot(0)["mode"])
+        self.assertEqual(2, controller.capacity)
+        self.assertEqual("dual", controller.snapshot(0)["mode"])
 
     def test_model_probe_auth_failure_blocks_claim_capacity(self):
         controller = AdaptiveConcurrencyController(2)
