@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { WorkbenchApi } from "../lib/workbench-api";
+import { CANVAS_LOGOUT_EVENT } from "./auth-events";
 
-export const CANVAS_LOGOUT_EVENT = "changyi:canvas-logout";
+export { CANVAS_LOGOUT_EVENT };
 
 export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<WorkbenchApi, "canvasSSOTicket"> }) {
   const [loaded, setLoaded] = useState(false);

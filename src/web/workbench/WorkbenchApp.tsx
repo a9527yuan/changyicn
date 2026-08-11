@@ -55,25 +55,37 @@ function routeHash(route: WorkbenchRoute): string {
 
 export function WorkbenchApp() {
   if (window.location.pathname === "/live" || window.location.pathname.startsWith("/live/")) {
-    window.history.replaceState({}, "", "/");
+    window.history.replaceState({}, "", "/#/upload");
   }
   const [api] = useState(() => new WorkbenchApi());
   return <AuthProvider api={api}><WorkbenchShell api={api} /></AuthProvider>;
 }
 
 function WorkbenchShell({ api }: { api: WorkbenchApi }) {
-  const { logout } = useAuth();
-  const [route, setRoute] = useState<WorkbenchRoute>(() => routeFromHash());
+  const { session, logout } = useAuth();
+  const canOpenCanvas = session?.kind === "admin";
+  const [route, setRoute] = useState<WorkbenchRoute>(() => {
+    const initialRoute = routeFromHash();
+    return !canOpenCanvas && initialRoute.page === "infinite-canvas"
+      ? { page: "upload" }
+      : initialRoute;
+  });
 
   const commitRoute = (next: WorkbenchRoute) => {
-    setRoute(next);
-    window.history.replaceState({}, "", `/${routeHash(next)}`);
+    const allowedRoute: WorkbenchRoute = !canOpenCanvas && next.page === "infinite-canvas"
+      ? { page: "upload" }
+      : next;
+    setRoute(allowedRoute);
+    window.history.replaceState({}, "", `/${routeHash(allowedRoute)}`);
   };
 
   useEffect(() => {
-    const canonical = routeHash(routeFromHash());
+    const currentRoute = routeFromHash();
+    const canonical = routeHash(!canOpenCanvas && currentRoute.page === "infinite-canvas"
+      ? { page: "upload" }
+      : currentRoute);
     if (window.location.hash !== canonical) window.history.replaceState({}, "", `/${canonical}`);
-    const syncHash = () => setRoute(routeFromHash());
+    const syncHash = () => commitRoute(routeFromHash());
     window.addEventListener("hashchange", syncHash);
     return () => window.removeEventListener("hashchange", syncHash);
   }, []);
@@ -86,7 +98,7 @@ function WorkbenchShell({ api }: { api: WorkbenchApi }) {
       <nav className="primary-nav two-tab-nav" aria-label="主导航">
         <button type="button" aria-current={route.page === "upload" ? "page" : undefined} onClick={() => commitRoute({ page: "upload" })}>上传</button>
         <button type="button" aria-current={route.page === "results" ? "page" : undefined} onClick={() => commitRoute({ page: "results" })}>结果</button>
-        <button type="button" aria-current={route.page === "infinite-canvas" ? "page" : undefined} onClick={() => commitRoute({ page: "infinite-canvas" })}>无限画布</button>
+        {canOpenCanvas && <button type="button" aria-current={route.page === "infinite-canvas" ? "page" : undefined} onClick={() => commitRoute({ page: "infinite-canvas" })}>无限画布</button>}
       </nav>
       <button className="quiet-action" type="button" onClick={() => void logout()}>退出登录</button>
     </header>
