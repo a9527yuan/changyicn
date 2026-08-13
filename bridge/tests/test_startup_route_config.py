@@ -2,6 +2,7 @@ import base64
 import json
 from pathlib import Path
 import re
+import tempfile
 import subprocess
 import sys
 import unittest
@@ -56,21 +57,30 @@ class StartupRouteConfigTests(unittest.TestCase):
             '. ".\\scripts\\bridge-runtime-config.ps1"\n'
             f"{self.functions}\n{body}\n"
         )
-        result = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-EncodedCommand",
-                encode_powershell(script),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-        )
+        script_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".ps1", encoding="utf-8-sig", delete=False) as script_file:
+                script_file.write(script)
+                script_path = Path(script_file.name)
+            result = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                ],
+                cwd=ROOT,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
+        finally:
+            if script_path is not None:
+                script_path.unlink(missing_ok=True)
         return (
             result.returncode,
             result.stdout.decode("utf-8-sig", errors="replace"),

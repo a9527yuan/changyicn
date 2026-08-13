@@ -6,14 +6,49 @@ import { issueCanvasSSOTicket } from "./canvas-sso";
 import { parseBridgeRuntime } from "./bridge-runtime";
 import { bridgeRetryDecision } from "./retry-policy";
 import { deleteOwnedTask } from "./task-deletion";
+import { buildLocalSceneReview, normalizeReviewText } from "../shared/scene-review";
 
 export type Env = {
   DB: D1Database;
   ASSETS_KV: KVNamespace;
+  AI?: { run(model: string, input: Record<string, unknown>): Promise<unknown> };
   OWNER_KEY: string;
   CANVAS_SSO_SECRET: string;
   BRIDGE_KEY: string;
 };
+
+type SceneReviewRow = {
+  id: string;
+  position: number;
+  source_name: string;
+  group_name: string;
+  automatic_text: string | null;
+  automatic_source: "local" | "ai" | null;
+  prompt_snapshot: string | null;
+  manual_text: string | null;
+  updated_at: string | null;
+};
+
+function promptSnapshot(job: Record<string, unknown>): string {
+  const value = typeof job.custom_instructions === "string" && job.custom_instructions.trim()
+    ? job.custom_instructions
+    : typeof job.prompt === "string" ? job.prompt : "";
+  return value.trim().slice(0, 8000);
+}
+
+function sceneReviewJson(row: SceneReviewRow, fallback: { automaticText: string; prompt: string; updatedAt: string }) {
+  return {
+    sceneId: String(row.id),
+    position: Number(row.position),
+    sourceName: String(row.source_name),
+    groupName: String(row.group_name),
+    automaticText: row.automatic_text ?? fallback.automaticText,
+    automaticSource: row.automatic_source ?? "local",
+    promptSnapshot: row.prompt_snapshot ?? fallback.prompt,
+    manualText: row.manual_text ?? "",
+    updatedAt: row.updated_at ?? fallback.updatedAt,
+  };
+}
 
 type Variables = { owner: string; actorKind: "admin" | "staff" | "customer"; accessCodeId: string | null; accessExpiresAt: string | null; isAdmin: boolean };
 
@@ -1059,10 +1094,76 @@ export function createApp() {
     return c.json({ status: transition.to });
   });
 
+  const ownedSceneReview = (c: any) => c.env.DB.prepare(
+    "SELECT scenes.id,scenes.position,scenes.source_name,scenes.group_name,scene_reviews.automatic_text,scene_reviews.automatic_source,scene_reviews.prompt_snapshot,scene_reviews.manual_text,scene_reviews.updated_at FROM scenes JOIN jobs ON jobs.id=scenes.job_id LEFT JOIN scene_reviews ON scene_reviews.job_id=jobs.id AND scene_reviews.scene_id=scenes.id WHERE scenes.id=? AND jobs.id=? AND jobs.owner_id=?",
+  ).bind(c.req.param("sceneId"), c.req.param("jobId"), c.get("owner")).first() as Promise<SceneReviewRow | null>;
+
+  app.patch("/api/jobs/:jobId/scenes/:sceneId/review", async (c) => {
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ error: "invalid-json" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body) || typeof (body as { manualText?: unknown }).manualText !== "string") return c.json({ error: "manual-text-required" }, 400);
+    let manualText: string;
+    try { manualText = normalizeReviewText((body as { manualText: string }).manualText, 4000); }
+    catch { return c.json({ error: "manual-text-too-large", limit: 4000 }, 413); }
+    const row = await ownedSceneReview(c);
+    if (!row) return c.json({ error: "not-found" }, 404);
+    const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("jobId"), c.get("owner")).first<Record<string, unknown>>();
+    if (!job) return c.json({ error: "not-found" }, 404);
+    const now = new Date().toISOString();
+    const prompt = promptSnapshot(job);
+    const local = buildLocalSceneReview({ sceneName: row.group_name || row.source_name, taskName: String(job.display_name ?? job.id) });
+    await c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO UPDATE SET manual_text=excluded.manual_text,updated_at=excluded.updated_at")
+      .bind(c.req.param("jobId"), c.req.param("sceneId"), local, "local", prompt, manualText, now).run();
+    return c.json(sceneReviewJson({ ...row, manual_text: manualText, updated_at: now }, { automaticText: local, prompt, updatedAt: now }));
+  });
+
+  app.post("/api/jobs/:jobId/scenes/:sceneId/review/regenerate", async (c) => {
+    const row = await ownedSceneReview(c);
+    if (!row) return c.json({ error: "not-found" }, 404);
+    const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("jobId"), c.get("owner")).first<Record<string, unknown>>();
+    if (!job) return c.json({ error: "not-found" }, 404);
+    const now = new Date().toISOString();
+    const prompt = promptSnapshot(job);
+    const local = buildLocalSceneReview({ sceneName: row.group_name || row.source_name, taskName: String(job.display_name ?? job.id) });
+    await c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO NOTHING")
+      .bind(c.req.param("jobId"), c.req.param("sceneId"), local, "local", prompt, "", now).run();
+    if (!c.env.AI) return c.json({ error: "review-generation-unavailable" }, 503);
+    try {
+      const generation = c.env.AI.run("@cf/zai-org/glm-4.7-flash", {
+        messages: [
+          { role: "system", content: "只输出一段80字以内的中文家居买家评价。只描述画面、沙发、空间搭配和观感；不得编造物流、安装、售后、材质参数或商品事实。" },
+          { role: "user", content: `场景：${row.group_name || row.source_name}\n任务说明：${prompt || "无"}\n请润色评价。` },
+        ],
+        max_tokens: 160,
+      });
+      const result = await Promise.race([generation, new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("review-generation-timeout")), 12_000))]) as Record<string, unknown>;
+      const candidate = typeof result.response === "string" ? result.response : "";
+      const automaticText = normalizeReviewText(candidate, 2000);
+      if (!automaticText) throw new Error("review-generation-empty");
+      const updatedAt = new Date().toISOString();
+      const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='ai',updated_at=? WHERE job_id=? AND scene_id=?")
+        .bind(automaticText, updatedAt, c.req.param("jobId"), c.req.param("sceneId")).run();
+      if ((update.meta?.changes ?? 0) !== 1) throw new Error("review-update-failed");
+      return c.json(sceneReviewJson({ ...row, automatic_text: automaticText, automatic_source: "ai", updated_at: updatedAt }, { automaticText: local, prompt, updatedAt }));
+    } catch {
+      return c.json({ error: "review-generation-unavailable" }, 503);
+    }
+  });
+
   app.get("/api/jobs/:id", async (c) => {
     const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("id"), c.get("owner")).first<Record<string, unknown>>();
     if (!job) return c.json({ error: "not-found" }, 404);
     const steps = await c.env.DB.prepare("SELECT steps.*,scenes.position,scenes.source_name,scenes.group_name FROM steps JOIN scenes ON scenes.id=steps.scene_id WHERE steps.job_id=? ORDER BY scenes.position,steps.step_index").bind(c.req.param("id")).all<Record<string, unknown>>();
+    const scenes = await c.env.DB.prepare("SELECT scenes.id,scenes.position,scenes.source_name,scenes.group_name,scene_reviews.automatic_text,scene_reviews.automatic_source,scene_reviews.prompt_snapshot,scene_reviews.manual_text,scene_reviews.updated_at FROM scenes LEFT JOIN scene_reviews ON scene_reviews.job_id=scenes.job_id AND scene_reviews.scene_id=scenes.id WHERE scenes.job_id=? ORDER BY scenes.position").bind(c.req.param("id")).all<SceneReviewRow>();
+    const reviewPrompt = promptSnapshot(job);
+    const reviewUpdatedAt = String(job.updated_at ?? job.created_at ?? new Date().toISOString());
+    const missingReviews = scenes.results.filter((scene) => !scene.automatic_text);
+    if (missingReviews.length) await c.env.DB.batch(missingReviews.map((scene) => c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO NOTHING")
+      .bind(c.req.param("id"), scene.id, buildLocalSceneReview({ sceneName: scene.group_name || scene.source_name, taskName: String(job.display_name ?? job.id) }), "local", reviewPrompt, "", reviewUpdatedAt)));
+    const sceneReviews = scenes.results.map((scene) => {
+      const local = buildLocalSceneReview({ sceneName: scene.group_name || scene.source_name, taskName: String(job.display_name ?? job.id) });
+      return sceneReviewJson(scene, { automaticText: local, prompt: reviewPrompt, updatedAt: reviewUpdatedAt });
+    });
     const queue = job.status === "queued" ? await c.env.DB.prepare("SELECT queue_position FROM (SELECT id,ROW_NUMBER() OVER (ORDER BY priority DESC,COALESCE(last_claimed_at,created_at),created_at) AS queue_position FROM jobs WHERE status='queued') WHERE id=?").bind(c.req.param("id")).first<{ queue_position: number }>() : null;
     const queueInfo = { position: queue?.queue_position ?? null, outputsAhead: queue ? Math.max(0, Number(queue.queue_position)-1) : 0, estimatedWaitSeconds: queue ? Math.max(0, Number(queue.queue_position)-1)*75 : 0 };
     if (job.task_type === "image_generation" || job.task_type === "image_reference_edit") {
@@ -1072,9 +1173,9 @@ export function createApp() {
         resultAvailable: (!step.result_expires_at || Date.now() < Date.parse(String(step.result_expires_at))) && step.status === "succeeded" && !!step.result_asset_key,
         expiresAt: step.result_expires_at ?? null, expired: !!step.result_expires_at && Date.now() >= Date.parse(String(step.result_expires_at)), reviewStatus: step.review_status ?? "unreviewed",
       }));
-      return c.json({ job, steps: steps.results, outputs, queue: queueInfo });
+      return c.json({ job, steps: steps.results, outputs, queue: queueInfo, sceneReviews });
     }
-    return c.json({ job, steps: steps.results, queue: queueInfo });
+    return c.json({ job, steps: steps.results, queue: queueInfo, sceneReviews });
   });
 
   app.post("/api/image-jobs/:jobId/steps/:stepId/retry", async (c) => {

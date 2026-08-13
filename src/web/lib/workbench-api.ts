@@ -78,7 +78,7 @@ export class WorkbenchApi {
 
   async getTask(id: string, signal?: AbortSignal): Promise<TaskDetail> {
     const response = await this.request(`/jobs/${encodeURIComponent(id)}`, { method: "GET", signal });
-    const body = await response.json() as { job: Record<string, unknown>; steps?: Array<Record<string, unknown>> };
+    const body = await response.json() as { job: Record<string, unknown>; steps?: Array<Record<string, unknown>>; sceneReviews?: TaskDetail["sceneReviews"] };
     const job = body.job;
     const rawSteps = body.steps ?? [];
     const displayName = [job.display_name, job.prompt, ...rawSteps.map((step) => step.source_name), job.id]
@@ -107,7 +107,17 @@ export class WorkbenchApi {
           }),
         };
       }),
+      ...(Array.isArray(body.sceneReviews) ? { sceneReviews: body.sceneReviews } : {}),
     };
+  }
+
+  async updateSceneReview(jobId: string, sceneId: string, manualText: string): Promise<NonNullable<TaskDetail["sceneReviews"]>[number]> {
+    const response = await this.request(`/jobs/${encodeURIComponent(jobId)}/scenes/${encodeURIComponent(sceneId)}/review`, this.jsonInit("PATCH", { manualText }));
+    return response.json() as Promise<NonNullable<TaskDetail["sceneReviews"]>[number]>;
+  }
+
+  regenerateSceneReview(jobId: string, sceneId: string): Promise<NonNullable<TaskDetail["sceneReviews"]>[number]> {
+    return this.postJson(`/jobs/${encodeURIComponent(jobId)}/scenes/${encodeURIComponent(sceneId)}/review/regenerate`);
   }
 
   async fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> {

@@ -70,12 +70,25 @@ export type TaskStep = {
   downloadable?: boolean;
 };
 
+export type SceneReview = {
+  sceneId: string;
+  position: number;
+  sourceName: string;
+  groupName: string;
+  automaticText: string;
+  automaticSource: "local" | "ai";
+  promptSnapshot: string;
+  manualText: string;
+  updatedAt: string;
+};
+
 export type TaskDetail = {
   id: string;
   displayName: string;
   taskType: TaskType;
   status: TaskStatus;
   steps: TaskStep[];
+  sceneReviews?: SceneReview[];
 };
 export type HashedSceneInput = { name: string; hash: string };
 type CreateBatchJobBase = {
