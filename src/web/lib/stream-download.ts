@@ -1,4 +1,5 @@
 import { zipSync } from "fflate";
+import type { DownloadQueueItem } from "./download-queue";
 
 export type DownloadOutput = {
   jobId: string;
@@ -21,11 +22,17 @@ type WritableFile = {
   close(): Promise<void>;
 };
 
+type FileHandle = { getFile?(): Promise<{ size: number }>; createWritable(): Promise<WritableFile>; };
 type DirectoryHandle = {
-  getFileHandle(name: string, options: { create: true }): Promise<{
-    createWritable(): Promise<WritableFile>;
-  }>;
+  getFileHandle?(name: string, options?: { create?: boolean }): Promise<FileHandle>;
+  getDirectoryHandle?(name: string, options?: { create?: boolean }): Promise<DirectoryHandle>;
 };
+
+export interface DownloadSink {
+  write(item: DownloadQueueItem, blob: Blob): Promise<{ fileName: string; size: number }>;
+  recordFailure(item: DownloadQueueItem, error?: unknown): Promise<void>;
+  close(): Promise<void>;
+}
 
 export type DownloadEnvironment = {
   showDirectoryPicker?: () => Promise<DirectoryHandle>;
@@ -64,6 +71,45 @@ function uniqueName(name: string, used: Set<string>): string {
   return unique;
 }
 
+async function existingSize(directory: DirectoryHandle, name: string): Promise<number | null> {
+  try { const handle = await directory.getFileHandle!(name, { create: false }); return handle.getFile ? (await handle.getFile()).size : null; }
+  catch (error) { if (error instanceof DOMException && error.name === "NotFoundError") return null; throw error; }
+}
+
+function suffixedName(name: string, suffix: number): string {
+  const dot = name.lastIndexOf("."); const base = dot > 0 ? name.slice(0, dot) : name; const extension = dot > 0 ? name.slice(dot) : "";
+  return `${base} (${suffix})${extension}`;
+}
+
+export function createDirectorySink(root: DirectoryHandle): DownloadSink {
+  const directories = new Map<string, Promise<DirectoryHandle>>(); const failures = new Map<string, string[]>();
+  const directoryFor = (groupName: string) => {
+    const safe = sanitizeWindowsFilename(stem(groupName), "结果"); let value = directories.get(safe);
+    if (!value) { value = root.getDirectoryHandle ? root.getDirectoryHandle(safe, { create: true }) : Promise.resolve(root); directories.set(safe, value); } return value;
+  };
+  return {
+    async write(item, blob) {
+      const directory = await directoryFor(item.groupName); const original = sanitizeWindowsFilename(item.fileName, "result.png"); let name = original; let size = await existingSize(directory, name);
+      if (size === blob.size) return { fileName: name, size: blob.size };
+      for (let suffix = 2; size !== null; suffix += 1) { name = suffixedName(original, suffix); size = await existingSize(directory, name); if (size === blob.size) return { fileName: name, size: blob.size }; }
+      const handle = await directory.getFileHandle!(name, { create: true }); const writable = await handle.createWritable(); await writable.write(blob); await writable.close(); return { fileName: name, size: blob.size };
+    },
+    async recordFailure(item, error) { const list = failures.get(item.groupName) ?? []; list.push(`${item.fileName}: ${error instanceof Error ? error.message : String(error ?? "下载失败")}`); failures.set(item.groupName, list); },
+    async close() {
+      for (const [groupName, lines] of failures) { const directory = await directoryFor(groupName); const handle = await directory.getFileHandle!("下载失败清单.txt", { create: true }); const writable = await handle.createWritable(); await writable.write(new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" })); await writable.close(); }
+    },
+  };
+}
+
+export function createZipFallbackSink(options: { groupName: string; maxArchiveBytes?: number; saveBlob: (blob: Blob, fileName: string) => Promise<void> | void }): DownloadSink {
+  const max = options.maxArchiveBytes ?? 256 * 1024 * 1024; let entries: Record<string, Uint8Array> = {}; let bytes = 0; let part = 0; let failures: string[] = []; const used = new Set<string>();
+  const flush = async (final = false) => { if (!Object.keys(entries).length && !failures.length) return; if (failures.length) entries["下载失败清单.txt"] = new TextEncoder().encode(failures.join("\n")); const archive = zipSync(entries, { level: 0 }); const buffer = new ArrayBuffer(archive.byteLength); new Uint8Array(buffer).set(archive); part += 1; const base = sanitizeWindowsFilename(stem(options.groupName), "结果"); const fileName = final && part === 1 ? `${base}.zip` : `${base}_第${part}包.zip`; await options.saveBlob(new Blob([buffer], { type: "application/zip" }), fileName); entries = {}; bytes = 0; failures = []; used.clear(); };
+  return {
+    async write(item, blob) { if (bytes > 0 && bytes + blob.size > max) await flush(false); const name = uniqueName(sanitizeWindowsFilename(item.fileName, "result.png"), used); entries[name] = new Uint8Array(await blob.arrayBuffer()); bytes += blob.size; return { fileName: name, size: blob.size }; },
+    async recordFailure(item, error) { failures.push(`${item.fileName}: ${error instanceof Error ? error.message : String(error ?? "下载失败")}`); },
+    close: () => flush(true),
+  };
+}
 export async function buildGroupZip(
   group: DownloadGroup,
   fetchResult: ResultBlobFetcher,
@@ -121,28 +167,20 @@ export async function downloadResultGroups(
   environment: DownloadEnvironment = {},
 ): Promise<{ mode: "directory" | "group-zips"; groupCount: number }> {
   const available = groups.filter((group) => group.outputs.some((output) => output.downloadable !== false && !output.expired));
-  const picker = environment.showDirectoryPicker
-    ?? (typeof window !== "undefined"
-      ? (window as unknown as { showDirectoryPicker?: () => Promise<DirectoryHandle> }).showDirectoryPicker
-      : undefined);
-
-  if (picker) {
-    const directory = await picker();
-    for (const group of available) {
-      const built = await buildGroupZip(group, fetchResult);
-      const file = await directory.getFileHandle(built.fileName, { create: true });
-      const writable = await file.createWritable();
-      await writable.write(built.blob);
-      await writable.close();
-    }
-    return { mode: "directory", groupCount: available.length };
-  }
-
-  const save = environment.saveBlob ?? saveBlobInBrowser;
+  const picker = environment.showDirectoryPicker ?? (typeof window !== "undefined" ? (window as unknown as { showDirectoryPicker?: () => Promise<DirectoryHandle> }).showDirectoryPicker : undefined);
+  const root = picker ? await picker() : null; const save = environment.saveBlob ?? saveBlobInBrowser; const directorySink = root ? createDirectorySink(root) : null; let failed = 0;
   for (const group of available) {
-    const built = await buildGroupZip(group, fetchResult);
-    await save(built.blob, built.fileName);
+    const sink = directorySink ?? createZipFallbackSink({ groupName: group.name, saveBlob: save });
+    const outputs = group.outputs.filter((output) => output.downloadable !== false && !output.expired).sort((a,b) => a.order-b.order || a.fileName.localeCompare(b.fileName, "zh-CN"));
+    for (const [index, output] of outputs.entries()) {
+      const item: DownloadQueueItem = { ...output, id: `${output.jobId}:${output.stepId}`, groupName: group.name, attempts: 1, state: "downloading", error: null };
+      try { await sink.write(item, await fetchResult(output.jobId, output.stepId)); } catch (error) { failed += 1; await sink.recordFailure(item, error); }
+      environment.notify?.(`正在下载 ${group.name}：${index + 1} / ${outputs.length}`);
+    }
+    if (!directorySink) await sink.close();
   }
-  environment.notify?.("浏览器不支持文件夹增量保存，已改为逐组 ZIP 下载，避免一次性占用大量内存。");
-  return { mode: "group-zips", groupCount: available.length };
+  if (directorySink) await directorySink.close();
+  if (!root) environment.notify?.("浏览器不支持文件夹增量保存，已改为逐组 ZIP 分卷下载。");
+  if (failed > 0) throw new Error(`${failed} 个结果下载失败，请重试失败项`);
+  return { mode: root ? "directory" : "group-zips", groupCount: available.length };
 }

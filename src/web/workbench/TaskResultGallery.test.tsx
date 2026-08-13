@@ -143,6 +143,6 @@ describe("TaskResultGallery labels and downloads", () => {
     rejectDownload(new Error("network"));
     expect(await screen.findByText("打包下载失败，请稍后重试")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "打包下载 1 张" })).toBeEnabled();
-    expect(saveBlob).not.toHaveBeenCalled();
+    expect(saveBlob).toHaveBeenCalledWith(expect.any(Blob), "失败任务-结果.zip");
   });
 });
