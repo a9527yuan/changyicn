@@ -1,4 +1,4 @@
-import type { CreateBatchJobInput, CreatedBatchJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, ResultFilter, ResultSummaryGroup, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
+import type { CanvasSSOTicket, CreateBatchJobInput, CreatedBatchJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, ResultFilter, ResultSummaryGroup, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
 import { parseBridgeStatus, type BridgeStatus } from "../workbench/service-status";
 
 export class WorkbenchApiError extends Error {
@@ -39,6 +39,10 @@ export class WorkbenchApi {
     await this.request("/auth/logout", { method: "POST" });
   }
 
+  canvasSSOTicket(): Promise<CanvasSSOTicket> {
+    return this.postJson<CanvasSSOTicket>("/canvas/sso-ticket");
+  }
+
   async listTasks(filters: TaskListFilters = {}, signal?: AbortSignal): Promise<TaskSummary[]> {
     const query = new URLSearchParams({
       status: filters.status ?? "all",
@@ -74,7 +78,7 @@ export class WorkbenchApi {
 
   async getTask(id: string, signal?: AbortSignal): Promise<TaskDetail> {
     const response = await this.request(`/jobs/${encodeURIComponent(id)}`, { method: "GET", signal });
-    const body = await response.json() as { job: Record<string, unknown>; steps?: Array<Record<string, unknown>> };
+    const body = await response.json() as { job: Record<string, unknown>; steps?: Array<Record<string, unknown>>; sceneReviews?: TaskDetail["sceneReviews"] };
     const job = body.job;
     const rawSteps = body.steps ?? [];
     const displayName = [job.display_name, job.prompt, ...rawSteps.map((step) => step.source_name), job.id]
@@ -103,7 +107,17 @@ export class WorkbenchApi {
           }),
         };
       }),
+      ...(Array.isArray(body.sceneReviews) ? { sceneReviews: body.sceneReviews } : {}),
     };
+  }
+
+  async updateSceneReview(jobId: string, sceneId: string, manualText: string): Promise<NonNullable<TaskDetail["sceneReviews"]>[number]> {
+    const response = await this.request(`/jobs/${encodeURIComponent(jobId)}/scenes/${encodeURIComponent(sceneId)}/review`, this.jsonInit("PATCH", { manualText }));
+    return response.json() as Promise<NonNullable<TaskDetail["sceneReviews"]>[number]>;
+  }
+
+  regenerateSceneReview(jobId: string, sceneId: string): Promise<NonNullable<TaskDetail["sceneReviews"]>[number]> {
+    return this.postJson(`/jobs/${encodeURIComponent(jobId)}/scenes/${encodeURIComponent(sceneId)}/review/regenerate`);
   }
 
   async fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> {

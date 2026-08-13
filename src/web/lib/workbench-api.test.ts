@@ -49,6 +49,22 @@ describe("WorkbenchApi", () => {
     });
   });
 
+  it("requests a typed canvas SSO ticket with the authenticated unsafe request contract", async () => {
+    const ticket = { ticket: "one-time-ticket", expiresAt: "2026-08-10T12:00:00.000Z" };
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify(ticket), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+
+    await expect(new WorkbenchApi().canvasSSOTicket()).resolves.toEqual(ticket);
+
+    expect(fetch).toHaveBeenCalledWith("/api/canvas/sso-ticket", {
+      credentials: "same-origin",
+      headers: { "X-Changyi-Request": "workbench" },
+      method: "POST",
+    });
+  });
+
   it("parses API errors and notifies unauthorized subscribers once", async () => {
     vi.mocked(fetch).mockResolvedValue(
       new Response(JSON.stringify({ code: "SESSION_EXPIRED", message: "登录已过期" }), {

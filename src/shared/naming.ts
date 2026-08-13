@@ -21,17 +21,18 @@ export function safeGroupName(fileName: string): string {
   return safe || "未命名场景";
 }
 
-const ANGLES: ReadonlyArray<Pick<PlannedStep, "kind" | "angleNumber" | "angleName">> = [
+export const BATCH_OUTPUTS: ReadonlyArray<Pick<PlannedStep, "kind" | "angleNumber" | "angleName">> = [
   { kind: "replace", angleNumber: "00", angleName: "替换基础图" },
   { kind: "front", angleNumber: "01", angleName: "正面" },
   { kind: "side", angleNumber: "02", angleName: "侧面" },
-  { kind: "close", angleNumber: "03", angleName: "近景" },
   { kind: "wide", angleNumber: "04", angleName: "远景" },
 ];
 
+export const BATCH_OUTPUT_COUNT = BATCH_OUTPUTS.length;
+
 export function buildScenePlan(fileName: string, keepReplacement: boolean): PlannedStep[] {
   const stem = safeGroupName(fileName);
-  return ANGLES.map((angle) => {
+  return BATCH_OUTPUTS.map((angle) => {
     const outputName = `${stem}_${angle.angleNumber}_${angle.angleName}.png`;
     return {
       ...angle,

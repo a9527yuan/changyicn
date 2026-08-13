@@ -6,6 +6,23 @@ import { AuthProvider, useAuth } from "./AuthProvider";
 import type { Session } from "./types";
 
 const session = { kind: "admin" as const, permissions: ["batch", "free", "results"] as const };
+const CANVAS_LOGOUT_EVENT = "changyi:canvas-logout";
+
+class MockBroadcastChannel {
+  static instances: MockBroadcastChannel[] = [];
+
+  readonly close = vi.fn();
+  readonly postMessage = vi.fn();
+  onmessage: ((event: MessageEvent) => void) | null = null;
+
+  constructor(readonly name: string) {
+    MockBroadcastChannel.instances.push(this);
+  }
+
+  emit(data: unknown) {
+    this.onmessage?.(new MessageEvent("message", { data }));
+  }
+}
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -30,7 +47,9 @@ function NamedSessionProbe({ name }: { name: string }) {
 
 describe("AuthProvider", () => {
   beforeEach(() => {
+    MockBroadcastChannel.instances = [];
     vi.stubGlobal("fetch", vi.fn());
+    vi.stubGlobal("BroadcastChannel", undefined);
   });
 
   afterEach(() => {
@@ -95,6 +114,118 @@ describe("AuthProvider", () => {
     expect(await screen.findByText("会话：admin")).toBeInTheDocument();
     expect(screen.queryByLabelText("密码")).not.toBeInTheDocument();
     expect(localStorageSpy).not.toHaveBeenCalled();
+  });
+
+  it("announces explicit logout exactly once before clearing the session", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(json(session))
+      .mockResolvedValueOnce(json({ ok: true }));
+    render(<AuthProvider><SessionProbe /></AuthProvider>);
+    const logoutButton = await screen.findByRole("button");
+    const onCanvasLogout = vi.fn(() => {
+      expect(logoutButton).toBeInTheDocument();
+    });
+    window.addEventListener(CANVAS_LOGOUT_EVENT, onCanvasLogout);
+
+    fireEvent.click(logoutButton);
+
+    expect(await screen.findByRole("heading")).toBeInTheDocument();
+    expect(onCanvasLogout).toHaveBeenCalledTimes(1);
+    window.removeEventListener(CANVAS_LOGOUT_EVENT, onCanvasLogout);
+  });
+
+  it("announces a later API 401 before returning to login", async () => {
+    const api = new WorkbenchApi();
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(json(session))
+      .mockResolvedValueOnce(json({ code: "SESSION_EXPIRED", message: "expired" }, 401));
+    render(<AuthProvider api={api}><SessionProbe /></AuthProvider>);
+    await screen.findByRole("button");
+    const onCanvasLogout = vi.fn();
+    window.addEventListener(CANVAS_LOGOUT_EVENT, onCanvasLogout);
+
+    await act(async () => {
+      await api.getJson("/tasks").catch(() => undefined);
+    });
+
+    expect(await screen.findByRole("heading")).toBeInTheDocument();
+    expect(onCanvasLogout).toHaveBeenCalledTimes(1);
+    window.removeEventListener(CANVAS_LOGOUT_EVENT, onCanvasLogout);
+  });
+
+  it("broadcasts explicit logout without storing credentials", async () => {
+    vi.stubGlobal("BroadcastChannel", MockBroadcastChannel);
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(json(session))
+      .mockResolvedValueOnce(json({ ok: true }));
+    const localStorageSpy = vi.spyOn(Storage.prototype, "setItem");
+    const sessionStorageSpy = vi.spyOn(sessionStorage, "setItem");
+    render(<AuthProvider><SessionProbe /></AuthProvider>);
+    const logoutButton = await screen.findByRole("button");
+
+    expect(MockBroadcastChannel.instances).toHaveLength(1);
+    fireEvent.click(logoutButton);
+
+    expect(await screen.findByRole("heading")).toBeInTheDocument();
+    expect(MockBroadcastChannel.instances).toHaveLength(2);
+    expect(MockBroadcastChannel.instances[1].name).toBe("changyi-auth");
+    expect(MockBroadcastChannel.instances[1].postMessage).toHaveBeenCalledOnce();
+    expect(MockBroadcastChannel.instances[1].postMessage).toHaveBeenCalledWith({ type: "logout" });
+    expect(MockBroadcastChannel.instances[1].close).toHaveBeenCalledOnce();
+    expect(localStorageSpy).not.toHaveBeenCalled();
+    expect(sessionStorageSpy).not.toHaveBeenCalled();
+  });
+
+  it("accepts remote logout without echoing it and closes the subscription", async () => {
+    vi.stubGlobal("BroadcastChannel", MockBroadcastChannel);
+    vi.mocked(fetch).mockResolvedValue(json(session));
+    const localStorageSpy = vi.spyOn(Storage.prototype, "setItem");
+    const sessionStorageSpy = vi.spyOn(sessionStorage, "setItem");
+    const onCanvasLogout = vi.fn();
+    window.addEventListener(CANVAS_LOGOUT_EVENT, onCanvasLogout);
+    const view = render(<AuthProvider><SessionProbe /></AuthProvider>);
+    const logoutButton = await screen.findByRole("button");
+
+    expect(MockBroadcastChannel.instances).toHaveLength(1);
+    const channel = MockBroadcastChannel.instances[0];
+    expect(channel.name).toBe("changyi-auth");
+    act(() => channel.emit({ type: "not-logout" }));
+    expect(logoutButton).toBeInTheDocument();
+
+    act(() => channel.emit({ type: "logout" }));
+
+    expect(await screen.findByRole("heading")).toBeInTheDocument();
+    expect(onCanvasLogout).toHaveBeenCalledTimes(1);
+    expect(channel.postMessage).not.toHaveBeenCalled();
+    expect(MockBroadcastChannel.instances).toHaveLength(1);
+    expect(localStorageSpy).not.toHaveBeenCalled();
+    expect(sessionStorageSpy).not.toHaveBeenCalled();
+    view.unmount();
+    expect(channel.close).toHaveBeenCalledOnce();
+    window.removeEventListener(CANVAS_LOGOUT_EVENT, onCanvasLogout);
+  });
+
+  it("does not restore a pending session after remote logout", async () => {
+    vi.stubGlobal("BroadcastChannel", MockBroadcastChannel);
+    const api = new WorkbenchApi();
+    let resolveSession!: (value: Session) => void;
+    const pendingSession = new Promise<Session>((resolve) => {
+      resolveSession = resolve;
+    });
+    vi.spyOn(api, "me").mockReturnValue(pendingSession);
+    render(<AuthProvider api={api}><SessionProbe /></AuthProvider>);
+    expect(MockBroadcastChannel.instances).toHaveLength(1);
+
+    act(() => MockBroadcastChannel.instances[0].emit({ type: "logout" }));
+    expect(await screen.findByRole("heading")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSession(session);
+      await pendingSession;
+    });
+
+    expect(screen.getByRole("heading")).toBeInTheDocument();
+    expect(MockBroadcastChannel.instances[0].postMessage).not.toHaveBeenCalled();
   });
 
   it("logs out through the API and returns to the password login", async () => {

@@ -20,19 +20,18 @@ describe("safeGroupName", () => {
 });
 
 describe("buildScenePlan", () => {
-  it("builds replacement followed by four ordered angles", () => {
+  it("builds replacement, front, side, and wide outputs without a close output", () => {
     const plan = buildScenePlan("001.png", false);
     expect(plan.map((step) => step.kind)).toEqual([
       "replace",
       "front",
       "side",
-      "close",
       "wide",
     ]);
-    expect(plan.slice(1).map((step) => step.outputName)).toEqual([
+    expect(plan.map((step) => step.outputName)).toEqual([
+      "001_00_替换基础图.png",
       "001_01_正面.png",
       "001_02_侧面.png",
-      "001_03_近景.png",
       "001_04_远景.png",
     ]);
     expect(plan[0].formalOutputName).toBeUndefined();

@@ -50,6 +50,21 @@ describe("TaskCenter", () => {
     expect(onSelectTask).toHaveBeenCalledWith("job-1");
   });
 
+  it("changes the real filter options with buttons, wheel, and left-right keys", async () => {
+    const rows = [summary(), summary({ id: "done", displayName: "已完成任务", status: "completed", taskType: "image_generation" })];
+    const api = { getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus), listTasks: vi.fn().mockResolvedValue(rows), getTask: vi.fn().mockResolvedValue(detail()), controlJob: vi.fn(), retryStep: vi.fn() };
+    render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+    await screen.findByRole("button", { name: /客厅批次/ });
+    fireEvent.click(screen.getByRole("button", { name: "下一个任务类型" }));
+    expect(screen.getByLabelText("任务类型")).toHaveValue("sofa_pipeline");
+    expect(screen.queryByRole("button", { name: /已完成任务/ })).not.toBeInTheDocument();
+    const status = screen.getByLabelText("任务状态");
+    fireEvent.wheel(status, { deltaY: 120 });
+    expect(status).toHaveValue("queued");
+    fireEvent.keyDown(status, { key: "ArrowRight" });
+    expect(status).toHaveValue("running");
+    expect(screen.getByRole("button", { name: /客厅批次/ })).toBeInTheDocument();
+  });
   it("renders real succeeded outputs in the image-first gallery and keeps failures in the activity list", async () => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:task-result");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
@@ -74,6 +89,102 @@ describe("TaskCenter", () => {
     expect(await screen.findByRole("img", { name: "001_01_正面.png" })).toHaveAttribute("src", "blob:task-result");
     expect(api.fetchResult).toHaveBeenCalledWith("job-1", "step-front", expect.any(AbortSignal));
     expect(screen.getByText(/上游连接中断/)).toBeInTheDocument();
+  });
+  it("cycles successful result images with global arrow keys and keeps both result lists selected", async () => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:keyboard-result");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const keyboardDetail: TaskDetail = {
+      ...detail("completed"),
+      steps: [
+        { id: "replace", outputName: "001_00_替换基础图.png", kind: "replace", status: "succeeded", error: null, downloadable: true },
+        { id: "failed-front", outputName: "001_01_正面.png", kind: "front", status: "failed", error: "生成失败", downloadable: false },
+        { id: "side", outputName: "001_02_侧面.png", kind: "side", status: "succeeded", error: null, downloadable: true },
+        { id: "pending-close", outputName: "001_03_近景.png", kind: "close", status: "pending", error: null, downloadable: false },
+        { id: "wide", outputName: "001_04_远景.png", kind: "wide", status: "succeeded", error: null, downloadable: true },
+      ],
+    };
+    const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
+      listTasks: vi.fn().mockResolvedValue([summary({ status: "completed", total: 5, succeeded: 3, failed: 1, pending: 1, claimed: 0 })]),
+      getTask: vi.fn().mockResolvedValue(keyboardDetail),
+      fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })),
+      controlJob: vi.fn(),
+      retryStep: vi.fn(),
+    };
+    render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    const expectSelected = async (name: string) => {
+      expect(await screen.findByRole("img", { name })).toBeInTheDocument();
+      expect(within(screen.getByLabelText("已完成结果")).getByRole("listitem", { name })).toHaveAttribute("aria-pressed", "true");
+      expect(within(screen.getByLabelText("处理步骤")).getByText(name).closest("article")).toHaveAttribute("aria-current", "true");
+    };
+
+    await expectSelected("001_04_远景.png");
+    const activityList = screen.getByLabelText("处理步骤");
+    const replaceRow = within(activityList).getByText("001_00_替换基础图.png").closest("article")!;
+    const scrollTo = vi.fn();
+    Object.defineProperties(activityList, { clientHeight: { configurable: true, value: 300 }, scrollTo: { configurable: true, value: scrollTo } });
+    Object.defineProperties(replaceRow, { offsetTop: { configurable: true, value: 600 }, offsetHeight: { configurable: true, value: 60 } });
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    await expectSelected("001_00_替换基础图.png");
+    expect(scrollTo).toHaveBeenCalledWith({ top: 480, behavior: "smooth" });
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    await expectSelected("001_02_侧面.png");
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    await expectSelected("001_04_远景.png");
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    await expectSelected("001_00_替换基础图.png");
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    await expectSelected("001_04_远景.png");
+    const selectedBeforeCapturedKey = screen.getByRole("img").getAttribute("alt");
+    const stopArrowPropagation = (event: KeyboardEvent) => event.stopPropagation();
+    document.body.addEventListener("keydown", stopArrowPropagation);
+    fireEvent.keyDown(document.body, { key: "ArrowRight" });
+    document.body.removeEventListener("keydown", stopArrowPropagation);
+    await waitFor(() => expect(screen.getByRole("img")).not.toHaveAttribute("alt", selectedBeforeCapturedKey));
+    fireEvent.keyDown(document, { key: "ArrowLeft" });
+    fireEvent.keyDown(screen.getByLabelText("搜索任务"), { key: "ArrowLeft" });
+    await expectSelected("001_04_远景.png");
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    await expectSelected("001_02_侧面.png");
+  });
+  it("selects all 146 successful images with horizontal and vertical wheel controls", async () => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:production-scale");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const steps: TaskDetail["steps"] = Array.from({ length: 150 }, (_, index) => ({
+      id: `step-${index}`,
+      outputName: `result-${index}.png`,
+      kind: index % 4 === 0 ? "replace" : index % 4 === 1 ? "side" : index % 4 === 2 ? "close" : "wide",
+      status: index < 146 ? "succeeded" : "failed",
+      error: index < 146 ? null : "生成失败",
+      downloadable: index < 146,
+    }));
+    const productionDetail: TaskDetail = { ...detail("completed"), steps };
+    const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
+      listTasks: vi.fn().mockResolvedValue([summary({ status: "completed", total: 150, succeeded: 146, failed: 4, pending: 0, claimed: 0 })]),
+      getTask: vi.fn().mockResolvedValue(productionDetail),
+      fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })),
+      controlJob: vi.fn(),
+      retryStep: vi.fn(),
+    };
+    render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    const strip = await screen.findByRole("list", { name: "已完成结果" });
+    const activity = screen.getByLabelText("处理步骤");
+    expect(within(strip).getAllByRole("listitem")).toHaveLength(146);
+    expect(screen.getByText("146 / 146")).toBeInTheDocument();
+
+    fireEvent.wheel(strip, { deltaX: -120 });
+    expect(await screen.findByRole("img", { name: "result-144.png" })).toBeInTheDocument();
+    fireEvent.wheel(activity, { deltaY: -120 });
+    expect(await screen.findByRole("img", { name: "result-143.png" })).toBeInTheDocument();
+    fireEvent.click(within(activity).getByText("result-99.png").closest("article")!);
+    expect(await screen.findByRole("img", { name: "result-99.png" })).toBeInTheDocument();
+    expect(screen.getByText("100 / 146")).toBeInTheDocument();
   });
   it("loads the complete 355-item task window", async () => {
     const api = { getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus), listTasks: vi.fn().mockResolvedValue([]), getTask: vi.fn(), controlJob: vi.fn(), retryStep: vi.fn() };

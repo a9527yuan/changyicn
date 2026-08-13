@@ -2,11 +2,17 @@ import {
   createContext,
   useContext,
   useEffect,
+  useRef,
   useState,
   type FormEvent,
   type ReactNode,
 } from "react";
 import { WorkbenchApi, WorkbenchApiError } from "../lib/workbench-api";
+import {
+  announceCanvasLogout,
+  dispatchCanvasLogout,
+  subscribeToRemoteLogout,
+} from "./auth-events";
 import type { Session } from "./types";
 
 type AuthValue = {
@@ -44,24 +50,35 @@ export function AuthProvider({
   const [api] = useState(() => providedApi ?? new WorkbenchApi());
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
+  const sessionGeneration = useRef(0);
 
   useEffect(() => api.onUnauthorized(() => {
+    announceCanvasLogout();
+    sessionGeneration.current += 1;
     setSession(null);
     setLoading(false);
   }), [api]);
 
+  useEffect(() => subscribeToRemoteLogout(() => {
+    dispatchCanvasLogout();
+    sessionGeneration.current += 1;
+    setSession(null);
+    setLoading(false);
+  }), []);
+
   useEffect(() => {
     const request = restoreSession(api);
+    const generation = sessionGeneration.current;
     let active = true;
     void request
       .then((nextSession) => {
-        if (active) setSession(nextSession);
+        if (active && generation === sessionGeneration.current) setSession(nextSession);
       })
       .catch(() => {
-        if (active) setSession(null);
+        if (active && generation === sessionGeneration.current) setSession(null);
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active && generation === sessionGeneration.current) setLoading(false);
       });
     return () => {
       active = false;
@@ -69,6 +86,8 @@ export function AuthProvider({
   }, [api]);
 
   const logout = async () => {
+    announceCanvasLogout();
+    sessionGeneration.current += 1;
     try {
       await api.logout();
     } finally {

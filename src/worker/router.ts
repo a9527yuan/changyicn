@@ -1,19 +1,56 @@
 import { Hono } from "hono";
-import { buildScenePlan, safeGroupName } from "../shared/naming";
+import { BATCH_OUTPUT_COUNT, buildScenePlan, safeGroupName } from "../shared/naming";
 import type { CreateBatchJobInput, ImageJobInput, ImageJobOutput, ImageRatio, TaskKind } from "../shared/contracts";
 import { SESSION_COOKIE, clearSessionCookie, createSession, passwordMatches, readSession, revokeSession, sessionCookie } from "./auth-session";
+import { issueCanvasSSOTicket } from "./canvas-sso";
 import { parseBridgeRuntime } from "./bridge-runtime";
 import { bridgeRetryDecision } from "./retry-policy";
 import { deleteOwnedTask } from "./task-deletion";
+import { buildLocalSceneReview, normalizeReviewText } from "../shared/scene-review";
 
 export type Env = {
   DB: D1Database;
   ASSETS_KV: KVNamespace;
+  AI?: { run(model: string, input: Record<string, unknown>): Promise<unknown> };
   OWNER_KEY: string;
+  CANVAS_SSO_SECRET: string;
   BRIDGE_KEY: string;
 };
 
-type Variables = { owner: string; actorKind: "admin" | "staff" | "customer"; accessCodeId: string | null; isAdmin: boolean };
+type SceneReviewRow = {
+  id: string;
+  position: number;
+  source_name: string;
+  group_name: string;
+  automatic_text: string | null;
+  automatic_source: "local" | "ai" | null;
+  prompt_snapshot: string | null;
+  manual_text: string | null;
+  updated_at: string | null;
+};
+
+function promptSnapshot(job: Record<string, unknown>): string {
+  const value = typeof job.custom_instructions === "string" && job.custom_instructions.trim()
+    ? job.custom_instructions
+    : typeof job.prompt === "string" ? job.prompt : "";
+  return value.trim().slice(0, 8000);
+}
+
+function sceneReviewJson(row: SceneReviewRow, fallback: { automaticText: string; prompt: string; updatedAt: string }) {
+  return {
+    sceneId: String(row.id),
+    position: Number(row.position),
+    sourceName: String(row.source_name),
+    groupName: String(row.group_name),
+    automaticText: row.automatic_text ?? fallback.automaticText,
+    automaticSource: row.automatic_source ?? "local",
+    promptSnapshot: row.prompt_snapshot ?? fallback.prompt,
+    manualText: row.manual_text ?? "",
+    updatedAt: row.updated_at ?? fallback.updatedAt,
+  };
+}
+
+type Variables = { owner: string; actorKind: "admin" | "staff" | "customer"; accessCodeId: string | null; accessExpiresAt: string | null; isAdmin: boolean };
 
 const unauthorized = () => new Response(JSON.stringify({ error: "unauthorized" }), {
   status: 401,
@@ -70,7 +107,7 @@ export function createApp() {
         const session = await readSession(c.env.DB, c.req.header("Cookie"), new Date(), c.env.OWNER_KEY);
         if (session) {
           const denied = rejectCrossSiteCookieMutation(c); if (denied) return denied;
-          c.set("owner", session.ownerId); c.set("actorKind", "admin"); c.set("accessCodeId", null); c.set("isAdmin", true);
+          c.set("owner", session.ownerId); c.set("actorKind", "admin"); c.set("accessCodeId", null); c.set("accessExpiresAt", null); c.set("isAdmin", true);
           return null;
         }
       } catch {
@@ -78,7 +115,7 @@ export function createApp() {
       }
     }
     if (requireOwner(c)) {
-      c.set("owner", "owner"); c.set("actorKind", "admin"); c.set("accessCodeId", null); c.set("isAdmin", true);
+      c.set("owner", "owner"); c.set("actorKind", "admin"); c.set("accessCodeId", null); c.set("accessExpiresAt", null); c.set("isAdmin", true);
       return null;
     }
     const rawStaffCode = c.req.header("X-Staff-Code"), rawDevice = c.req.header("X-Device-Id");
@@ -94,7 +131,7 @@ export function createApp() {
       }
       if (staff.trusted_device_hash !== deviceHash) return new Response(JSON.stringify({ error: "staff-device-conflict" }), { status: 409, headers: { "content-type": "application/json" } });
       await c.env.DB.prepare("UPDATE staff_credentials SET last_seen_at=?,updated_at=? WHERE principal_id=?").bind(nowIso, nowIso, staff.principal_id).run();
-      c.set("owner", String(staff.principal_id)); c.set("actorKind", "staff"); c.set("accessCodeId", null); c.set("isAdmin", false);
+      c.set("owner", String(staff.principal_id)); c.set("actorKind", "staff"); c.set("accessCodeId", null); c.set("accessExpiresAt", null); c.set("isAdmin", false);
       return null;
     }
     const rawCode = c.req.header("X-Access-Code");
@@ -121,7 +158,7 @@ export function createApp() {
       row.active_device_hash = deviceHash;
     }
     if (row.active_device_hash !== deviceHash) return new Response(JSON.stringify({ error: "access-code-device-conflict" }), { status: 409, headers: { "content-type": "application/json" } });
-    c.set("owner", String(row.principal_id)); c.set("actorKind", "customer"); c.set("accessCodeId", String(row.id)); c.set("isAdmin", false);
+    c.set("owner", String(row.principal_id)); c.set("actorKind", "customer"); c.set("accessCodeId", String(row.id)); c.set("accessExpiresAt", String(row.expires_at)); c.set("isAdmin", false);
     return null;
   };
   const reconcileJob = async (env: Env, jobId: string, requeued = false) => {
@@ -180,7 +217,7 @@ export function createApp() {
   });
   app.get("/api/admin/access-codes", async (c) => {
     if (!requireOwner(c)) return unauthorized();
-    const rows = await c.env.DB.prepare("SELECT access_codes.id,principals.display_name,access_codes.quota_total,access_codes.quota_used,access_codes.status,access_codes.activated_at,access_codes.expires_at,access_codes.cycle_number,access_codes.created_at FROM access_codes JOIN principals ON principals.id=access_codes.principal_id ORDER BY access_codes.created_at DESC").all<Record<string, unknown>>();
+    const rows = await c.env.DB.prepare("SELECT access_codes.id,principals.display_name,access_codes.status,access_codes.activated_at,access_codes.expires_at,access_codes.cycle_number,access_codes.created_at FROM access_codes JOIN principals ON principals.id=access_codes.principal_id ORDER BY access_codes.created_at DESC").all<Record<string, unknown>>();
     return c.json({ accessCodes: rows.results });
   });
 
@@ -222,18 +259,17 @@ export function createApp() {
   app.post("/api/admin/access-codes", async (c) => {
     if (!requireOwner(c)) return unauthorized();
     let body: unknown; try { body = await c.req.json(); } catch { return c.json({ error: "invalid-json" }, 400); }
-    const value = body as { displayName?: unknown; quota?: unknown };
+    const value = body as { displayName?: unknown };
     if (!value || typeof value.displayName !== "string" || !value.displayName.trim() || value.displayName.length > 100) return c.json({ error: "display-name-required" }, 400);
-    if (!Number.isInteger(value.quota) || Number(value.quota) < 1 || Number(value.quota) > 100000) return c.json({ error: "bad-quota" }, 400);
     const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     const random = crypto.getRandomValues(new Uint8Array(8));
     const code = [...random].map((byte) => alphabet[byte % alphabet.length]).join("");
     const principalId = crypto.randomUUID(), accessCodeId = crypto.randomUUID(), now = new Date().toISOString();
     await c.env.DB.batch([
       c.env.DB.prepare("INSERT INTO principals(id,kind,display_name,status,created_at,updated_at) VALUES(?, 'customer', ?, 'active', ?, ?)").bind(principalId, value.displayName.trim(), now, now),
-      c.env.DB.prepare("INSERT INTO access_codes(id,principal_id,code_hash,quota_total,quota_used,status,cycle_number,created_at,updated_at) VALUES(?,?,?,?,0,'ready',1,?,?)").bind(accessCodeId, principalId, await sha256(code), Number(value.quota), now, now),
+      c.env.DB.prepare("INSERT INTO access_codes(id,principal_id,code_hash,quota_total,quota_used,status,cycle_number,created_at,updated_at) VALUES(?,?,?,0,0,'ready',1,?,?)").bind(accessCodeId, principalId, await sha256(code), now, now),
     ]);
-    return c.json({ id: accessCodeId, code, displayName: value.displayName.trim(), quota: Number(value.quota), status: "ready", expiresAt: null }, 201);
+    return c.json({ id: accessCodeId, code, displayName: value.displayName.trim(), status: "ready", expiresAt: null }, 201);
   });
 
   app.post("/api/admin/access-codes/:id/:action", async (c) => {
@@ -242,7 +278,7 @@ export function createApp() {
     if (action === "reset-code") {
       const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789", random = crypto.getRandomValues(new Uint8Array(8));
       const code = [...random].map((byte) => alphabet[byte % alphabet.length]).join("");
-      const update = await c.env.DB.prepare("UPDATE access_codes SET code_hash=?,status='ready',activated_at=NULL,expires_at=NULL,active_device_hash=NULL,quota_used=0,updated_at=? WHERE id=?").bind(await sha256(code), nowIso, id).run();
+      const update = await c.env.DB.prepare("UPDATE access_codes SET code_hash=?,status='ready',activated_at=NULL,expires_at=NULL,active_device_hash=NULL,quota_total=0,quota_used=0,updated_at=? WHERE id=?").bind(await sha256(code), nowIso, id).run();
       return (update.meta?.changes ?? 0) === 1 ? c.json({ id, code, status: "ready" }) : c.json({ error: "not-found" }, 404);
     }
     if (action === "unbind-device") {
@@ -257,10 +293,9 @@ export function createApp() {
     }
     if (action === "reactivate") {
       const expiresAt = new Date(now.getTime() + 86_400_000).toISOString();
-      const update = await c.env.DB.prepare("UPDATE access_codes SET status='active',quota_used=0,activated_at=?,expires_at=?,active_device_hash=NULL,cycle_number=cycle_number+1,updated_at=? WHERE id=?").bind(nowIso, expiresAt, nowIso, id).run();
+      const update = await c.env.DB.prepare("UPDATE access_codes SET status='active',quota_total=0,quota_used=0,activated_at=?,expires_at=?,active_device_hash=NULL,cycle_number=cycle_number+1,updated_at=? WHERE id=?").bind(nowIso, expiresAt, nowIso, id).run();
       if ((update.meta?.changes ?? 0) !== 1) return c.json({ error: "not-found" }, 404);
-      await c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,delta,reason,cycle_number,created_at) SELECT ?,id,quota_total,'reactivate',cycle_number,? FROM access_codes WHERE id=?").bind(crypto.randomUUID(), nowIso, id).run();
-      return c.json({ id, status: "active", quotaUsed: 0, expiresAt });
+      return c.json({ id, status: "active", expiresAt });
     }
     return c.json({ error: "unknown-action" }, 404);
   });
@@ -299,12 +334,26 @@ export function createApp() {
     return revokeFailed ? c.json({ error: "session-storage-unavailable" }, 503) : c.json({ ok: true });
   });
 
+  app.post("/api/canvas/sso-ticket", async (c) => {
+    const cookieHeader = c.req.header("Cookie");
+    if (!hasSessionCookie(cookieHeader)) return c.json({ error: "admin-required" }, 403);
+    const denied = rejectCrossSiteCookieMutation(c); if (denied) return denied;
+    if (hasExplicitLegacyCredentials(c)) return c.json({ error: "admin-required" }, 403);
+    try {
+      const session = await readSession(c.env.DB, cookieHeader, new Date(), c.env.OWNER_KEY);
+      if (!session) return c.json({ error: "admin-required" }, 403);
+      return c.json(await issueCanvasSSOTicket(c.env.CANVAS_SSO_SECRET, new Date()));
+    } catch {
+      return c.json({ error: "canvas-sso-unavailable" }, 503);
+    }
+  });
+
   app.get("/api/session", async (c) => {
     const denied = await authenticate(c); if (denied) return denied;
     if (c.get("actorKind") === "admin") return c.json({ kind: "admin", ownerId: c.get("owner"), permissions: ["batch", "free", "results", "admin"] });
     if (c.get("actorKind") === "staff") return c.json({ kind: "staff", ownerId: c.get("owner"), permissions: ["batch", "free", "results"] });
-    const row = await c.env.DB.prepare("SELECT quota_total,quota_used,expires_at FROM access_codes WHERE id=?").bind(c.get("accessCodeId")).first<Record<string, unknown>>();
-    return c.json({ kind: "customer", ownerId: c.get("owner"), accessCodeId: c.get("accessCodeId"), quotaTotal: row?.quota_total, quotaUsed: row?.quota_used, quotaRemaining: Number(row?.quota_total)-Number(row?.quota_used), expiresAt: row?.expires_at, permissions: ["batch", "free", "results"] });
+    const row = await c.env.DB.prepare("SELECT expires_at FROM access_codes WHERE id=?").bind(c.get("accessCodeId")).first<Record<string, unknown>>();
+    return c.json({ kind: "customer", ownerId: c.get("owner"), accessCodeId: c.get("accessCodeId"), expiresAt: row?.expires_at, permissions: ["batch", "free", "results"] });
   });
 
   app.post("/api/bridge/heartbeat", async (c) => {
@@ -554,10 +603,8 @@ export function createApp() {
     const accessCodeId = c.get("accessCodeId");
     let accessExpiresAt: string | null = null;
     if (c.get("actorKind") === "customer") {
-      const quota = await c.env.DB.prepare("UPDATE access_codes SET quota_used=quota_used+?,updated_at=? WHERE id=? AND status='active' AND expires_at>? AND quota_used+?<=quota_total RETURNING expires_at,cycle_number").bind(count, now, accessCodeId, now, count).first<{ expires_at: string; cycle_number: number }>();
-      if (!quota) return c.json({ error: "quota-insufficient-or-code-expired" }, 402);
-      accessExpiresAt = quota.expires_at;
-      await c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?, 'submit', ?, ?)").bind(crypto.randomUUID(), accessCodeId, id, -count, quota.cycle_number, now).run();
+      accessExpiresAt = c.get("accessExpiresAt");
+      if (!accessExpiresAt || Date.parse(accessExpiresAt) <= Date.now()) return c.json({ error: "access-code-expired" }, 401);
     }
     const references: Array<{ id: string; sourceName: string; position: number }> = [];
     const statements: D1PreparedStatement[] = [
@@ -745,14 +792,14 @@ export function createApp() {
         for (const step of storedSteps.results) {
           const scene = storedScenes.results.find((candidate) => candidate.id === step.scene_id);
           const index = Number(step.step_index);
-          if (!scene || !Number.isInteger(index) || index < 0 || index >= 5) return "conflict";
+          if (!scene || !Number.isInteger(index) || index < 0 || index >= BATCH_OUTPUT_COUNT) return "conflict";
           const expected = buildScenePlan(scene.source_name, true)[index];
           if (!expected || expected.kind !== step.kind) return "conflict";
           const byIndex = stepsByScene.get(step.scene_id) ?? new Map<number, ExistingStep>();
           if (byIndex.has(index)) return "conflict";
           byIndex.set(index, step); stepsByScene.set(step.scene_id, byIndex);
         }
-        const complete = scenesByPosition.size === desired.scenes.length && storedSteps.results.length === desired.scenes.length * 5;
+        const complete = scenesByPosition.size === desired.scenes.length && storedSteps.results.length === desired.scenes.length * BATCH_OUTPUT_COUNT;
         if (!job.submit_payload_hash) return complete ? "complete" : "conflict";
         if (complete) return "complete";
         if (job.status !== "draft") return "conflict";
@@ -831,14 +878,10 @@ export function createApp() {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const accessCodeId = c.get("accessCodeId");
-    let generationCount = sceneInputs.length * 5;
-    let quotaReserved = false;
-    let accessExpiresAt: string | null = null, quotaCycle: number | null = null;
+    let accessExpiresAt: string | null = null;
     if (c.get("actorKind") === "customer") {
-      const quota = await c.env.DB.prepare("UPDATE access_codes SET quota_used=quota_used+?,updated_at=? WHERE id=? AND status='active' AND expires_at>? AND quota_used+?<=quota_total RETURNING expires_at,cycle_number").bind(generationCount, now, accessCodeId, now, generationCount).first<{ expires_at: string; cycle_number: number }>();
-      if (!quota) return c.json({ error: "quota-insufficient-or-code-expired" }, 402);
-      quotaReserved = true;
-      accessExpiresAt = quota.expires_at; quotaCycle = quota.cycle_number;
+      accessExpiresAt = c.get("accessExpiresAt");
+      if (!accessExpiresAt || Date.parse(accessExpiresAt) <= Date.now()) return c.json({ error: "access-code-expired" }, 401);
     }
 
     const keepReplacementValue = input ? 1 : raw.keepReplacement === true ? 1 : 0;
@@ -852,7 +895,6 @@ export function createApp() {
           .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, usesHashedScenes ? raw.productHash : null, now, now),
       ...references.map((reference) => c.env.DB.prepare("INSERT INTO job_support_references(id,job_id,position,original_name,asset_key) VALUES(?,?,?,?,NULL)").bind(reference.id, id, reference.position, reference.originalName)),
     ];
-    if (accessCodeId && !usesHashedScenes) metadata.push(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
 
     try {
       await c.env.DB.batch(metadata);
@@ -882,8 +924,6 @@ export function createApp() {
             if (!winner) continue;
             if (Number(winner.ready) !== 1) throw new Error("reservation-in-progress");
             duplicateScenes.push({ hash: scene.hash!, sourceName: scene.sourceName, jobId: winner.job_id, sceneId: winner.scene_id, jobStatus: winner.job_status, producerPosition: Number(winner.position) });
-            generationCount -= 5;
-            if (accessCodeId) await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-5),updated_at=? WHERE id=?").bind(now, accessCodeId).run();
             sceneResolved = true;
             break;
           }
@@ -906,7 +946,6 @@ export function createApp() {
             .bind(id, position, submitted.sourceName, submitted.hash, producer.classification, producer.jobId, producer.sceneId, producer.position, producer.status);
         });
         finalize.push(c.env.DB.prepare("UPDATE wash_scene_uniques SET ready=1 WHERE job_id=? AND ready=0").bind(id));
-        if (accessCodeId) finalize.unshift(c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?,'submit',?,?)").bind(crypto.randomUUID(), accessCodeId, id, -generationCount, quotaCycle, now));
         await c.env.DB.batch(finalize);
       }
     } catch (error) {
@@ -914,16 +953,12 @@ export function createApp() {
       if (submitKey && uniqueConflict) {
         const concurrent = await findExistingJob();
         if (concurrent && input) {
-          if (accessCodeId) await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-?),updated_at=? WHERE id=?").bind(generationCount, now, accessCodeId).run();
           const outcome = await ensureExistingJob(concurrent, input);
           return outcome === "conflict" ? c.json({ error: "idempotency-conflict" }, 409) : existingResponse(concurrent);
         }
       }
       if (usesHashedScenes) {
         try { await c.env.DB.prepare("UPDATE jobs SET status='stopped',stopped_at=?,updated_at=? WHERE id=? AND status='draft'").bind(now, now, id).run(); } catch { /* retain the original error */ }
-        if (quotaReserved && generationCount > 0) {
-          try { await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-?),updated_at=? WHERE id=?").bind(generationCount, now, accessCodeId).run(); } catch { /* retain the original error */ }
-        }
         try { await c.env.DB.prepare("DELETE FROM jobs WHERE id=?").bind(id).run(); } catch { /* stopped is safe if cleanup is unavailable */ }
         if (error instanceof Error && error.message === "reservation-in-progress") return c.json({ error: "reservation-in-progress" }, 409);
       }
@@ -1059,10 +1094,76 @@ export function createApp() {
     return c.json({ status: transition.to });
   });
 
+  const ownedSceneReview = (c: any) => c.env.DB.prepare(
+    "SELECT scenes.id,scenes.position,scenes.source_name,scenes.group_name,scene_reviews.automatic_text,scene_reviews.automatic_source,scene_reviews.prompt_snapshot,scene_reviews.manual_text,scene_reviews.updated_at FROM scenes JOIN jobs ON jobs.id=scenes.job_id LEFT JOIN scene_reviews ON scene_reviews.job_id=jobs.id AND scene_reviews.scene_id=scenes.id WHERE scenes.id=? AND jobs.id=? AND jobs.owner_id=?",
+  ).bind(c.req.param("sceneId"), c.req.param("jobId"), c.get("owner")).first() as Promise<SceneReviewRow | null>;
+
+  app.patch("/api/jobs/:jobId/scenes/:sceneId/review", async (c) => {
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ error: "invalid-json" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body) || typeof (body as { manualText?: unknown }).manualText !== "string") return c.json({ error: "manual-text-required" }, 400);
+    let manualText: string;
+    try { manualText = normalizeReviewText((body as { manualText: string }).manualText, 4000); }
+    catch { return c.json({ error: "manual-text-too-large", limit: 4000 }, 413); }
+    const row = await ownedSceneReview(c);
+    if (!row) return c.json({ error: "not-found" }, 404);
+    const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("jobId"), c.get("owner")).first<Record<string, unknown>>();
+    if (!job) return c.json({ error: "not-found" }, 404);
+    const now = new Date().toISOString();
+    const prompt = promptSnapshot(job);
+    const local = buildLocalSceneReview({ sceneName: row.group_name || row.source_name, taskName: String(job.display_name ?? job.id) });
+    await c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO UPDATE SET manual_text=excluded.manual_text,updated_at=excluded.updated_at")
+      .bind(c.req.param("jobId"), c.req.param("sceneId"), local, "local", prompt, manualText, now).run();
+    return c.json(sceneReviewJson({ ...row, manual_text: manualText, updated_at: now }, { automaticText: local, prompt, updatedAt: now }));
+  });
+
+  app.post("/api/jobs/:jobId/scenes/:sceneId/review/regenerate", async (c) => {
+    const row = await ownedSceneReview(c);
+    if (!row) return c.json({ error: "not-found" }, 404);
+    const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("jobId"), c.get("owner")).first<Record<string, unknown>>();
+    if (!job) return c.json({ error: "not-found" }, 404);
+    const now = new Date().toISOString();
+    const prompt = promptSnapshot(job);
+    const local = buildLocalSceneReview({ sceneName: row.group_name || row.source_name, taskName: String(job.display_name ?? job.id) });
+    await c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO NOTHING")
+      .bind(c.req.param("jobId"), c.req.param("sceneId"), local, "local", prompt, "", now).run();
+    if (!c.env.AI) return c.json({ error: "review-generation-unavailable" }, 503);
+    try {
+      const generation = c.env.AI.run("@cf/zai-org/glm-4.7-flash", {
+        messages: [
+          { role: "system", content: "只输出一段80字以内的中文家居买家评价。只描述画面、沙发、空间搭配和观感；不得编造物流、安装、售后、材质参数或商品事实。" },
+          { role: "user", content: `场景：${row.group_name || row.source_name}\n任务说明：${prompt || "无"}\n请润色评价。` },
+        ],
+        max_tokens: 160,
+      });
+      const result = await Promise.race([generation, new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("review-generation-timeout")), 12_000))]) as Record<string, unknown>;
+      const candidate = typeof result.response === "string" ? result.response : "";
+      const automaticText = normalizeReviewText(candidate, 2000);
+      if (!automaticText) throw new Error("review-generation-empty");
+      const updatedAt = new Date().toISOString();
+      const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='ai',updated_at=? WHERE job_id=? AND scene_id=?")
+        .bind(automaticText, updatedAt, c.req.param("jobId"), c.req.param("sceneId")).run();
+      if ((update.meta?.changes ?? 0) !== 1) throw new Error("review-update-failed");
+      return c.json(sceneReviewJson({ ...row, automatic_text: automaticText, automatic_source: "ai", updated_at: updatedAt }, { automaticText: local, prompt, updatedAt }));
+    } catch {
+      return c.json({ error: "review-generation-unavailable" }, 503);
+    }
+  });
+
   app.get("/api/jobs/:id", async (c) => {
     const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("id"), c.get("owner")).first<Record<string, unknown>>();
     if (!job) return c.json({ error: "not-found" }, 404);
     const steps = await c.env.DB.prepare("SELECT steps.*,scenes.position,scenes.source_name,scenes.group_name FROM steps JOIN scenes ON scenes.id=steps.scene_id WHERE steps.job_id=? ORDER BY scenes.position,steps.step_index").bind(c.req.param("id")).all<Record<string, unknown>>();
+    const scenes = await c.env.DB.prepare("SELECT scenes.id,scenes.position,scenes.source_name,scenes.group_name,scene_reviews.automatic_text,scene_reviews.automatic_source,scene_reviews.prompt_snapshot,scene_reviews.manual_text,scene_reviews.updated_at FROM scenes LEFT JOIN scene_reviews ON scene_reviews.job_id=scenes.job_id AND scene_reviews.scene_id=scenes.id WHERE scenes.job_id=? ORDER BY scenes.position").bind(c.req.param("id")).all<SceneReviewRow>();
+    const reviewPrompt = promptSnapshot(job);
+    const reviewUpdatedAt = String(job.updated_at ?? job.created_at ?? new Date().toISOString());
+    const missingReviews = scenes.results.filter((scene) => !scene.automatic_text);
+    if (missingReviews.length) await c.env.DB.batch(missingReviews.map((scene) => c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO NOTHING")
+      .bind(c.req.param("id"), scene.id, buildLocalSceneReview({ sceneName: scene.group_name || scene.source_name, taskName: String(job.display_name ?? job.id) }), "local", reviewPrompt, "", reviewUpdatedAt)));
+    const sceneReviews = scenes.results.map((scene) => {
+      const local = buildLocalSceneReview({ sceneName: scene.group_name || scene.source_name, taskName: String(job.display_name ?? job.id) });
+      return sceneReviewJson(scene, { automaticText: local, prompt: reviewPrompt, updatedAt: reviewUpdatedAt });
+    });
     const queue = job.status === "queued" ? await c.env.DB.prepare("SELECT queue_position FROM (SELECT id,ROW_NUMBER() OVER (ORDER BY priority DESC,COALESCE(last_claimed_at,created_at),created_at) AS queue_position FROM jobs WHERE status='queued') WHERE id=?").bind(c.req.param("id")).first<{ queue_position: number }>() : null;
     const queueInfo = { position: queue?.queue_position ?? null, outputsAhead: queue ? Math.max(0, Number(queue.queue_position)-1) : 0, estimatedWaitSeconds: queue ? Math.max(0, Number(queue.queue_position)-1)*75 : 0 };
     if (job.task_type === "image_generation" || job.task_type === "image_reference_edit") {
@@ -1072,26 +1173,18 @@ export function createApp() {
         resultAvailable: (!step.result_expires_at || Date.now() < Date.parse(String(step.result_expires_at))) && step.status === "succeeded" && !!step.result_asset_key,
         expiresAt: step.result_expires_at ?? null, expired: !!step.result_expires_at && Date.now() >= Date.parse(String(step.result_expires_at)), reviewStatus: step.review_status ?? "unreviewed",
       }));
-      return c.json({ job, steps: steps.results, outputs, queue: queueInfo });
+      return c.json({ job, steps: steps.results, outputs, queue: queueInfo, sceneReviews });
     }
-    return c.json({ job, steps: steps.results, queue: queueInfo });
+    return c.json({ job, steps: steps.results, queue: queueInfo, sceneReviews });
   });
 
   app.post("/api/image-jobs/:jobId/steps/:stepId/retry", async (c) => {
     const { jobId, stepId } = c.req.param();
-    const accessCodeId = c.get("accessCodeId"), now = new Date().toISOString();
-    let cycleNumber: number | null = null;
-    if (c.get("actorKind") === "customer") {
-      const quota = await c.env.DB.prepare("UPDATE access_codes SET quota_used=quota_used+1,updated_at=? WHERE id=? AND status='active' AND expires_at>? AND quota_used+1<=quota_total RETURNING cycle_number").bind(now, accessCodeId, now).first<{ cycle_number: number }>();
-      if (!quota) return c.json({ error: "quota-insufficient-or-code-expired" }, 402);
-      cycleNumber = quota.cycle_number;
-    }
+    const now = new Date().toISOString();
     const update = await c.env.DB.prepare("UPDATE steps SET status='pending',error=NULL,finished_at=NULL,lease_until=NULL,claim_token=NULL,terminal_token=NULL,terminal_outcome=NULL,next_attempt_at=NULL WHERE id=? AND job_id=? AND status='failed' AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND owner_id=? AND task_type IN ('image_generation','image_reference_edit'))").bind(stepId, jobId, jobId, c.get("owner")).run();
     if ((update.meta?.changes ?? 0) !== 1) {
-      if (accessCodeId) await c.env.DB.prepare("UPDATE access_codes SET quota_used=MAX(0,quota_used-1),updated_at=? WHERE id=?").bind(now, accessCodeId).run();
       return c.json({ error: "not-retryable" }, 409);
     }
-    if (accessCodeId) await c.env.DB.prepare("INSERT INTO quota_ledger(id,access_code_id,job_id,step_id,delta,reason,cycle_number,created_at) VALUES(?,?,?,?, -1, 'manual_retry', ?, ?)").bind(crypto.randomUUID(), accessCodeId, jobId, stepId, cycleNumber, now).run();
     await c.env.DB.prepare("UPDATE jobs SET status='queued',updated_at=? WHERE id=?").bind(now, jobId).run();
     return c.json({ id: stepId, status: "pending" });
   });

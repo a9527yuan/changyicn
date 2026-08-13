@@ -78,7 +78,7 @@ describe("upload worker settlement", () => {
 });
 
 describe("WashStudio", () => {
-  it("scans locally without API calls, sorts scenes naturally, and previews exactly five formal outputs", async () => {
+  it("scans locally without API calls, sorts scenes naturally, and previews replacement, front, side, and wide outputs", async () => {
     const api = apiMock();
     render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} />);
 
@@ -91,8 +91,10 @@ describe("WashStudio", () => {
     const names = within(list).getAllByTestId("scene-name").map((node) => node.textContent);
     expect(names).toEqual(["2.jpg", "10.jpg"]);
     const confirmation = screen.getByLabelText("执行确认");
-    expect(within(confirmation).getByText("预计调用 10 次")).toBeInTheDocument();
-    for (const label of ["替换基础", "正面", "侧面", "近景", "远景"]) expect(within(confirmation).getByText(label)).toBeInTheDocument();
+    expect(within(confirmation).getByText("预计调用 8 次")).toBeInTheDocument();
+    for (const label of ["替换基础", "正面", "侧面", "远景"]) expect(within(confirmation).getByText(label)).toBeInTheDocument();
+    expect(within(confirmation).queryByText("近景")).not.toBeInTheDocument();
+    expect(within(confirmation).getByText("2_02_侧面.png")).toBeInTheDocument();
     expect(confirmation).not.toHaveTextContent("左45");
     expect(confirmation).not.toHaveTextContent("右45");
   });

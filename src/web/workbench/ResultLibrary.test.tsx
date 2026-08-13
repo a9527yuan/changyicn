@@ -105,6 +105,17 @@ describe("ResultLibrary", () => {
     vi.restoreAllMocks();
   });
 
+  it("shows real queue progress for library batch downloads", async () => {
+    const api = {
+      listResults: vi.fn().mockResolvedValue([summary()]),
+      getTask: vi.fn().mockResolvedValue(detail()),
+      fetchResult: vi.fn(() => new Promise<Blob>(() => undefined)),
+    };
+    render(<ResultLibrary api={api} selectedJobId="job-1" downloadEnvironment={{ saveBlob: vi.fn() }} />);
+    fireEvent.click(await screen.findByRole("button", { name: "批量下载" }));
+    expect(await screen.findByText("0 / 4")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "暂停下载" })).toBeInTheDocument();
+  });
   it("uses one observer, loads only near-viewport previews, and revokes URLs on task switch and unmount", async () => {
     const fetchResult = vi.fn().mockResolvedValue(new Blob(["png"], { type: "image/png" }));
     const api = {

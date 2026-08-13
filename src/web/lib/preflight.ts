@@ -1,4 +1,4 @@
-import { buildScenePlan, naturalCompare, safeGroupName } from "../../shared/naming";
+import { BATCH_OUTPUT_COUNT, buildScenePlan, naturalCompare, safeGroupName } from "../../shared/naming";
 
 export function isSupportedImage(name: string): boolean {
   return /\.(png|jpe?g|webp)$/i.test(name);
@@ -29,7 +29,7 @@ export function buildPreflight(sourceNames: string[]) {
     folders: sorted.map(safeGroupName),
     files: sorted.map((name) => buildScenePlan(name, false).slice(1).map((step) => step.outputName)),
     replacementCalls: sorted.length,
-    angleCalls: sorted.length * 4,
-    totalCalls: sorted.length * 5,
+    angleCalls: sorted.length * (BATCH_OUTPUT_COUNT - 1),
+    totalCalls: sorted.length * BATCH_OUTPUT_COUNT,
   };
 }

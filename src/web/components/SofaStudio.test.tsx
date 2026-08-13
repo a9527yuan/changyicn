@@ -53,6 +53,7 @@ describe("SofaStudio", () => {
     expect(screen.getByRole("region", { name: "严格替换规则" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "场景队列" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "批量生成操作栏" })).toBeInTheDocument();
+    expect(screen.getByText(/共 4 张/)).toBeInTheDocument();
   });
 
   it("keeps confirmation disabled before preflight", () => {

@@ -1,0 +1,121 @@
+import { describe, expect, it, vi } from "vitest";
+import { createApp } from "./router";
+
+type ReviewRow = {
+  automatic_text: string;
+  automatic_source: "local" | "ai";
+  prompt_snapshot: string;
+  manual_text: string;
+  updated_at: string;
+};
+
+class SceneReviewDb {
+  readonly job = {
+    id: "job-1", owner_id: "owner", status: "completed", task_type: "sofa_pipeline",
+    display_name: "客厅批次", custom_instructions: "保持沙发颜色不变", prompt: null,
+    updated_at: "2026-08-13T00:00:00.000Z", created_at: "2026-08-13T00:00:00.000Z",
+  };
+  readonly scene = { id: "scene-1", job_id: "job-1", position: 1, source_name: "奶油风客厅.png", group_name: "奶油风客厅" };
+  review: ReviewRow | null = null;
+
+  prepare(sql: string) {
+    const statement = {
+      args: [] as unknown[],
+      bind: (...args: unknown[]) => { statement.args = args; return statement; },
+      first: async () => {
+        if (sql.startsWith("SELECT * FROM jobs WHERE id=? AND owner_id=?")) {
+          return statement.args[0] === this.job.id && statement.args[1] === this.job.owner_id ? this.job : null;
+        }
+        if (sql.includes("FROM scenes JOIN jobs") && sql.includes("LEFT JOIN scene_reviews")) {
+          if (statement.args[0] !== this.scene.id || statement.args[1] !== this.job.id || statement.args[2] !== this.job.owner_id) return null;
+          return { ...this.scene, ...this.review };
+        }
+        return null;
+      },
+      all: async () => {
+        if (sql.includes("FROM steps JOIN scenes")) return { results: [] };
+        if (sql.includes("FROM scenes LEFT JOIN scene_reviews")) return { results: [{ ...this.scene, ...this.review }] };
+        return { results: [] };
+      },
+      run: async () => {
+        if (sql.startsWith("INSERT INTO scene_reviews")) {
+          const [, , automaticText, automaticSource, promptSnapshot, manualText, updatedAt] = statement.args;
+          if (sql.includes("DO UPDATE SET manual_text")) {
+            this.review = {
+              automatic_text: this.review?.automatic_text ?? String(automaticText),
+              automatic_source: this.review?.automatic_source ?? automaticSource as "local" | "ai",
+              prompt_snapshot: this.review?.prompt_snapshot ?? String(promptSnapshot),
+              manual_text: String(manualText), updated_at: String(updatedAt),
+            };
+          } else if (!this.review) {
+            this.review = { automatic_text: String(automaticText), automatic_source: automaticSource as "local" | "ai", prompt_snapshot: String(promptSnapshot), manual_text: String(manualText), updated_at: String(updatedAt) };
+          }
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("UPDATE scene_reviews SET automatic_text")) {
+          if (!this.review) return { meta: { changes: 0 } };
+          this.review = { ...this.review, automatic_text: String(statement.args[0]), automatic_source: "ai", updated_at: String(statement.args[1]) };
+          return { meta: { changes: 1 } };
+        }
+        return { meta: { changes: 0 } };
+      },
+    };
+    return statement;
+  }
+
+  async batch(statements: Array<{ run(): Promise<unknown> }>) {
+    for (const statement of statements) await statement.run();
+    return [];
+  }
+}
+
+const request = (path: string, init: RequestInit = {}, DB = new SceneReviewDb(), AI?: { run: ReturnType<typeof vi.fn> }) => createApp().request(path, {
+  ...init,
+  headers: { Authorization: "Bearer owner", ...(init.headers ?? {}) },
+}, { OWNER_KEY: "owner", BRIDGE_KEY: "bridge", DB, AI } as never);
+
+describe("scene review routes", () => {
+  it("returns and persists an immediate local review with the task prompt snapshot", async () => {
+    const DB = new SceneReviewDb();
+    const response = await request("/api/jobs/job-1", {}, DB);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ sceneReviews: [{
+      sceneId: "scene-1", groupName: "奶油风客厅", automaticSource: "local",
+      automaticText: expect.stringContaining("奶油风客厅"), promptSnapshot: "保持沙发颜色不变", manualText: "",
+    }] });
+    expect(DB.review?.automatic_source).toBe("local");
+  });
+
+  it("saves manual text for an owned scene and rejects oversized text", async () => {
+    const DB = new SceneReviewDb();
+    const saved = await request("/api/jobs/job-1/scenes/scene-1/review", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ manualText: "  布料质感很好  " }),
+    }, DB);
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ sceneId: "scene-1", manualText: "布料质感很好" });
+
+    const oversized = await request("/api/jobs/job-1/scenes/scene-1/review", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ manualText: "长".repeat(4001) }),
+    }, DB);
+    expect(oversized.status).toBe(413);
+    expect(DB.review?.manual_text).toBe("布料质感很好");
+  });
+
+  it("replaces the automatic review only after valid AI text succeeds", async () => {
+    const DB = new SceneReviewDb();
+    await request("/api/jobs/job-1", {}, DB);
+    const original = DB.review?.automatic_text;
+    const AI = { run: vi.fn().mockResolvedValueOnce({ response: "这张客厅图的光线柔和，沙发融入空间很自然。" }).mockResolvedValueOnce({ response: "   " }) };
+
+    const success = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", { method: "POST" }, DB, AI);
+    expect(success.status).toBe(200);
+    expect(await success.json()).toMatchObject({ automaticSource: "ai", automaticText: expect.stringContaining("光线柔和") });
+    const aiText = DB.review?.automatic_text;
+    expect(aiText).not.toBe(original);
+
+    const empty = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", { method: "POST" }, DB, AI);
+    expect(empty.status).toBe(503);
+    expect(DB.review?.automatic_text).toBe(aiText);
+  });
+});

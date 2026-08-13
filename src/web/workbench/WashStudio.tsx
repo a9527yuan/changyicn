@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { buildScenePlan, naturalCompare } from "../../shared/naming";
+import { BATCH_OUTPUT_COUNT, BATCH_OUTPUTS, buildScenePlan, naturalCompare } from "../../shared/naming";
 import type { CreateBatchJobInput, CreatedBatchJob, DuplicateBatchScene } from "./types";
 import { DRAFT_SCHEMA_VERSION, createDraftStore, sha256Blob, type DraftImageAsset, type DraftStore, type WashDraft } from "./draft-store";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 export const BATCH_UPLOAD_CONCURRENCY = 3;
-const OUTPUT_LABELS = ["替换基础", "正面", "侧面", "近景", "远景"] as const;
+const OUTPUT_LABELS = BATCH_OUTPUTS.map((output) => ({
+  number: output.angleNumber,
+  label: output.kind === "replace" ? "替换基础" : output.angleName,
+}));
 const SUPPORTED_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
 
 export type WashStudioApi = {
@@ -627,12 +630,12 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
 
     <section className="wash-panel wash-submit-panel">
       <header><span>03</span><div><h2>本地预检与提交</h2><p>“扫描并预览”只在本机验证，不会调用 API 或创建输出。</p></div></header>
-      <div className="fixed-output-strip" aria-label="固定输出">{OUTPUT_LABELS.map((label, index) => <span key={label}><b>{String(index).padStart(2, "0")}</b>{label}</span>)}</div>
+      <div className="fixed-output-strip" aria-label="固定输出">{OUTPUT_LABELS.map((output) => <span key={output.number}><b>{output.number}</b>{output.label}</span>)}</div>
       {duplicateNames.size ? <p className="field-error">场景文件名不能重复：{[...duplicateNames].join("、")}</p> : null}
       {hashConflicts.length ? <p className="field-error">草稿存在跨集合重复图片：{hashConflicts.join("；")}</p> : null}
       <button className="wash-scan-button" type="button" onClick={scan} disabled={!canScan}>扫描并预览</button>
       {stage === "confirm" ? <section className="wash-confirm" aria-label="执行确认">
-        <div><p className="eyebrow">CONFIRM</p><h3>确认正式提交</h3><p>已选 {selectedScenes.length} 个场景，每个场景固定生成 5 张。</p><strong>预计调用 {selectedScenes.length * 5} 次</strong><div className="wash-confirm-outputs">{OUTPUT_LABELS.map((label) => <span key={label}>{label}</span>)}</div></div>
+        <div><p className="eyebrow">CONFIRM</p><h3>确认正式提交</h3><p>已选 {selectedScenes.length} 个场景，每个场景固定生成 {BATCH_OUTPUT_COUNT} 张。</p><strong>预计调用 {selectedScenes.length * BATCH_OUTPUT_COUNT} 次</strong><div className="wash-confirm-outputs">{OUTPUT_LABELS.map((output) => <span key={output.number}>{output.label}</span>)}</div></div>
         <div className="wash-preview-list">{selectedScenes.map((scene) => <article key={scene.localId}><b>{scene.name}</b>{buildScenePlan(scene.name, true).map((step) => <small key={step.kind}>{step.outputName}</small>)}</article>)}</div>
         {!contractLocked ? <button className="primary-action" type="button" disabled={busy || hashConflicts.length > 0} onClick={() => void execute()}>{busy ? "正在上传…" : "确认执行"}</button> : null}
       </section> : null}

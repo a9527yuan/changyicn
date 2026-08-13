@@ -21,7 +21,7 @@ describe("preflight helpers", () => {
 
   it("reports exact calls and planned folders without doing I/O", () => {
     const result = buildPreflight(["001.png", "客厅A.jpg"]);
-    expect(result).toMatchObject({ sceneCount: 2, folders: ["001", "客厅A"], replacementCalls: 2, angleCalls: 8, totalCalls: 10 });
-    expect(result.files[0]).toHaveLength(4);
+    expect(result).toMatchObject({ sceneCount: 2, folders: ["001", "客厅A"], replacementCalls: 2, angleCalls: 6, totalCalls: 8 });
+    expect(result.files[0]).toHaveLength(3);
   });
 });

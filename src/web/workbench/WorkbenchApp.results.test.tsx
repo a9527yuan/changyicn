@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkbenchApp } from "./WorkbenchApp";
 
@@ -47,7 +47,7 @@ describe("WorkbenchApp merged result route", () => {
 
     expect(await screen.findByRole("heading", { name: "真实完成任务" })).toBeInTheDocument();
     expect(await screen.findByRole("img", { name: "server.png" })).toHaveAttribute("src", "blob:real-result");
-    expect(screen.getByText("侧面")).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "实时结果画廊" })).getByText("侧面")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "下载当前图片" })).toHaveAttribute("download", "server.png");
     expect(window.location.hash).toBe("#/results/job-1");
   });

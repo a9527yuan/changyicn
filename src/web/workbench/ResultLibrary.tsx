@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { PreviewQueue } from "../lib/preview-queue";
 import {
-  downloadResultGroups,
+  createResultDownloadQueue,
   downloadSingleResult,
   sanitizeWindowsFilename,
   type DownloadEnvironment,
@@ -9,6 +9,8 @@ import {
   type DownloadOutput,
 } from "../lib/stream-download";
 import { WorkbenchApiError } from "../lib/workbench-api";
+import { createDownloadController } from "../lib/download-controller";
+import { DownloadStatus } from "./DownloadStatus";
 import type { ResultFilter, ResultSummaryGroup, TaskDetail, TaskStatus } from "./types";
 
 type ResultLibraryApi = {
@@ -187,7 +189,7 @@ export function ResultLibrary({
   const previewQueueRef = useRef(new PreviewQueue(4));
   const objectUrlsRef = useRef(new Set<string>());
   const loadPreviewRef = useRef<(key: string, jobId: string, stepId: string, retry?: boolean) => void>(() => undefined);
-
+  const downloadController = useMemo(() => createDownloadController({ name: "结果库下载", createQueue: (inputs) => createResultDownloadQueue(inputs, (jobId, stepId, signal) => api.fetchResult(jobId, stepId, signal), downloadEnvironment) }), [api, downloadEnvironment]);
   const revokePreviews = () => {
     for (const url of objectUrlsRef.current) URL.revokeObjectURL(url);
     objectUrlsRef.current.clear();
@@ -281,18 +283,13 @@ export function ResultLibrary({
   };
   const downloadGroups = async (groups: LibraryScene[]) => {
     setNotice("");
-    try {
-      const result = await downloadResultGroups(groups, fetchResult, {
-        ...downloadEnvironment,
-        notify: (message) => {
-          downloadEnvironment?.notify?.(message);
-          setNotice(message);
-        },
-      });
-      if (result.groupCount === 0) setNotice("没有可下载的结果");
-    } catch (reason) {
-      setNotice(reason instanceof Error ? reason.message : "下载失败");
-    }
+    const inputs = groups.flatMap((group) => group.outputs
+      .filter((output) => output.downloadable && !output.expired)
+      .map((output) => ({ id: `${output.jobId}:${output.stepId}`, groupName: group.name, jobId: output.jobId, stepId: output.stepId, fileName: output.fileName, order: output.order, downloadable: output.downloadable, expired: output.expired })));
+    if (inputs.length === 0) { setNotice("没有可下载的结果"); return; }
+    await downloadController.start(inputs);
+    const failed = downloadController.getSnapshot().failed;
+    if (failed > 0) setNotice(`${failed} 个结果下载失败，可仅重试失败项`);
   };
 
   return (
@@ -317,6 +314,7 @@ export function ResultLibrary({
       </header>
 
       {notice ? <p className="result-notice" role="status">{notice}</p> : null}
+      <DownloadStatus controller={downloadController} />
       {state === "loading" ? <p role="status">正在读取结果…</p> : null}
       {state === "error" ? <section className="connection-state compact" role="alert"><h2>结果库连接中断</h2><p>{error}</p><button type="button" onClick={() => setReloadKey((value) => value + 1)}>重试加载</button></section> : null}
       {state === "ready" && jobs.length === 0 ? <section className="empty-panel"><h2>暂无结果</h2><p>当前筛选下没有真实任务结果。</p></section> : null}

@@ -118,30 +118,58 @@ function Resolve-MihomoRuntimeConfig {
             continue
         }
 
+        $configPaths = @()
         try {
-            $configPath = Get-MihomoConfigPathFromCommandLine `
+            $configPaths += Get-MihomoConfigPathFromCommandLine `
                 -CommandLine $process.CommandLine
-            $yaml = [string](& $ReadConfig $configPath)
-            if ([string]::IsNullOrWhiteSpace($yaml)) {
-                throw "Mihomo runtime config could not be read."
-            }
-
-            $controllerUrl = Get-MihomoTopLevelScalar `
-                -Yaml $yaml `
-                -Name "external-controller"
-            $secret = Get-MihomoTopLevelScalar -Yaml $yaml -Name "secret"
-            if ($controllerUrl -notmatch '^https?://') {
-                $controllerUrl = "http://$controllerUrl"
-            }
-
-            $validCandidates += [pscustomobject]@{
-                ConfigPath = $configPath
-                ControllerUrl = $controllerUrl
-                Secret = $secret
-            }
         }
         catch {
             continue
+        }
+        try {
+            $dataMatches = [regex]::Matches(
+                $process.CommandLine,
+                '(?:^|\s)-d\s+(?:"(?<q>[^"]+)"|(?<u>\S+))'
+            )
+            if ($dataMatches.Count -ne 1) { throw "invalid -d" }
+            $dataDirectory = if ($dataMatches[0].Groups["q"].Success) {
+                $dataMatches[0].Groups["q"].Value
+            } else { $dataMatches[0].Groups["u"].Value }
+            $persistentConfig = Join-Path `
+                -Path $dataDirectory `
+                -ChildPath "config.yaml"
+            if ($configPaths -notcontains $persistentConfig) {
+                $configPaths += $persistentConfig
+            }
+        }
+        catch {
+        }
+
+        foreach ($configPath in $configPaths) {
+            try {
+                $yaml = [string](& $ReadConfig $configPath)
+                if ([string]::IsNullOrWhiteSpace($yaml)) {
+                    throw "Mihomo config could not be read."
+                }
+
+                $controllerUrl = Get-MihomoTopLevelScalar `
+                    -Yaml $yaml `
+                    -Name "external-controller"
+                $secret = Get-MihomoTopLevelScalar -Yaml $yaml -Name "secret"
+                if ($controllerUrl -notmatch '^https?://') {
+                    $controllerUrl = "http://$controllerUrl"
+                }
+
+                $validCandidates += [pscustomobject]@{
+                    ConfigPath = $configPath
+                    ControllerUrl = $controllerUrl
+                    Secret = $secret
+                }
+                break
+            }
+            catch {
+                continue
+            }
         }
     }
 

@@ -16,11 +16,11 @@ describe("job state transitions", () => {
     expect(store.claimNext()).toBeNull();
   });
 
-  it("claims replacement then four angles before moving to next scene", () => {
+  it("claims replacement then three angles before moving to next scene", () => {
     const { store, job } = seededStore();
     store.confirm(job.id);
     const claimed: string[] = [];
-    for (let index = 0; index < 6; index += 1) {
+    for (let index = 0; index < 5; index += 1) {
       const step = store.claimNext();
       expect(step).not.toBeNull();
       claimed.push(`${step!.sourceName}:${step!.kind}`);
@@ -30,7 +30,6 @@ describe("job state transitions", () => {
       "001.png:replace",
       "001.png:front",
       "001.png:side",
-      "001.png:close",
       "001.png:wide",
       "002.png:replace",
     ]);
@@ -63,7 +62,7 @@ describe("job state transitions", () => {
     expect(nextScene.sourceName).toBe("002.png");
     expect(nextScene.kind).toBe("replace");
     store.complete(nextScene.id, "scene2-replace.png");
-    for (let i = 0; i < 4; i += 1) { const step = store.claimNext()!; store.complete(step.id, `scene2-${i}.png`); }
-    expect(store.summary(job.id)).toMatchObject({ status: "completed", failed: 1, skipped: 4, succeeded: 5 });
+    for (let i = 0; i < 3; i += 1) { const step = store.claimNext()!; store.complete(step.id, `scene2-${i}.png`); }
+    expect(store.summary(job.id)).toMatchObject({ status: "completed", failed: 1, skipped: 3, succeeded: 4 });
   });
 });

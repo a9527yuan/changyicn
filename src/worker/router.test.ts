@@ -1,3 +1,4 @@
+import { verify } from "hono/jwt";
 import { describe, expect, it } from "vitest";
 import { createApp } from "./router";
 
@@ -44,10 +45,6 @@ describe("worker access boundaries", () => {
               id: "code-1", principal_id: "customer-1", principal_status: "active",
               status: "active", expires_at: "2099-01-01T00:00:00.000Z", active_device_hash: null,
             };
-            if (sql.startsWith("UPDATE access_codes SET quota_used=quota_used+")) {
-              statements.push({ sql, args: this.args });
-              return { cycle_number: 1, expires_at: "2099-01-01T00:00:00.000Z" };
-            }
             return null;
           },
           async run() { statements.push({ sql, args: this.args }); return { meta: { changes: 1 } }; },
@@ -63,7 +60,7 @@ describe("worker access boundaries", () => {
     }, { OWNER_KEY: "owner", BRIDGE_KEY: "bridge", DB } as never);
     expect(response.status).toBe(201);
     expect(statements.some(({ sql, args }) => sql.startsWith("INSERT INTO jobs") && args.includes("customer-1"))).toBe(true);
-    expect(statements.some(({ sql, args }) => sql.startsWith("UPDATE access_codes SET quota_used=quota_used+") && args.includes(5))).toBe(true);
+    expect(statements.some(({ sql }) => sql.includes("quota_used") || sql.startsWith("INSERT INTO quota_ledger"))).toBe(false);
   });
   it("reports the owner credential as an administrator session", async () => {
     const response = await createApp().request("/api/session", {
@@ -140,6 +137,7 @@ class AuthSessionDb {
   bridgeStatus: Record<string, unknown> | null = null;
   legacyActor: "staff" | "customer" | null = null;
   failRevoke = false;
+  failRead = false;
 
   prepare(sql: string) {
     const statement = {
@@ -151,6 +149,7 @@ class AuthSessionDb {
       first: async () => {
         if (sql.includes("FROM bridge_status")) return this.bridgeStatus;
         if (sql.includes("FROM auth_sessions")) {
+          if (this.failRead) throw new Error("simulated session read failure");
           const [tokenHash, now] = statement.args.map(String);
           const session = this.sessions.get(tokenHash);
           if (!session || session.revoked_at || session.expires_at <= now) return null;
@@ -238,9 +237,10 @@ class AuthSessionDb {
 
 describe("unified web sessions", () => {
   const configuredSecret = ["fixture", "owner", "secret"].join(":");
+  const canvasSecret = "canvas-sso-secret-that-is-at-least-32-characters";
   const setup = () => {
     const DB = new AuthSessionDb();
-    const sessionEnv = { OWNER_KEY: configuredSecret, BRIDGE_KEY: "bridge", DB } as never;
+    const sessionEnv = { OWNER_KEY: configuredSecret, BRIDGE_KEY: "bridge", CANVAS_SSO_SECRET: canvasSecret, DB } as never;
     return { app: createApp(), DB, env: sessionEnv };
   };
   const login = (context: ReturnType<typeof setup>) => context.app.request("/api/auth/login", {
@@ -345,6 +345,135 @@ describe("unified web sessions", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ kind: "admin", ownerId: "owner" });
+  });
+
+  it("issues an infinite canvas ticket for an administrator session cookie", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    }, context.env);
+
+    expect(response.status).toBe(200);
+    const body = await response.json() as { ticket: string; expiresAt: string };
+    expect(body.expiresAt).toEqual(expect.any(String));
+    await expect(verify(body.ticket, canvasSecret, "HS256")).resolves.toMatchObject({
+      aud: "infinite-canvas",
+      role: "admin",
+    });
+  });
+
+  it.each([
+    ["missing credentials", {}],
+    ["owner bearer credentials", { Authorization: `Bearer ${configuredSecret}` }],
+    ["staff credentials", { "X-Staff-Code": "STAFF1", "X-Device-Id": "staff-browser" }],
+    ["customer credentials", { "X-Access-Code": "CUSTOMER1", "X-Device-Id": "customer-browser" }],
+  ])("rejects %s when issuing an infinite canvas ticket", async (_label, headers) => {
+    const context = setup();
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers,
+    }, context.env);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "admin-required" });
+  });
+
+  it("rejects invalid and expired administrator session cookies for canvas tickets", async () => {
+    const invalidContext = setup();
+    const invalid = await invalidContext.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: `changyi_session=${"i".repeat(43)}` },
+    }, invalidContext.env);
+
+    const expiredContext = setup();
+    const loggedIn = await login(expiredContext);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+    const stored = [...expiredContext.DB.sessions.values()][0];
+    if (stored) stored.expires_at = "2000-01-01T00:00:00.000Z";
+    const expired = await expiredContext.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    }, expiredContext.env);
+
+    expect(invalid.status).toBe(403);
+    expect(await invalid.json()).toEqual({ error: "admin-required" });
+    expect(expired.status).toBe(403);
+    expect(await expired.json()).toEqual({ error: "admin-required" });
+  });
+
+  it.each([
+    { Authorization: `Bearer ${configuredSecret}` },
+    { "X-Staff-Code": "STAFF1", "X-Device-Id": "staff-browser" },
+    { "X-Access-Code": "CUSTOMER1", "X-Device-Id": "customer-browser" },
+  ])("rejects explicit legacy credentials even alongside an administrator cookie", async (legacyHeaders) => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie, ...legacyHeaders } as unknown as Record<string, string>,
+    }, context.env);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "admin-required" });
+  });
+
+  it.each([
+    { Origin: "https://attacker.invalid" },
+    { "Sec-Fetch-Site": "cross-site" },
+  ])("rejects cross-site administrator cookie requests for canvas tickets", async (crossSiteHeaders) => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie, ...crossSiteHeaders } as unknown as Record<string, string>,
+    }, context.env);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "cross-site-request" });
+  });
+
+  it.each([
+    ["missing secret", undefined],
+    ["short secret", "short-secret"],
+  ])("returns canvas SSO unavailable for a %s without exposing it", async (_label, invalidSecret) => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+    (context.env as { CANVAS_SSO_SECRET?: string }).CANVAS_SSO_SECRET = invalidSecret;
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    }, context.env);
+    const text = await response.text();
+
+    expect(response.status).toBe(503);
+    expect(JSON.parse(text)).toEqual({ error: "canvas-sso-unavailable" });
+    if (invalidSecret) expect(text).not.toContain(invalidSecret);
+  });
+
+  it("returns canvas SSO unavailable when session storage fails", async () => {
+    const context = setup();
+    const loggedIn = await login(context);
+    const cookie = (loggedIn.headers.get("set-cookie") ?? "").split(";")[0];
+    context.DB.failRead = true;
+
+    const response = await context.app.request("/api/canvas/sso-ticket", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    }, context.env);
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "canvas-sso-unavailable" });
   });
 
   it("allows cookie sessions to read bridge status and image models", async () => {
@@ -781,10 +910,10 @@ describe('full workbench batch extensions', () => {
     })), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never);
     expect(response.status).toBe(201);
     expect((await response.json() as any).newScenes.map((scene: any) => scene.sourceName)).toEqual(['20.png', '31.png']);
-    expect(DB.steps.size).toBe(10);
+    expect(DB.steps.size).toBe(8);
   });
 
-  it('reserves only the ten new scenes from a 20..40 overlap and creates fifty steps', async () => {
+  it('reserves only the ten new scenes from a 20..40 overlap and creates forty steps', async () => {
     const DB = new Task3Db(); DB.customerAccess = true; const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
     const hash = (value: number) => value.toString(16).padStart(64, '0');
     const customerHeaders = { 'X-Access-Code': 'CUSTOMER', 'X-Device-Id': 'browser' };
@@ -798,7 +927,7 @@ describe('full workbench batch extensions', () => {
     expect(response.status).toBe(201);
     expect(body.newScenes).toHaveLength(10);
     expect(body.duplicateScenes).toHaveLength(11);
-    expect(DB.steps.size - before).toBe(50);
+    expect(DB.steps.size - before).toBe(40);
     const afterCreate = DB.steps.size;
     const retry = await customerSubmit('overlap', 20, 40); const retryBody = await retry.json() as any;
     expect(retry.status).toBe(200);
@@ -810,8 +939,7 @@ describe('full workbench batch extensions', () => {
     const stableRetry = await customerSubmit('overlap', 20, 40);
     expect(stableRetry.status).toBe(200);
     expect(await stableRetry.json()).toEqual(body);
-    const quotaWrites = DB.statements.filter(({ sql }) => sql.startsWith('UPDATE access_codes SET quota_used=quota_used+'));
-    expect(quotaWrites.at(-1)?.args[0]).toBe(50);
+    expect(DB.statements.some(({ sql }) => sql.includes('quota_used') || sql.startsWith('INSERT INTO quota_ledger'))).toBe(false);
   });
 
   it('dedupes reordered scenes, treats another product as new, and reserves a concurrent triple once', async () => {
@@ -830,16 +958,16 @@ describe('full workbench batch extensions', () => {
     expect(bodies.flatMap((body) => body.duplicateScenes)).toHaveLength(1);
   });
 
-  it('compensates quota and removes reservations when the customer ledger write fails', async () => {
+  it('creates a customer task without touching the legacy quota ledger', async () => {
     const DB = new Task3Db(); DB.customerAccess = true; DB.failQuotaLedger = true;
     const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
     const response = await createApp().request('/api/jobs', task3Request(task3Input({
       productHash: 'a'.repeat(64), scenes: [{ name: 'one.png', hash: '1'.repeat(64) }], supportReferences: [],
     }), { 'X-Access-Code': 'CUSTOMER', 'X-Device-Id': 'browser' }), env);
-    expect(response.status).toBe(500);
-    expect(DB.statements.some(({ sql, args }) => sql.startsWith('UPDATE access_codes SET quota_used=MAX') && args.includes(5))).toBe(true);
-    expect(DB.uniques.size).toBe(0);
-    expect([...DB.jobs.values()].some((job) => job.status === 'draft')).toBe(false);
+    expect(response.status).toBe(201);
+    expect(DB.statements.some(({ sql }) => sql.includes('quota_used') || sql.startsWith('INSERT INTO quota_ledger'))).toBe(false);
+    expect(DB.uniques.size).toBe(1);
+    expect([...DB.jobs.values()].some((job) => job.status === 'draft')).toBe(true);
   });
 
   it('does not accept an unfinished producer and reserves after that producer fails', async () => {
@@ -901,13 +1029,13 @@ describe('full workbench batch extensions', () => {
     expect([...DB.jobs.values()].filter((job) => job.id !== 'winner').every((job) => job.status !== 'draft')).toBe(true);
   });
 
-  it('creates idempotently with fixed five steps and ordered support metadata', async () => {
+  it('creates idempotently with fixed four steps and ordered support metadata', async () => {
     const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
     const first = await createApp().request('/api/jobs', task3Request(task3Input()), env);
     const second = await createApp().request('/api/jobs', task3Request(task3Input()), env);
     const one = await first.json() as any; const two = await second.json() as any;
     expect(first.status).toBe(201); expect(second.status).toBe(200); expect(two.id).toBe(one.id);
-    expect(DB.statements.filter(({ sql }) => sql.startsWith('INSERT INTO steps'))).toHaveLength(5);
+    expect(DB.statements.filter(({ sql }) => sql.startsWith('INSERT INTO steps'))).toHaveLength(4);
     expect(one.references).toEqual([
       { id: expect.any(String), position: 0, originalName: 'structure-b.png' },
       { id: expect.any(String), position: 1, originalName: 'structure-a.png' },
@@ -921,7 +1049,7 @@ describe('full workbench batch extensions', () => {
     const response = await createApp().request('/api/jobs', task3Request(task3Input({ supportReferences: [] })), env);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ id: 'concurrent-winner', status: 'draft' });
-    expect(DB.steps.size).toBe(5);
+    expect(DB.steps.size).toBe(4);
   });
   it('allows another owner to reuse a submit key and chunks one hundred scenes by twenty', async () => {
     const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
@@ -931,7 +1059,7 @@ describe('full workbench batch extensions', () => {
     const many = new Task3Db(); const manyEnv = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB: many, ASSETS_KV: new Task3Kv() } as never;
     const scenes = Array.from({ length: 100 }, (_, index) => `${index}.png`);
     expect((await createApp().request('/api/jobs', task3Request(task3Input({ scenes, supportReferences: [] })), manyEnv)).status).toBe(201);
-    expect(many.statements.filter(({ sql }) => sql.startsWith('INSERT INTO steps'))).toHaveLength(500);
+    expect(many.statements.filter(({ sql }) => sql.startsWith('INSERT INTO steps'))).toHaveLength(400);
     expect(many.batches.length).toBeGreaterThanOrEqual(5);
     expect(many.batches.every((batch) => batch.filter(({ sql }) => sql.startsWith('INSERT INTO scenes')).length <= 20)).toBe(true);
   });
@@ -941,7 +1069,7 @@ describe('full workbench batch extensions', () => {
     const legacyEnv = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB: legacyDb, ASSETS_KV: new Task3Kv() } as never;
     expect((await createApp().request('/api/jobs', task3Request({ scenes: ['old.png'], keepReplacement: false }), legacyEnv)).status).toBe(201);
     expect([...legacyDb.jobs.values()].some((job) => job.keep_replacement === 0)).toBe(true);
-    expect(legacyDb.steps.size).toBe(5);
+    expect(legacyDb.steps.size).toBe(4);
     const request = async (body: object) => { const DB = new Task3Db(); return createApp().request('/api/jobs', task3Request(body), { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never); };
     expect((await request(task3Input({ keepReplacement: false }))).status).toBe(400);
     expect((await request(task3Input({ submitKey: 'x'.repeat(129) }))).status).toBe(400);
@@ -986,7 +1114,7 @@ describe('full workbench batch extensions', () => {
     expect((await createApp().request('/api/jobs', task3Request({ ...original, ...overrides }), env)).status).toBe(409);
     expect(DB.scenes.size).toBe(0);
     expect((await createApp().request('/api/jobs', task3Request(original), env)).status).toBe(200);
-    expect(DB.scenes.size).toBe(3); expect(DB.steps.size).toBe(15);
+    expect(DB.scenes.size).toBe(3); expect(DB.steps.size).toBe(12);
   });
   it('accepts a complete legacy null-hash row but never repairs an unprovable partial manifest', async () => {
     const DB = new Task3Db(); const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
@@ -996,7 +1124,7 @@ describe('full workbench batch extensions', () => {
     expect((await createApp().request('/api/jobs', task3Request(original), env)).status).toBe(200);
     const victim = [...DB.steps.keys()][0]; DB.steps.delete(victim);
     expect((await createApp().request('/api/jobs', task3Request(original), env)).status).toBe(409);
-    expect(DB.steps.size).toBe(9);
+    expect(DB.steps.size).toBe(7);
   });
   it('resumes a partially created job after repeated scene-batch failures and repairs a missing step', async () => {
     const DB = new Task3Db(); DB.failSceneBatchNumber = 2;
@@ -1005,22 +1133,22 @@ describe('full workbench batch extensions', () => {
     const request = () => createApp().request('/api/jobs', task3Request(task3Input({ scenes, supportReferences: [] })), env);
 
     expect((await request()).status).toBe(500);
-    expect(DB.scenes.size).toBe(20); expect(DB.steps.size).toBe(100);
+    expect(DB.scenes.size).toBe(20); expect(DB.steps.size).toBe(80);
     DB.failSceneBatchNumber = DB.sceneBatchCount + 1;
     expect((await request()).status).toBe(500);
-    expect(DB.scenes.size).toBe(20); expect(DB.steps.size).toBe(100);
+    expect(DB.scenes.size).toBe(20); expect(DB.steps.size).toBe(80);
 
     const resumed = await request();
     expect(resumed.status).toBe(200);
-    expect(DB.scenes.size).toBe(25); expect(DB.steps.size).toBe(125);
+    expect(DB.scenes.size).toBe(25); expect(DB.steps.size).toBe(100);
     expect(new Set([...DB.scenes.values()].map((scene) => scene.position)).size).toBe(25);
     const victim = [...DB.steps.entries()].find(([, step]) => step.kind === 'wide');
     expect(victim).toBeDefined(); DB.steps.delete(victim![0]);
     expect((await request()).status).toBe(200);
-    expect(DB.steps.size).toBe(125);
+    expect(DB.steps.size).toBe(100);
     for (const scene of DB.scenes.values()) {
       const kinds = [...DB.steps.values()].filter((step) => step.scene_id === scene.id).map((step) => step.kind);
-      expect(new Set(kinds)).toEqual(new Set(['replace', 'front', 'side', 'close', 'wide']));
+      expect(new Set(kinds)).toEqual(new Set(['replace', 'front', 'side', 'wide']));
     }
     expect(DB.batches.filter((batch) => batch.some(({ sql }) => sql.startsWith('INSERT INTO scenes') || sql.startsWith('INSERT INTO steps'))).every((batch) => new Set(batch.filter(({ sql }) => sql.startsWith('INSERT INTO scenes')).map((statement) => statement.args[2])).size <= 20)).toBe(true);
   });
