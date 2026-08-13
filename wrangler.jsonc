@@ -1,0 +1,10 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "changyicn-sofa-pipeline",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-07-17",
+  "routes": [{ "pattern": "app.changyicn.com", "custom_domain": true }],
+  "assets": { "directory": "./dist", "binding": "STATIC_ASSETS", "not_found_handling": "single-page-application", "run_worker_first": ["/api/*"] },
+  "d1_databases": [{ "binding": "DB", "database_name": "changyicn-sofa-pipeline", "database_id": "1d7555c3-a698-418c-8ef9-ed8471259dc0", "migrations_dir": "migrations" }],
+  "kv_namespaces": [{ "binding": "ASSETS_KV", "id": "b3ab752cd0264b54b1d9824c1d633e7b" }]
+}
