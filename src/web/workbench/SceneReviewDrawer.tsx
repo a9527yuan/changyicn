@@ -20,8 +20,16 @@ export function SceneReviewDrawer({ review, onSaveFinal, onRegenerate, onReviewC
   const [regenerating, setRegenerating] = useState(false);
   const [regenerateError, setRegenerateError] = useState(false);
   const initial = useRef(true);
+  const editVersion = useRef(0);
+  const dirty = useRef(false);
+  const sceneId = useRef(review.sceneId);
 
   useEffect(() => {
+    const changedScene = sceneId.current !== review.sceneId;
+    if (!changedScene && dirty.current) return;
+    sceneId.current = review.sceneId;
+    dirty.current = false;
+    editVersion.current += 1;
     initial.current = true;
     setFinalText(review.finalText);
     setSaveState("idle");
@@ -33,26 +41,36 @@ export function SceneReviewDrawer({ review, onSaveFinal, onRegenerate, onReviewC
       initial.current = false;
       return;
     }
+    const version = editVersion.current;
     const timer = window.setTimeout(() => {
       setSaveState("saving");
       void onSaveFinal(review.sceneId, finalText).then((saved) => {
+        if (version !== editVersion.current) return;
+        dirty.current = false;
         onReviewChange(saved);
         setSaveState("saved");
-      }).catch(() => setSaveState("error"));
+      }).catch(() => {
+        if (version === editVersion.current) setSaveState("error");
+      });
     }, 400);
     return () => window.clearTimeout(timer);
   }, [finalText, onReviewChange, onSaveFinal, review.sceneId]);
 
   const regenerate = async () => {
     if (regenerating) return;
+    const version = editVersion.current + 1;
+    editVersion.current = version;
+    dirty.current = true;
     setRegenerating(true);
     setRegenerateError(false);
     try {
       const saved = await onRegenerate(review.sceneId);
+      if (version !== editVersion.current) return;
+      dirty.current = false;
       setFinalText(saved.finalText);
       onReviewChange(saved);
     } catch {
-      setRegenerateError(true);
+      if (version === editVersion.current) setRegenerateError(true);
     } finally {
       setRegenerating(false);
     }
@@ -73,7 +91,11 @@ export function SceneReviewDrawer({ review, onSaveFinal, onRegenerate, onReviewC
       id={`scene-review-${review.sceneId}`}
       value={finalText}
       maxLength={4000}
-      onChange={(event) => setFinalText(event.target.value)}
+      onChange={(event) => {
+        editVersion.current += 1;
+        dirty.current = true;
+        setFinalText(event.target.value);
+      }}
       placeholder="填写最终随图片下载的买家秀评价"
     />
     <small className="scene-review-save-state" aria-live="polite">

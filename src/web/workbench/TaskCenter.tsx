@@ -41,7 +41,7 @@ function filterKeyOffset(event: KeyboardEvent<HTMLSelectElement>): number | null
 const RESULT_KEY_OFFSETS = { ArrowLeft: -1, ArrowRight: 1 } as const;
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  return target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(target.tagName);
+  return !!target.closest('button,input,textarea,select,a,[contenteditable],[role="button"]');
 }
 
 function abortInFlight(ref: InFlightRef, key?: string) {
@@ -56,6 +56,16 @@ function abortController(ref: ControllerRef) {
   if (!current) return;
   ref.current = null;
   current.abort();
+}
+
+export function mergeTaskDetail(current: TaskDetail | null, next: TaskDetail): TaskDetail {
+  if (!current || current.id !== next.id || (!current.sceneReviews && !next.sceneReviews)) return next;
+  const merged = new Map((next.sceneReviews ?? []).map((review) => [review.sceneId, review]));
+  for (const review of current.sceneReviews ?? []) {
+    const incoming = merged.get(review.sceneId);
+    if (!incoming || Date.parse(review.updatedAt) > Date.parse(incoming.updatedAt)) merged.set(review.sceneId, review);
+  }
+  return { ...next, sceneReviews: [...merged.values()].sort((left, right) => left.position - right.position) };
 }
 
 export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _onViewResults }: {
@@ -167,7 +177,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     const record: InFlight = { key: jobId, controller, promise: Promise.resolve() };
     const request = api.getTask(jobId, controller.signal).then((next) => {
       if (!controller.signal.aborted && alive.current && detailInFlight.current === record && selectedIdRef.current === jobId) {
-        setDetail(next);
+        setDetail((currentDetail) => mergeTaskDetail(currentDetail, next));
         setDetailError(false);
       }
     }).catch(() => {

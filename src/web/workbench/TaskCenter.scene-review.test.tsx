@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TaskCenter } from "./TaskCenter";
+import { mergeTaskDetail, TaskCenter } from "./TaskCenter";
 import type { BridgeStatus } from "./service-status";
 import type { SceneReview, TaskDetail, TaskSummary } from "./types";
 
@@ -48,6 +48,19 @@ function setup() {
 }
 
 describe("TaskCenter result selection and buyer reviews", () => {
+  it("keeps a newer locally saved review when an older poll arrives", () => {
+    const local = {
+      ...detail,
+      sceneReviews: [{ ...sceneReview, finalText: "new local text", updatedAt: "2026-08-13T00:02:00.000Z" }],
+    };
+    const stalePoll = {
+      ...detail,
+      sceneReviews: [{ ...sceneReview, finalText: "old remote text", updatedAt: "2026-08-13T00:01:00.000Z" }],
+    };
+
+    expect(mergeTaskDetail(local, stalePoll).sceneReviews?.[0].finalText).toBe("new local text");
+  });
+
   it("starts with nothing checked, uses Space to toggle and Left/Right only to navigate", async () => {
     setup();
     expect(await screen.findByRole("img", { name: "001_04_远景.png" })).toBeInTheDocument();
@@ -67,6 +80,18 @@ describe("TaskCenter result selection and buyer reviews", () => {
     search.focus();
     fireEvent.keyDown(search, { key: "ArrowRight" });
     expect(screen.getByRole("img", { name: "001_01_正面.png" })).toBeInTheDocument();
+  });
+
+  it("does not let Space on an activity-row button toggle the previous image", async () => {
+    setup();
+    await screen.findByRole("img", { name: "001_04_远景.png" });
+    const activity = screen.getByRole("region", { name: "处理步骤" });
+    const frontRow = within(activity).getByRole("button", { name: /001_01_正面/ });
+
+    fireEvent.keyDown(frontRow, { key: " ", code: "Space" });
+
+    expect(screen.getByText("已选 0 张")).toBeInTheDocument();
+    expect(await screen.findByRole("img", { name: "001_01_正面.png" })).toBeInTheDocument();
   });
 
   it("supports every angle filter plus select-visible and clear-all controls", async () => {
