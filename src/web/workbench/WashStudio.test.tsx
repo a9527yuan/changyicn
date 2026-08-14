@@ -215,6 +215,7 @@ describe("WashStudio", () => {
     await choose("选择场景图片", [file("4.jpg"), file("2.jpg"), file("1.jpg"), file("3.jpg")]);
     fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: " 客厅批次 " } });
     fireEvent.change(screen.getByLabelText("补充要求"), { target: { value: " 保持木扶手 " } });
+    fireEvent.click(screen.getByRole("radio", { name: "布艺" }));
     fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
     expect(api.createBatchJob).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
@@ -242,6 +243,7 @@ describe("WashStudio", () => {
       submitKey: expect.stringMatching(/^wash-/),
       displayName: "客厅批次",
       model: "gpt-image-2",
+      reviewTemplateType: "fabric",
       customInstructions: "保持木扶手",
       supportReferences: ["a.png", "b.png", "c.png", "d.png"],
       conflictStrategy: "resume",

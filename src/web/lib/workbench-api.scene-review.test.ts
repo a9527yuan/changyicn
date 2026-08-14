@@ -43,4 +43,13 @@ describe("WorkbenchApi scene reviews", () => {
       })],
     ]);
   });
+
+  it("saves the reusable general TXT template", async () => {
+    vi.mocked(fetch).mockResolvedValue(json({ templateType: "general", candidateCount: 2, updatedAt: "now" }));
+    await expect(new WorkbenchApi().saveGeneralReviewTemplate("第一条买家秀评价内容\n\n第二条买家秀评价内容")).resolves.toMatchObject({ candidateCount: 2 });
+    expect(vi.mocked(fetch)).toHaveBeenCalledWith("/api/review-templates/general", expect.objectContaining({
+      method: "PUT",
+      body: JSON.stringify({ text: "第一条买家秀评价内容\n\n第二条买家秀评价内容" }),
+    }));
+  });
 });
