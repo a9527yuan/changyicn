@@ -21,6 +21,11 @@ class SceneReviewDb {
   review: ReviewRow | null = null;
   generalTemplate: { body: string; updated_at: string } | null = null;
   refreshMismatch: "owner" | "job" | "scene" | null = null;
+  bulkScenes: Array<{ id: string; job_id: string; position: number; source_name: string; group_name: string; review: ReviewRow }> | null = null;
+  batchSizes: number[] = [];
+  refreshUpdateRuns = 0;
+  refreshRunsOutsideBatch = 0;
+  runningBatch = false;
 
   prepare(sql: string) {
     const statement = {
@@ -39,7 +44,7 @@ class SceneReviewDb {
       },
       all: async () => {
         if (sql.includes("FROM steps JOIN scenes")) return { results: [] };
-        if (sql.includes("FROM scenes LEFT JOIN scene_reviews")) return { results: [{ ...this.scene, ...this.review }] };
+        if (sql.includes("FROM scenes LEFT JOIN scene_reviews")) return { results: this.bulkScenes ? this.bulkScenes.map(({ review, ...scene }) => ({ ...scene, ...review })) : [{ ...this.scene, ...this.review }] };
         return { results: [] };
       },
       run: async () => {
@@ -62,20 +67,28 @@ class SceneReviewDb {
           return { meta: { changes: 1 } };
         }
         if (sql.startsWith("UPDATE scene_reviews SET automatic_text")) {
-          if (!this.review) return { meta: { changes: 0 } };
+          if (!this.review && !this.bulkScenes) return { meta: { changes: 0 } };
           if (sql.includes("automatic_source='local'")) {
+            this.refreshUpdateRuns += 1;
+            if (!this.runningBatch) this.refreshRunsOutsideBatch += 1;
             const [, promptSnapshot, updatedAt, jobId, sceneId, legacyText, ownerId] = statement.args;
+            const bulkScene = this.bulkScenes?.find((scene) => scene.id === sceneId);
+            const targetReview = bulkScene?.review ?? this.review;
+            if (!targetReview) return { meta: { changes: 0 } };
             const expectedJobId = this.refreshMismatch === "job" ? "other-job" : this.job.id;
-            const expectedSceneId = this.refreshMismatch === "scene" ? "other-scene" : this.scene.id;
+            const expectedSceneId = this.refreshMismatch === "scene" ? "other-scene" : (bulkScene?.id ?? this.scene.id);
             const expectedOwnerId = this.refreshMismatch === "owner" ? "other-owner" : this.job.owner_id;
             const matchesAtomicRefresh = sql.includes("TRIM(COALESCE(automatic_text,''))='' OR instr(automatic_text,?)>0")
               && jobId === expectedJobId && sceneId === expectedSceneId && ownerId === expectedOwnerId
-              && this.review.automatic_source === "local" && !this.review.manual_text.trim()
-              && (!this.review.automatic_text.trim() || this.review.automatic_text.includes(String(legacyText)));
+              && targetReview.automatic_source === "local" && !targetReview.manual_text.trim()
+              && (!targetReview.automatic_text.trim() || targetReview.automatic_text.includes(String(legacyText)));
             if (!matchesAtomicRefresh) return { meta: { changes: 0 } };
-            this.review = { ...this.review, automatic_text: String(statement.args[0]), automatic_source: "local", prompt_snapshot: String(promptSnapshot), final_source: "automatic", updated_at: String(updatedAt) };
+            const refreshed = { ...targetReview, automatic_text: String(statement.args[0]), automatic_source: "local" as const, prompt_snapshot: String(promptSnapshot), final_source: "automatic" as const, updated_at: String(updatedAt) };
+            if (bulkScene) bulkScene.review = refreshed;
+            else this.review = refreshed;
             return { meta: { changes: 1 } };
           }
+          if (!this.review) return { meta: { changes: 0 } };
           this.review = { ...this.review, automatic_text: String(statement.args[0]), automatic_source: "ai", final_source: "automatic", updated_at: String(statement.args[1]) };
           return { meta: { changes: 1 } };
         }
@@ -86,8 +99,10 @@ class SceneReviewDb {
   }
 
   async batch(statements: Array<{ run(): Promise<unknown> }>) {
-    for (const statement of statements) await statement.run();
-    return [];
+    this.batchSizes.push(statements.length);
+    this.runningBatch = true;
+    try { return await Promise.all(statements.map((statement) => statement.run())); }
+    finally { this.runningBatch = false; }
   }
 }
 
@@ -266,6 +281,25 @@ describe("scene review routes", () => {
 
     expect(body.sceneReviews[0]).toMatchObject({ automaticText: "这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。", automaticSource: "local" });
     expect(DB.review?.automatic_text).toBe("这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。");
+  });
+
+  it("refreshes 120 legacy local reviews in sequential batches of at most fifty", async () => {
+    const DB = new SceneReviewDb();
+    const legacyText = "这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。";
+    DB.bulkScenes = Array.from({ length: 120 }, (_, position) => ({
+      id: `scene-${position}`, job_id: "job-1", position, source_name: `hash-${position}.png`, group_name: "奶油风客厅",
+      review: { automatic_text: legacyText, automatic_source: "local", prompt_snapshot: "旧提示", manual_text: "", final_source: "automatic", updated_at: "2026-08-13T00:00:00.000Z" },
+    }));
+
+    const response = await request("/api/jobs/job-1", {}, DB);
+    const body = await response.json() as { sceneReviews: Array<Record<string, unknown>> };
+
+    expect(response.status).toBe(200);
+    expect(body.sceneReviews).toHaveLength(120);
+    expect(DB.batchSizes).toEqual([50, 50, 20]);
+    expect(Math.max(...DB.batchSizes)).toBeLessThanOrEqual(50);
+    expect(DB.refreshUpdateRuns).toBe(120);
+    expect(DB.refreshRunsOutsideBatch).toBe(0);
   });
   it("makes valid AI regeneration the new final text and keeps it when a later generation fails", async () => {
     const DB = new SceneReviewDb();

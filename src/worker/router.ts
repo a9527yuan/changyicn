@@ -1298,13 +1298,17 @@ export function createApp() {
     const missingReviews = scenes.results.filter((scene) => !scene.automatic_text);
     if (missingReviews.length) await c.env.DB.batch(missingReviews.map((scene) => c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO NOTHING")
       .bind(c.req.param("id"), scene.id, localReview(scene), "local", reviewPrompt, "", reviewUpdatedAt)));
-    const refreshedReviews = await Promise.all(scenes.results.filter(refreshableLegacyLocalReview).map(async (scene) => {
-      const automaticText = localReview(scene);
-      const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='local',prompt_snapshot=?,final_source='automatic',updated_at=? WHERE job_id=? AND scene_id=? AND automatic_source='local' AND TRIM(COALESCE(manual_text,''))='' AND (TRIM(COALESCE(automatic_text,''))='' OR instr(automatic_text,?)>0) AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id=scene_reviews.job_id AND jobs.owner_id=?)")
-        .bind(automaticText, reviewPrompt, reviewUpdatedAt, c.req.param("id"), scene.id, legacyLocalReviewText, c.get("owner")).run();
-      return (update.meta?.changes ?? 0) === 1 ? [scene.id, automaticText] as const : null;
-    }));
-    const refreshedBySceneId = new Map(refreshedReviews.filter((review): review is readonly [string, string] => review !== null));
+    const refreshableReviews = scenes.results.filter(refreshableLegacyLocalReview);
+    const refreshedBySceneId = new Map<string, string>();
+    for (let start = 0; start < refreshableReviews.length; start += 50) {
+      const batchReviews = refreshableReviews.slice(start, start + 50);
+      const automaticTexts = batchReviews.map(localReview);
+      const results = await c.env.DB.batch(batchReviews.map((scene, index) => c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='local',prompt_snapshot=?,final_source='automatic',updated_at=? WHERE job_id=? AND scene_id=? AND automatic_source='local' AND TRIM(COALESCE(manual_text,''))='' AND (TRIM(COALESCE(automatic_text,''))='' OR instr(automatic_text,?)>0) AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id=scene_reviews.job_id AND jobs.owner_id=?)")
+        .bind(automaticTexts[index], reviewPrompt, reviewUpdatedAt, c.req.param("id"), scene.id, legacyLocalReviewText, c.get("owner"))));
+      results.forEach((result, index) => {
+        if ((result.meta?.changes ?? 0) === 1) refreshedBySceneId.set(batchReviews[index].id, automaticTexts[index]);
+      });
+    }
     const responseScenes = scenes.results.map((scene) => {
       const automaticText = refreshedBySceneId.get(scene.id);
       return automaticText === undefined ? scene : {
