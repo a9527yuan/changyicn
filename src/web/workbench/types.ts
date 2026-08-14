@@ -1,3 +1,5 @@
+import type { ReviewTemplateType } from "../../shared/buyer-review";
+
 export type Permission = "batch" | "free" | "results" | "admin";
 
 export type Session = {
@@ -75,6 +77,9 @@ export type SceneReview = {
   position: number;
   sourceName: string;
   groupName: string;
+  templateType: ReviewTemplateType;
+  finalText: string;
+  source: "template" | "ai" | "manual";
   automaticText: string;
   automaticSource: "local" | "ai";
   promptSnapshot: string;
@@ -96,6 +101,7 @@ type CreateBatchJobBase = {
   submitKey: string;
   displayName: string;
   model: string;
+  reviewTemplateType: ReviewTemplateType;
   customInstructions?: string;
   supportReferences: string[];
   conflictStrategy: "resume";
