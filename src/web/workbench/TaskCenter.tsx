@@ -39,9 +39,11 @@ function filterKeyOffset(event: KeyboardEvent<HTMLSelectElement>): number | null
 }
 
 const RESULT_KEY_OFFSETS = { ArrowLeft: -1, ArrowRight: 1 } as const;
-function isEditableTarget(target: EventTarget | null): boolean {
+function shouldIgnoreResultShortcut(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  return !!target.closest('button,input,textarea,select,a,[contenteditable],[role="button"]');
+  const interactive = target.closest('button,input,textarea,select,a,[contenteditable],[role="button"]');
+  if (!interactive) return false;
+  return !target.closest('.task-result-strip button,.task-result-strip input,.task-result-stage-check input,.step-list [role="button"]');
 }
 
 function abortInFlight(ref: InFlightRef, key?: string) {
@@ -273,17 +275,19 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
 
   useEffect(() => {
     const handleResultKey = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || isEditableTarget(event.target) || availableResults.length === 0) return;
+      if (event.defaultPrevented || shouldIgnoreResultShortcut(event.target) || availableResults.length === 0) return;
       if (event.code === "Space" || event.key === " ") {
         const current = availableResults.find((step) => step.id === selectedResultId);
         if (!current) return;
         event.preventDefault();
+        event.stopPropagation();
         toggleDownload(current.id);
         return;
       }
       const offset = RESULT_KEY_OFFSETS[event.key as keyof typeof RESULT_KEY_OFFSETS];
       if (offset === undefined) return;
       event.preventDefault();
+      event.stopPropagation();
       navigateResult(offset);
     };
     document.addEventListener("keydown", handleResultKey, true);
@@ -437,12 +441,15 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
             <span className="result-selection-count">已选 {selectedDownloadIds.size} 张</span>
             <button type="button" onClick={() => setSelectedDownloadIds((current) => selectVisibleResults(current, availableResults.map((step) => step.id)))}>全选当前筛选</button>
             <button type="button" disabled={selectedDownloadIds.size === 0} onClick={() => setSelectedDownloadIds(clearResultSelection())}>全部不选</button>
+            <div className="result-navigation-actions">
+              <button type="button" aria-label="上一张" disabled={availableResults.length < 2} onClick={() => navigateResult(-1)}>← 上一张</button>
+              <button type="button" aria-label="下一张" disabled={availableResults.length < 2} onClick={() => navigateResult(1)}>下一张 →</button>
+            </div>
           </section>
           <div className="task-live-layout">
             <div className="task-result-pane">
               {api.fetchResult ? <TaskResultGallery api={api as TaskCenterApi & { fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> }} jobId={detail.id} taskName={selectedSummary?.displayName ?? detail.displayName} steps={visibleSteps} downloadSteps={detail.steps} sceneReviews={detail.sceneReviews} selectedResultId={selectedResultId} onSelectResult={setSelectedResultId} onNavigateResult={navigateResult} selectedDownloadIds={selectedDownloadIds} onToggleDownload={toggleDownload} emptyMessage="筛选结果中没有可预览图片" /> : <section className="task-result-gallery"><div className="task-result-stage"><div className="task-gallery-state"><b>成功结果会在这里自动出现</b><span>当前任务仍在排队或生成中。</span></div></div></section>}
-            </div>
-            <aside className="task-activity-panel task-inspector-panel" aria-label="任务检查区">
+              <aside className="task-activity-panel task-inspector-panel" aria-label="任务检查区">
               <div className="task-inspector-tabs" role="tablist" aria-label="结果检查">
                 <button type="button" role="tab" aria-selected={inspectorTab === "activity"} onClick={() => setInspectorTab("activity")}>处理明细</button>
                 <button type="button" role="tab" aria-selected={inspectorTab === "review"} onClick={() => setInspectorTab("review")}>买家秀评价</button>
@@ -462,7 +469,8 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
               </> : selectedReview && api.updateSceneReview && api.regenerateSceneReview
                 ? <SceneReviewDrawer review={selectedReview} onSaveFinal={saveSceneReview} onRegenerate={regenerateSceneReview} onReviewChange={updateLocalReview} />
                 : <div className="task-inspector-empty"><b>当前图片暂无买家秀评价</b><span>选择一张带场景信息的成功图片后，可在这里编辑最终随下载保存的评价正文。</span></div>}
-            </aside>
+              </aside>
+            </div>
           </div>
         </>}
       </section>

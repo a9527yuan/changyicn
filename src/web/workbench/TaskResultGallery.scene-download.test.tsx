@@ -46,7 +46,7 @@ describe("TaskResultGallery selected scene downloads", () => {
       downloadEnvironment={{ saveBlob: async (blob) => { saved.push(blob); } }}
     />);
 
-    expect(screen.queryByRole("link", { name: "下载当前图片" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "下载当前图片" })).toHaveAttribute("download", "001_01_正面.png");
     fireEvent.click(await screen.findByRole("button", { name: "下载已选 1 张" }));
 
     await waitFor(() => expect(saved).toHaveLength(1));

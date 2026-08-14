@@ -183,7 +183,7 @@ export function TaskResultGallery({
   return <section className="task-result-gallery" aria-label="实时结果画廊">
     {downloadOutputs.length > 0 ? <div className="task-result-actions">
       {selectedIndex >= 0 ? <span className="task-result-position" aria-live="polite">{selectedIndex + 1} / {outputs.length}</span> : null}
-      {!controlledSelection && preview.state === "ready" && selected
+      {preview.state === "ready" && selected
         ? <a href={preview.url} download={selected.outputName} aria-label="下载当前图片">下载当前图片</a>
         : null}
       <button

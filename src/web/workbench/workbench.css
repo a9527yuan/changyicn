@@ -2677,6 +2677,16 @@ button:disabled {
   background: var(--workbench-green);
 }
 
+.result-navigation-actions {
+  display: flex;
+  flex: 0 0 100%;
+  gap: 8px;
+}
+
+.result-navigation-actions button {
+  margin-left: 0;
+}
+
 .task-result-pane {
   display: grid;
   min-width: 0;
@@ -2778,7 +2788,7 @@ button:disabled {
 .scene-review-error { color: #b23b32 !important; }
 
 
-/* Selected-result workbench: full-width three-column review and download flow. */
+/* Selected-result workbench: task rail plus a large preview with details below. */
 .workbench-main:has(.task-center) {
   width: min(1680px, calc(100% - 32px));
 }
@@ -2799,8 +2809,13 @@ button:disabled {
 }
 
 .task-center .task-live-layout {
-  grid-template-columns: minmax(0, 1fr) minmax(300px, 340px);
+  grid-template-columns: minmax(0, 1fr);
   min-height: 560px;
+}
+
+.task-center .task-result-pane {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto;
 }
 
 .task-result-gallery {
@@ -2917,8 +2932,9 @@ button:disabled {
 
 .task-inspector-panel {
   min-width: 0;
-  max-height: 700px;
-  border-left: 1px solid var(--workbench-line);
+  max-height: none;
+  border-top: 1px solid var(--workbench-line);
+  border-left: 0;
   background: #fff;
 }
 
@@ -3005,7 +3021,7 @@ button:disabled {
   }
 
   .task-center .task-live-layout {
-    grid-template-columns: minmax(0, 1fr) 280px;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

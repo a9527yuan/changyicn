@@ -82,7 +82,30 @@ describe("TaskCenter result selection and buyer reviews", () => {
     expect(screen.getByRole("img", { name: "001_01_正面.png" })).toBeInTheDocument();
   });
 
-  it("does not let Space on an activity-row button toggle the previous image", async () => {
+  it("uses Space to toggle the current result after its thumbnail was clicked", async () => {
+    setup();
+    await screen.findByRole("img", { name: "001_04_远景.png" });
+    const strip = screen.getByRole("list", { name: "已完成结果" });
+    const thumbnail = within(strip).getByRole("button", { name: "001_04_远景.png" });
+
+    fireEvent.click(thumbnail);
+    thumbnail.focus();
+    fireEvent.keyDown(thumbnail, { key: " ", code: "Space" });
+
+    expect(screen.getByText("已选 1 张")).toBeInTheDocument();
+  });
+
+  it("offers visible previous and next buttons for the large preview", async () => {
+    setup();
+    await screen.findByRole("img", { name: "001_04_远景.png" });
+
+    fireEvent.click(screen.getByRole("button", { name: "上一张" }));
+    expect(await screen.findByRole("img", { name: "001_01_正面.png" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "下一张" }));
+    expect(await screen.findByRole("img", { name: "001_04_远景.png" })).toBeInTheDocument();
+  });
+
+  it("uses Space on an activity row to toggle the current preview without moving", async () => {
     setup();
     await screen.findByRole("img", { name: "001_04_远景.png" });
     const activity = screen.getByRole("region", { name: "处理步骤" });
@@ -90,8 +113,19 @@ describe("TaskCenter result selection and buyer reviews", () => {
 
     fireEvent.keyDown(frontRow, { key: " ", code: "Space" });
 
+    expect(screen.getByText("已选 1 张")).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "001_04_远景.png" })).toBeInTheDocument();
+  });
+
+  it("does not steal Space from unrelated action buttons", async () => {
+    setup();
+    await screen.findByRole("img", { name: "001_04_远景.png" });
+    const selectVisible = screen.getByRole("button", { name: "全选当前筛选" });
+
+    selectVisible.focus();
+    fireEvent.keyDown(selectVisible, { key: " ", code: "Space" });
+
     expect(screen.getByText("已选 0 张")).toBeInTheDocument();
-    expect(await screen.findByRole("img", { name: "001_01_正面.png" })).toBeInTheDocument();
   });
 
   it("supports every angle filter plus select-visible and clear-all controls", async () => {
@@ -120,5 +154,15 @@ describe("TaskCenter result selection and buyer reviews", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
     await waitFor(() => expect(api.regenerateSceneReview).toHaveBeenCalledWith("job-1", "scene-1"));
+  });
+
+  it("places the detail tabs below the large preview in the same main result pane", async () => {
+    setup();
+    await screen.findByRole("img", { name: "001_04_远景.png" });
+    const gallery = screen.getByRole("region", { name: "实时结果画廊" });
+    const inspector = screen.getByRole("complementary", { name: "任务检查区" });
+
+    expect(gallery.parentElement).toBe(inspector.parentElement);
+    expect(gallery.parentElement).toHaveClass("task-result-pane");
   });
 });
