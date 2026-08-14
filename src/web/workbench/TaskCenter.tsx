@@ -39,6 +39,7 @@ function filterKeyOffset(event: KeyboardEvent<HTMLSelectElement>): number | null
 }
 
 const RESULT_KEY_OFFSETS = { ArrowLeft: -1, ArrowRight: 1 } as const;
+const RESULT_WHEEL_DELAY_MS = 300;
 function shouldIgnoreResultShortcut(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const interactive = target.closest('button,input,textarea,select,a,[contenteditable],[role="button"]');
@@ -116,6 +117,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   const mutationLocks = useRef(new Map<string, symbol>());
   const activityListRef = useRef<HTMLElement>(null);
   const activityResultRefs = useRef(new Map<string, HTMLElement>());
+  const lastResultWheelAt = useRef(Number.NEGATIVE_INFINITY);
   const alive = useRef(true);
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
@@ -268,6 +270,13 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
       return availableResults[next].id;
     });
   }, [availableResults]);
+
+  const navigateResultByWheel = useCallback((offset: number) => {
+    const now = Date.now();
+    if (now - lastResultWheelAt.current < RESULT_WHEEL_DELAY_MS) return;
+    lastResultWheelAt.current = now;
+    navigateResult(offset);
+  }, [navigateResult]);
 
   const toggleDownload = useCallback((id: string) => {
     setSelectedDownloadIds((current) => toggleResultSelection(current, id));
@@ -448,7 +457,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
           </section>
           <div className="task-live-layout">
             <div className="task-result-pane">
-              {api.fetchResult ? <TaskResultGallery api={api as TaskCenterApi & { fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> }} jobId={detail.id} taskName={selectedSummary?.displayName ?? detail.displayName} steps={visibleSteps} downloadSteps={detail.steps} sceneReviews={detail.sceneReviews} selectedResultId={selectedResultId} onSelectResult={setSelectedResultId} onNavigateResult={navigateResult} selectedDownloadIds={selectedDownloadIds} onToggleDownload={toggleDownload} emptyMessage="筛选结果中没有可预览图片" /> : <section className="task-result-gallery"><div className="task-result-stage"><div className="task-gallery-state"><b>成功结果会在这里自动出现</b><span>当前任务仍在排队或生成中。</span></div></div></section>}
+              {api.fetchResult ? <TaskResultGallery api={api as TaskCenterApi & { fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> }} jobId={detail.id} taskName={selectedSummary?.displayName ?? detail.displayName} steps={visibleSteps} downloadSteps={detail.steps} sceneReviews={detail.sceneReviews} selectedResultId={selectedResultId} onSelectResult={setSelectedResultId} onNavigateResult={navigateResultByWheel} selectedDownloadIds={selectedDownloadIds} onToggleDownload={toggleDownload} emptyMessage="筛选结果中没有可预览图片" /> : <section className="task-result-gallery"><div className="task-result-stage"><div className="task-gallery-state"><b>成功结果会在这里自动出现</b><span>当前任务仍在排队或生成中。</span></div></div></section>}
               <aside className="task-activity-panel task-inspector-panel" aria-label="任务检查区">
               <div className="task-inspector-tabs" role="tablist" aria-label="结果检查">
                 <button type="button" role="tab" aria-selected={inspectorTab === "activity"} onClick={() => setInspectorTab("activity")}>处理明细</button>
@@ -461,7 +470,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
                 {["queued", "running", "paused"].includes(detail.status) ? <button type="button" className="danger-action" disabled={mutationBusy} onClick={() => control("stop")}>停止</button> : null}
                 {api.deleteTask ? <button type="button" className="danger-action" disabled={mutationBusy} onClick={() => setDeleteIds([detail.id])}>删除当前任务</button> : null}
               </div>
-              <section ref={activityListRef} className="step-list" aria-label="处理步骤" onWheel={(event) => { if (Math.abs(event.deltaY) < 10) return; event.preventDefault(); navigateResult(event.deltaY > 0 ? 1 : -1); }}><h3>任务动态</h3>{visibleSteps.length === 0 ? <p>当前筛选没有结果</p> : visibleSteps.map((step) => {
+              <section ref={activityListRef} className="step-list" aria-label="处理步骤" onWheel={(event) => { if (Math.abs(event.deltaY) < 10) return; event.preventDefault(); navigateResultByWheel(event.deltaY > 0 ? 1 : -1); }}><h3>任务动态</h3>{visibleSteps.length === 0 ? <p>当前筛选没有结果</p> : visibleSteps.map((step) => {
                 const selectable = step.status === "succeeded" && !!step.downloadable && !step.expired;
                 return <article ref={(node) => { if (node) activityResultRefs.current.set(step.id, node); else activityResultRefs.current.delete(step.id); }} key={step.id} role={selectable ? "button" : undefined} tabIndex={selectable ? 0 : undefined} aria-current={step.id === selectedResultId ? "true" : undefined} onClick={() => { if (selectable) setSelectedResultId(step.id); }} onKeyDown={(event) => { if (selectable && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); setSelectedResultId(step.id); } }}><span className={`task-dot task-${step.status}`} /><span><b>{step.outputName}</b><small>{resultKindLabel(step.kind)} · {step.status}{step.error ? ` · ${step.error}` : ""}</small></span>{step.status === "failed" ? <button type="button" aria-label={`重试 ${step.outputName}`} disabled={mutationBusy} onClick={() => retry(step.id)}>重试</button> : null}</article>;
               })}</section>

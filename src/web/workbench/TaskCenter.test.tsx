@@ -178,8 +178,12 @@ describe("TaskCenter", () => {
     expect(within(strip).getAllByRole("listitem")).toHaveLength(146);
     expect(screen.getByText("146 / 146")).toBeInTheDocument();
 
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
     fireEvent.wheel(strip, { deltaX: -120 });
     expect(await screen.findByRole("img", { name: "result-144.png" })).toBeInTheDocument();
+    fireEvent.wheel(activity, { deltaY: -120 });
+    expect(screen.getByRole("img", { name: "result-144.png" })).toBeInTheDocument();
+    now.mockReturnValue(1_300);
     fireEvent.wheel(activity, { deltaY: -120 });
     expect(await screen.findByRole("img", { name: "result-143.png" })).toBeInTheDocument();
     fireEvent.click(within(activity).getByText("result-99.png").closest("article")!);
