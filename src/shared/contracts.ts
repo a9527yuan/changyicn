@@ -1,3 +1,5 @@
+import type { ReviewTemplateType } from "./buyer-review";
+
 export type LegacyStepKind = "left45" | "right45";
 export type NewStepKind = "replace" | "front" | "side" | "close" | "wide";
 export type StepKind = NewStepKind | LegacyStepKind;
@@ -82,6 +84,7 @@ export interface CreateBatchJobInput {
   submitKey: string;
   displayName: string;
   model: string;
+  reviewTemplateType: ReviewTemplateType;
   customInstructions?: string;
   supportReferences: string[];
   conflictStrategy: "resume";

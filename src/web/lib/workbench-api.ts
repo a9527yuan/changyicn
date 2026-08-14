@@ -111,8 +111,8 @@ export class WorkbenchApi {
     };
   }
 
-  async updateSceneReview(jobId: string, sceneId: string, manualText: string): Promise<NonNullable<TaskDetail["sceneReviews"]>[number]> {
-    const response = await this.request(`/jobs/${encodeURIComponent(jobId)}/scenes/${encodeURIComponent(sceneId)}/review`, this.jsonInit("PATCH", { manualText }));
+  async updateSceneReview(jobId: string, sceneId: string, finalText: string): Promise<NonNullable<TaskDetail["sceneReviews"]>[number]> {
+    const response = await this.request(`/jobs/${encodeURIComponent(jobId)}/scenes/${encodeURIComponent(sceneId)}/review`, this.jsonInit("PATCH", { finalText }));
     return response.json() as Promise<NonNullable<TaskDetail["sceneReviews"]>[number]>;
   }
 
