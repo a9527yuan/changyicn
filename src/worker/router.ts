@@ -7,7 +7,7 @@ import { parseBridgeRuntime } from "./bridge-runtime";
 import { bridgeRetryDecision } from "./retry-policy";
 import { deleteOwnedTask } from "./task-deletion";
 import { normalizeReviewText } from "../shared/scene-review";
-import { buildBuyerReview, finalBuyerReview, parseBuyerReviewTemplate, REVIEW_TEMPLATE_TYPES, type ReviewTemplateType } from "../shared/buyer-review";
+import { buildBuyerReview, finalBuyerReview, parseBuyerReviewTemplate, selectImageSafeBuyerReviews, REVIEW_TEMPLATE_TYPES, type ReviewTemplateType } from "../shared/buyer-review";
 
 export type Env = {
   DB: D1Database;
@@ -44,6 +44,21 @@ function normalizeTemplateType(value: unknown): ReviewTemplateType {
     : "general";
 }
 
+const legacyLocalReviewText = "这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。";
+
+function imageSafeTemplateCandidates(body: string): string[] | undefined {
+  try {
+    const candidates = selectImageSafeBuyerReviews(parseBuyerReviewTemplate(body));
+    return candidates.length ? candidates : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function refreshableLegacyLocalReview(scene: SceneReviewRow): boolean {
+  const automaticText = scene.automatic_text?.trim() ?? "";
+  return scene.automatic_source === "local" && !scene.manual_text?.trim() && (!automaticText || automaticText.includes(legacyLocalReviewText));
+}
 function sceneReviewJson(
   row: SceneReviewRow,
   fallback: { automaticText: string; prompt: string; updatedAt: string; templateType: ReviewTemplateType },
@@ -1178,7 +1193,7 @@ export function createApp() {
       const template = (await c.env.DB.prepare("SELECT body,updated_at FROM buyer_review_templates WHERE owner_id=?")
         .bind(c.get("owner")).first()) as { body: string; updated_at: string } | null;
       if (template?.body) {
-        try { customCandidates = parseBuyerReviewTemplate(template.body); } catch { customCandidates = undefined; }
+        customCandidates = imageSafeTemplateCandidates(template.body);
       }
     }
     return {
@@ -1188,6 +1203,7 @@ export function createApp() {
         position: Number(row.position),
         sceneName: row.group_name || row.source_name,
         customCandidates,
+        selectionSeed: String(job.id),
       }),
     };
   };
@@ -1269,7 +1285,7 @@ export function createApp() {
       const template = (await c.env.DB.prepare("SELECT body,updated_at FROM buyer_review_templates WHERE owner_id=?")
         .bind(c.get("owner")).first()) as { body: string; updated_at: string } | null;
       if (template?.body) {
-        try { customCandidates = parseBuyerReviewTemplate(template.body); } catch { customCandidates = undefined; }
+        customCandidates = imageSafeTemplateCandidates(template.body);
       }
     }
     const localReview = (scene: SceneReviewRow) => buildBuyerReview({
@@ -1277,12 +1293,26 @@ export function createApp() {
       position: Number(scene.position),
       sceneName: scene.group_name || scene.source_name,
       customCandidates,
+      selectionSeed: String(job.id),
     });
     const missingReviews = scenes.results.filter((scene) => !scene.automatic_text);
     if (missingReviews.length) await c.env.DB.batch(missingReviews.map((scene) => c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO NOTHING")
       .bind(c.req.param("id"), scene.id, localReview(scene), "local", reviewPrompt, "", reviewUpdatedAt)));
-    const sceneReviews = scenes.results.map((scene) => sceneReviewJson(scene, {
-      templateType,
+    const refreshedReviews = await Promise.all(scenes.results.filter(refreshableLegacyLocalReview).map(async (scene) => {
+      const automaticText = localReview(scene);
+      const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='local',prompt_snapshot=?,final_source='automatic',updated_at=? WHERE job_id=? AND scene_id=? AND automatic_source='local' AND TRIM(COALESCE(manual_text,''))='' AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id=scene_reviews.job_id AND jobs.owner_id=?)")
+        .bind(automaticText, reviewPrompt, reviewUpdatedAt, c.req.param("id"), scene.id, c.get("owner")).run();
+      return (update.meta?.changes ?? 0) === 1 ? [scene.id, automaticText] as const : null;
+    }));
+    const refreshedBySceneId = new Map(refreshedReviews.filter((review): review is readonly [string, string] => review !== null));
+    const responseScenes = scenes.results.map((scene) => {
+      const automaticText = refreshedBySceneId.get(scene.id);
+      return automaticText === undefined ? scene : {
+        ...scene, automatic_text: automaticText, automatic_source: "local" as const, prompt_snapshot: reviewPrompt,
+        final_source: "automatic" as const, updated_at: reviewUpdatedAt,
+      };
+    });
+    const sceneReviews = responseScenes.map((scene) => sceneReviewJson(scene, {      templateType,
       automaticText: localReview(scene),
       prompt: reviewPrompt,
       updatedAt: reviewUpdatedAt,

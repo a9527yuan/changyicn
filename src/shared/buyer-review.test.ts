@@ -4,6 +4,7 @@ import {
   buildBuyerReview,
   finalBuyerReview,
   parseBuyerReviewTemplate,
+  selectImageSafeBuyerReviews,
 } from "./buyer-review";
 
 describe("buyer review templates", () => {
@@ -29,6 +30,25 @@ describe("buyer review templates", () => {
     ]);
   });
 
+
+  it("normalizes, deduplicates, and retains a 2034-entry review library", () => {
+    const candidates = Array.from({ length: 2034 }, (_, index) => `第${index}条空间展示自然耐看的买家秀评价`);
+    const text = [...candidates, candidates[0], `  ${candidates[1]}  `].join("\r\n\r\n");
+
+    expect(parseBuyerReviewTemplate(text)).toEqual(candidates);
+  });
+
+  it("keeps only reviews that are safe to show with an image", () => {
+    expect(selectImageSafeBuyerReviews([
+      "客厅里的沙发和光线搭配自然，整体很耐看。",
+      "物流很快，包装也仔细，收到后非常满意。",
+      "坐在窗边看起来很放松，空间层次也很舒服。",
+      "真皮手感很好，颜色也很有质感。",
+    ])).toEqual([
+      "客厅里的沙发和光线搭配自然，整体很耐看。",
+      "坐在窗边看起来很放松，空间层次也很舒服。",
+    ]);
+  });
   it("rejects an empty or malformed reusable template", () => {
     expect(() => parseBuyerReviewTemplate("\n\n")).toThrow("invalid-review-template");
     expect(() => parseBuyerReviewTemplate("短\n\n" + "长".repeat(501))).toThrow("invalid-review-template");
@@ -39,5 +59,17 @@ describe("buyer review templates", () => {
     expect(buildBuyerReview({ templateType: "general", position: 1, sceneName: "hash.png", customCandidates: candidates })).toBe(candidates[1]);
     expect(finalBuyerReview({ automaticText: "生成正文", manualText: " 我的正文 " })).toBe("我的正文");
     expect(finalBuyerReview({ automaticText: " 生成正文 ", manualText: "" })).toBe("生成正文");
+  });
+  it("rotates a seeded custom library through 120 unique reviews", () => {
+    const candidates = Array.from({ length: 2034 }, (_, index) => `第${index}条空间展示自然耐看的买家秀评价`);
+    const firstBatch = Array.from({ length: 120 }, (_, position) => buildBuyerReview({
+      templateType: "general", position, sceneName: "hash.png", customCandidates: candidates, selectionSeed: "job-a",
+    }));
+    const otherSeed = buildBuyerReview({
+      templateType: "general", position: 0, sceneName: "hash.png", customCandidates: candidates, selectionSeed: "job-b",
+    });
+
+    expect(new Set(firstBatch).size).toBe(120);
+    expect(otherSeed).not.toBe(firstBatch[0]);
   });
 });

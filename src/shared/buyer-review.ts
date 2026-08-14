@@ -67,14 +67,32 @@ const closings = [
 ];
 
 export function parseBuyerReviewTemplate(text: string): string[] {
+  const seen = new Set<string>();
   const candidates = text
     .replace(/\r\n?/g, "\n")
     .split(/\n\s*\n+/)
     .map((candidate) => candidate.trim())
     .filter((candidate) => candidate.length >= 10 && candidate.length <= 500)
-    .slice(0, 500);
+    .filter((candidate) => !seen.has(candidate) && (seen.add(candidate), true))
+    .slice(0, 2500);
   if (candidates.length === 0) throw new Error("invalid-review-template");
   return candidates;
+}
+
+const imageUnsafeReviewTerms = [
+  "物流", "快递", "发货", "到货", "送货", "安装", "师傅", "客服", "售后", "商家", "店家", "包装", "赠品", "退款", "退货", "价格", "性价比", "便宜", "头层", "真皮", "牛皮", "材质", "海绵", "实木", "尺寸", "色差", "异味",
+] as const;
+
+export function selectImageSafeBuyerReviews(candidates: readonly string[]): string[] {
+  return candidates.filter((candidate) => !imageUnsafeReviewTerms.some((term) => candidate.includes(term)));
+}
+
+function stableStringHash(value: string): number {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 0x01000193);
+  }
+  return hash >>> 0;
 }
 
 export function buildBuyerReview(input: {
@@ -82,10 +100,12 @@ export function buildBuyerReview(input: {
   position: number;
   sceneName: string;
   customCandidates?: readonly string[];
+  selectionSeed?: string;
 }): string {
   const position = Math.max(0, Math.trunc(input.position));
   if (input.templateType === "general" && input.customCandidates?.length) {
-    return input.customCandidates[position % input.customCandidates.length].trim();
+    const start = input.selectionSeed ? stableStringHash(input.selectionSeed) % input.customCandidates.length : 0;
+    return input.customCandidates[(start + position) % input.customCandidates.length].trim();
   }
   const category = categoryFragments[input.templateType] ?? categoryFragments.general;
   return [

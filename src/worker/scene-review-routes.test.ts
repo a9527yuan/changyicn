@@ -62,10 +62,15 @@ class SceneReviewDb {
         }
         if (sql.startsWith("UPDATE scene_reviews SET automatic_text")) {
           if (!this.review) return { meta: { changes: 0 } };
+          if (sql.includes("automatic_source='local'")) {
+            const [, promptSnapshot, updatedAt, jobId, sceneId, ownerId] = statement.args;
+            if (jobId !== this.job.id || sceneId !== this.scene.id || ownerId !== this.job.owner_id || this.review.automatic_source !== "local" || this.review.manual_text.trim()) return { meta: { changes: 0 } };
+            this.review = { ...this.review, automatic_text: String(statement.args[0]), automatic_source: "local", prompt_snapshot: String(promptSnapshot), final_source: "automatic", updated_at: String(updatedAt) };
+            return { meta: { changes: 1 } };
+          }
           this.review = { ...this.review, automatic_text: String(statement.args[0]), automatic_source: "ai", final_source: "automatic", updated_at: String(statement.args[1]) };
           return { meta: { changes: 1 } };
-        }
-        return { meta: { changes: 0 } };
+        }        return { meta: { changes: 0 } };
       },
     };
     return statement;
@@ -137,6 +142,65 @@ describe("scene review routes", () => {
     expect(DB.generalTemplate?.body).toBe(text);
   });
 
+
+  it("refreshes an empty-manual legacy local review from safe general-library candidates", async () => {
+    const DB = new SceneReviewDb();
+    DB.job.review_template_type = "general";
+    DB.generalTemplate = { body: "物流很快，包装也仔细，收到后非常满意。\n\n客厅里的沙发和光线搭配自然，整体很耐看。", updated_at: "2026-08-14T00:00:00.000Z" };
+    DB.review = {
+      automatic_text: "这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。",
+      automatic_source: "local", prompt_snapshot: "旧提示", manual_text: "", final_source: "automatic", updated_at: "2026-08-13T00:00:00.000Z",
+    };
+
+    const response = await request("/api/jobs/job-1", {}, DB);
+    const body = await response.json() as { sceneReviews: Array<Record<string, unknown>> };
+
+    expect(body.sceneReviews[0]).toMatchObject({
+      automaticText: "客厅里的沙发和光线搭配自然，整体很耐看。",
+      automaticSource: "local", source: "template",
+    });
+    expect(String(body.sceneReviews[0].automaticText)).not.toContain("e9ebdff1");
+    expect(DB.review).toMatchObject({
+      automatic_text: "客厅里的沙发和光线搭配自然，整体很耐看。",
+      automatic_source: "local", final_source: "automatic",
+    });
+  });
+
+
+  it("falls back to the built-in category library when every general candidate is image-unsafe", async () => {
+    const DB = new SceneReviewDb();
+    DB.job.review_template_type = "general";
+    DB.generalTemplate = { body: "物流很快，包装也仔细，收到后非常满意。", updated_at: "2026-08-14T00:00:00.000Z" };
+    DB.review = {
+      automatic_text: "这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。",
+      automatic_source: "local", prompt_snapshot: "旧提示", manual_text: "", final_source: "automatic", updated_at: "2026-08-13T00:00:00.000Z",
+    };
+
+    const response = await request("/api/jobs/job-1", {}, DB);
+    const body = await response.json() as { sceneReviews: Array<Record<string, unknown>> };
+
+    expect(String(body.sceneReviews[0].automaticText)).not.toContain("物流");
+    expect(String(body.sceneReviews[0].automaticText)).toContain("沙发");
+    expect(String(body.sceneReviews[0].automaticText)).not.toContain("e9ebdff1");
+  });
+  it("never refreshes a legacy local review when manual text is non-empty", async () => {
+    const DB = new SceneReviewDb();
+    DB.job.review_template_type = "general";
+    DB.generalTemplate = { body: "客厅里的沙发和光线搭配自然，整体很耐看。", updated_at: "2026-08-14T00:00:00.000Z" };
+    DB.review = {
+      automatic_text: "这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。",
+      automatic_source: "local", prompt_snapshot: "旧提示", manual_text: "保留我手写的评价", final_source: "manual", updated_at: "2026-08-13T00:00:00.000Z",
+    };
+
+    const response = await request("/api/jobs/job-1", {}, DB);
+    const body = await response.json() as { sceneReviews: Array<Record<string, unknown>> };
+
+    expect(body.sceneReviews[0]).toMatchObject({
+      automaticText: "这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。",
+      finalText: "保留我手写的评价", source: "manual",
+    });
+    expect(DB.review?.automatic_text).toBe("这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。");
+  });
   it("makes valid AI regeneration the new final text and keeps it when a later generation fails", async () => {
     const DB = new SceneReviewDb();
     await request("/api/jobs/job-1", {}, DB);
