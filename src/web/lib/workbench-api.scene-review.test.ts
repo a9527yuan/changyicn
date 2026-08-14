@@ -32,14 +32,15 @@ describe("WorkbenchApi scene reviews", () => {
     const api = new WorkbenchApi();
 
     await expect(api.updateSceneReview("job 1", "scene/1", "颜色很耐看")).resolves.toMatchObject(saved);
-    await expect(api.regenerateSceneReview("job 1", "scene/1")).resolves.toMatchObject(regenerated);
+    await expect(api.regenerateSceneReview("job 1", "scene/1", "step/current")).resolves.toMatchObject(regenerated);
     expect(vi.mocked(fetch).mock.calls).toEqual([
       ["/api/jobs/job%201/scenes/scene%2F1/review", expect.objectContaining({
         method: "PATCH", credentials: "same-origin", body: JSON.stringify({ finalText: "颜色很耐看" }),
         headers: { "Content-Type": "application/json", "X-Changyi-Request": "workbench" },
       })],
       ["/api/jobs/job%201/scenes/scene%2F1/review/regenerate", expect.objectContaining({
-        method: "POST", credentials: "same-origin", headers: { "X-Changyi-Request": "workbench" },
+        method: "POST", credentials: "same-origin", body: JSON.stringify({ stepId: "step/current" }),
+        headers: { "Content-Type": "application/json", "X-Changyi-Request": "workbench" },
       })],
     ]);
   });

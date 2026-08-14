@@ -142,8 +142,8 @@ describe("TaskCenter result selection and buyer reviews", () => {
     await waitFor(() => expect(api.updateSceneReview).toHaveBeenCalledWith("job-1", "scene-1", "颜色很耐看，坐感也舒服。"));
     expect(screen.getByRole("img", { name: "001_04_远景.png" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
-    await waitFor(() => expect(api.regenerateSceneReview).toHaveBeenCalledWith("job-1", "scene-1"));
+    fireEvent.click(screen.getByRole("button", { name: "AI重新生成" }));
+    await waitFor(() => expect(api.regenerateSceneReview).toHaveBeenCalledWith("job-1", "scene-1", "wide"));
   });
 
   it("places buyer-review editing below the large preview in the same main result pane", async () => {

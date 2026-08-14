@@ -18,6 +18,8 @@ class SceneReviewDb {
     updated_at: "2026-08-13T00:00:00.000Z", created_at: "2026-08-13T00:00:00.000Z",
   };
   readonly scene = { id: "scene-1", job_id: "job-1", position: 1, source_name: "e9ebdff1cdd27ff93171aa1eb791dbf0.png", group_name: "奶油风客厅" };
+  readonly step = { id: "wide", scene_id: "scene-1", job_id: "job-1", status: "succeeded", result_asset_key: "jobs/job-1/results/scene-1/wide.jpg", result_expires_at: "2099-08-13T00:00:00.000Z", output_name: "001_04_远景.jpg" };
+  stepMismatch: "owner" | "job" | "scene" | null = null;
   review: ReviewRow | null = null;
   generalTemplate: { body: string; updated_at: string } | null = null;
   refreshMismatch: "owner" | "job" | "scene" | null = null;
@@ -32,6 +34,16 @@ class SceneReviewDb {
       args: [] as unknown[],
       bind: (...args: unknown[]) => { statement.args = args; return statement; },
       first: async () => {
+        if (sql.includes("FROM steps JOIN jobs") && sql.includes("steps.result_asset_key")) {
+          const isStrict = sql.includes("steps.id=?") && sql.includes("steps.scene_id=?") && sql.includes("steps.job_id=?")
+            && sql.includes("steps.status='succeeded'") && sql.includes("jobs.owner_id=?");
+          const [stepId, sceneId, jobId, ownerId] = statement.args;
+          const expectedOwner = this.stepMismatch === "owner" ? "other-owner" : this.job.owner_id;
+          const expectedJob = this.stepMismatch === "job" ? "other-job" : this.step.job_id;
+          const expectedScene = this.stepMismatch === "scene" ? "other-scene" : this.step.scene_id;
+          if (!isStrict || stepId !== this.step.id || sceneId !== expectedScene || jobId !== expectedJob || ownerId !== expectedOwner) return null;
+          return this.step;
+        }
         if (sql.startsWith("SELECT body,updated_at FROM buyer_review_templates")) return this.generalTemplate;
         if (sql.startsWith("SELECT * FROM jobs WHERE id=? AND owner_id=?")) {
           return statement.args[0] === this.job.id && statement.args[1] === this.job.owner_id ? this.job : null;
@@ -89,7 +101,9 @@ class SceneReviewDb {
             return { meta: { changes: 1 } };
           }
           if (!this.review) return { meta: { changes: 0 } };
-          this.review = { ...this.review, automatic_text: String(statement.args[0]), automatic_source: "ai", final_source: "automatic", updated_at: String(statement.args[1]) };
+          const [automaticText, updatedAt, jobId, sceneId] = statement.args;
+          if (jobId !== this.job.id || sceneId !== this.scene.id || !sql.includes("automatic_source='ai'") || !sql.includes("final_source='automatic'")) return { meta: { changes: 0 } };
+          this.review = { ...this.review, automatic_text: String(automaticText), automatic_source: "ai", final_source: "automatic", updated_at: String(updatedAt) };
           return { meta: { changes: 1 } };
         }
         return { meta: { changes: 0 } };
@@ -106,10 +120,19 @@ class SceneReviewDb {
   }
 }
 
-const request = (path: string, init: RequestInit = {}, DB = new SceneReviewDb(), AI?: { run: ReturnType<typeof vi.fn> }) => createApp().request(path, {
+class SceneReviewKv {
+  value: ArrayBuffer | null = Uint8Array.from([0xff, 0xd8, 0xff]).buffer;
+  metadata: { contentType?: string } | null = { contentType: "image/jpeg" };
+  readonly getWithMetadata = vi.fn(async (key: string, type: string) => {
+    if (key !== "jobs/job-1/results/scene-1/wide.jpg" || type !== "arrayBuffer") return { value: null, metadata: null };
+    return { value: this.value, metadata: this.metadata };
+  });
+}
+
+const request = (path: string, init: RequestInit = {}, DB = new SceneReviewDb(), AI?: { run: ReturnType<typeof vi.fn> }, ASSETS_KV = new SceneReviewKv()) => createApp().request(path, {
   ...init,
   headers: { Authorization: "Bearer owner", ...(init.headers ?? {}) },
-}, { OWNER_KEY: "owner", BRIDGE_KEY: "bridge", DB, AI } as never);
+}, { OWNER_KEY: "owner", BRIDGE_KEY: "bridge", DB, AI, ASSETS_KV } as never);
 
 describe("scene review routes", () => {
   it("returns and persists a clean category review without filename hashes", async () => {
@@ -301,25 +324,97 @@ describe("scene review routes", () => {
     expect(DB.refreshUpdateRuns).toBe(120);
     expect(DB.refreshRunsOutsideBatch).toBe(0);
   });
-  it("makes valid AI regeneration the new final text and keeps it when a later generation fails", async () => {
+  it.each([
+    null,
+    JSON.stringify([]),
+    JSON.stringify({}),
+    JSON.stringify({ stepId: " " }),
+    JSON.stringify({ stepId: "x".repeat(257) }),
+  ])("rejects a bad result step body before AI runs", async (body) => {
+    const AI = { run: vi.fn() };
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, ...(body === null ? {} : { body }),
+    }, new SceneReviewDb(), AI);
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "bad-result-step" });
+    expect(AI.run).not.toHaveBeenCalled();
+  });
+
+  it.each(["owner", "job", "scene"] as const)("rejects a result whose %s does not match without calling AI", async (constraint) => {
+    const DB = new SceneReviewDb();
+    DB.stepMismatch = constraint;
+    const AI = { run: vi.fn() };
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+    }, DB, AI);
+
+    expect(response.status).toBe(404);
+    expect(AI.run).not.toHaveBeenCalled();
+  });
+
+  it("does not update or call AI when the selected result image is unavailable", async () => {
+    const DB = new SceneReviewDb();
+    await request("/api/jobs/job-1", {}, DB);
+    const before = { ...DB.review! };
+    const ASSETS_KV = new SceneReviewKv();
+    ASSETS_KV.value = null;
+    const AI = { run: vi.fn() };
+
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+    }, DB, AI, ASSETS_KV);
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: "review-image-unavailable" });
+    expect(DB.review).toEqual(before);
+    expect(AI.run).not.toHaveBeenCalled();
+  });
+
+  it("sends the selected image and strict visible-only category rules to Gemma and makes choices text final", async () => {
+    const DB = new SceneReviewDb();
+    await request("/api/jobs/job-1", {}, DB);
+    const AI = { run: vi.fn().mockResolvedValue({
+      choices: [{ message: { content: [{ type: "text", text: "奶油色沙发造型简洁，和客厅暖光及浅色软装搭配自然，画面清爽又温馨。" }] } }],
+    }) };
+    const ASSETS_KV = new SceneReviewKv();
+
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+    }, DB, AI, ASSETS_KV);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ source: "ai", finalText: "奶油色沙发造型简洁，和客厅暖光及浅色软装搭配自然，画面清爽又温馨。" });
+    expect(ASSETS_KV.getWithMetadata).toHaveBeenCalledWith("jobs/job-1/results/scene-1/wide.jpg", "arrayBuffer");
+    expect(AI.run).toHaveBeenCalledTimes(1);
+    const [model, input] = AI.run.mock.calls[0] as [string, Record<string, unknown>];
+    expect(model).toBe("@cf/google/gemma-4-26b-a4b-it");
+    const messages = input.messages as Array<{ role: string; content: unknown }>;
+    expect(messages[1].content).toEqual(expect.arrayContaining([
+      { type: "image_url", image_url: { url: "data:image/jpeg;base64,/9j/", detail: "low" } },
+    ]));
+    const rules = JSON.stringify(messages);
+    expect(rules).toContain("布艺");
+    expect(rules).toContain("仅描述画面可见");
+    for (const forbidden of ["物流", "发货", "安装", "客服", "售后", "价格", "尺寸", "材质真假", "皮质真伪", "坐感", "使用体验"]) expect(rules).toContain(forbidden);
+    expect(input).toMatchObject({ max_completion_tokens: 180, temperature: 0.4 });
+    expect(DB.review).toMatchObject({ automatic_source: "ai", final_source: "automatic", automatic_text: "奶油色沙发造型简洁，和客厅暖光及浅色软装搭配自然，画面清爽又温馨。" });
+  });
+
+  it("keeps the previous database review when AI generation fails", async () => {
     const DB = new SceneReviewDb();
     await request("/api/jobs/job-1", {}, DB);
     await request("/api/jobs/job-1/scenes/scene-1/review", {
       method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ finalText: "我自己的买家秀评价" }),
     }, DB);
-    const AI = { run: vi.fn().mockResolvedValueOnce({ response: "这张客厅图的光线柔和，沙发融入空间很自然。" }).mockResolvedValueOnce({ response: "   " }) };
+    const before = { ...DB.review! };
+    const AI = { run: vi.fn().mockRejectedValue(new Error("offline")) };
 
-    const success = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", { method: "POST" }, DB, AI);
-    expect(success.status).toBe(200);
-    expect(await success.json()).toMatchObject({ source: "ai", finalText: "这张客厅图的光线柔和，沙发融入空间很自然。" });
-    expect(DB.review?.manual_text).toBe("我自己的买家秀评价");
-    expect(DB.review?.final_source).toBe("automatic");
-    const aiText = DB.review?.automatic_text;
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+    }, DB, AI);
 
-    const empty = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", { method: "POST" }, DB, AI);
-    expect(empty.status).toBe(503);
-    expect(DB.review?.automatic_text).toBe(aiText);
-    expect(DB.review?.manual_text).toBe("我自己的买家秀评价");
-    expect(DB.review?.final_source).toBe("automatic");
+    expect(response.status).toBe(503);
+    expect(DB.review).toEqual(before);
   });
 });

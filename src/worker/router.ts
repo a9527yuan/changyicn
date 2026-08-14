@@ -44,6 +44,55 @@ function normalizeTemplateType(value: unknown): ReviewTemplateType {
     : "general";
 }
 
+const REVIEW_IMAGE_LIMIT_BYTES = 10 * 1024 * 1024;
+const REVIEW_TEMPLATE_LABELS: Record<ReviewTemplateType, string> = {
+  general: "通用",
+  fabric: "布艺",
+  functional: "功能",
+  leather: "皮艺",
+};
+
+function resultImageContentType(metadataContentType: unknown, outputName: string): string {
+  if (typeof metadataContentType === "string" && metadataContentType.trim()) return metadataContentType.trim();
+  const extension = outputName.toLowerCase().split(".").pop();
+  if (extension === "jpg" || extension === "jpeg") return "image/jpeg";
+  if (extension === "webp") return "image/webp";
+  return "image/png";
+}
+
+function arrayBufferToBase64(value: ArrayBuffer): string {
+  const bytes = new Uint8Array(value);
+  const chunks: string[] = [];
+  const chunkSize = 32 * 1024;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const end = Math.min(offset + chunkSize, bytes.length);
+    let chunk = "";
+    for (let index = offset; index < end; index += 1) chunk += String.fromCharCode(bytes[index]);
+    chunks.push(chunk);
+  }
+  return btoa(chunks.join(""));
+}
+
+function generatedReviewCandidate(value: unknown): string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "";
+  const result = value as Record<string, unknown>;
+  const choices = Array.isArray(result.choices) ? result.choices : [];
+  const firstChoice = choices[0];
+  if (firstChoice && typeof firstChoice === "object" && !Array.isArray(firstChoice)) {
+    const message = (firstChoice as Record<string, unknown>).message;
+    if (message && typeof message === "object" && !Array.isArray(message)) {
+      const content = (message as Record<string, unknown>).content;
+      if (typeof content === "string") return content;
+      if (Array.isArray(content)) {
+        return content.flatMap((part) => part && typeof part === "object" && !Array.isArray(part) && typeof (part as Record<string, unknown>).text === "string"
+          ? [(part as Record<string, unknown>).text as string]
+          : []).join("");
+      }
+    }
+  }
+  return typeof result.response === "string" ? result.response : "";
+}
+
 const legacyLocalReviewText = "这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。";
 
 function imageSafeTemplateCandidates(body: string): string[] | undefined {
@@ -1237,31 +1286,62 @@ export function createApp() {
   });
 
   app.post("/api/jobs/:jobId/scenes/:sceneId/review/regenerate", async (c) => {
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ error: "bad-result-step" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "bad-result-step" }, 400);
+    const rawStepId = (body as { stepId?: unknown }).stepId;
+    if (typeof rawStepId !== "string" || !rawStepId.trim() || rawStepId.length > 256) return c.json({ error: "bad-result-step" }, 400);
+    const stepId = rawStepId.trim();
+    const { jobId, sceneId } = c.req.param();
+    const step = await c.env.DB.prepare("SELECT steps.result_asset_key,steps.result_expires_at,steps.output_name FROM steps JOIN jobs ON jobs.id=steps.job_id WHERE steps.id=? AND steps.scene_id=? AND steps.job_id=? AND steps.status='succeeded' AND jobs.owner_id=?")
+      .bind(stepId, sceneId, jobId, c.get("owner"))
+      .first<{ result_asset_key: string | null; result_expires_at: string | null; output_name: string }>();
+    if (!step) return c.json({ error: "not-found" }, 404);
+    if (step.result_expires_at && Date.now() >= Date.parse(step.result_expires_at)) return c.json({ error: "result-expired" }, 410);
+    if (!step.result_asset_key) return c.json({ error: "not-found" }, 404);
+
+    let image: { value: ArrayBuffer | null; metadata: { contentType?: string } | null };
+    try {
+      image = await c.env.ASSETS_KV.getWithMetadata<{ contentType?: string }>(step.result_asset_key, "arrayBuffer");
+    } catch {
+      return c.json({ error: "review-image-unavailable" }, 503);
+    }
+    if (!image.value || image.value.byteLength > REVIEW_IMAGE_LIMIT_BYTES) return c.json({ error: "review-image-unavailable" }, 503);
+
     const row = await ownedSceneReview(c);
     if (!row) return c.json({ error: "not-found" }, 404);
-    const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("jobId"), c.get("owner")).first<Record<string, unknown>>();
+    const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(jobId, c.get("owner")).first<Record<string, unknown>>();
     if (!job) return c.json({ error: "not-found" }, 404);
-    const now = new Date().toISOString();
+    if (!c.env.AI) return c.json({ error: "review-generation-unavailable" }, 503);
+
     const prompt = promptSnapshot(job);
     const fallback = await reviewFallback(c, job, row);
-    await c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO NOTHING")
-      .bind(c.req.param("jobId"), c.req.param("sceneId"), fallback.automaticText, "local", prompt, "", now).run();
-    if (!c.env.AI) return c.json({ error: "review-generation-unavailable" }, 503);
+    const contentType = resultImageContentType(image.metadata?.contentType, step.output_name);
+    const dataUrl = `data:${contentType};base64,${arrayBufferToBase64(image.value)}`;
+    const templateLabel = REVIEW_TEMPLATE_LABELS[normalizeTemplateType(job.review_template_type)];
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
-      const generation = c.env.AI.run("@cf/zai-org/glm-4.7-flash", {
+      const generation = c.env.AI.run("@cf/google/gemma-4-26b-a4b-it", {
         messages: [
-          { role: "system", content: "只输出一段80字以内的中文家居买家秀评价。只描述画面、沙发、空间搭配和真实使用观感；不得编造物流、安装、售后、材质参数或商品事实。" },
-          { role: "user", content: `场景：${row.group_name || row.source_name}\n任务说明：${prompt || "无"}\n请润色评价。` },
+          { role: "system", content: "你是严格基于图片写中文沙发买家秀评价的助手。仅描述画面可见内容，不得猜测或补充图片之外的信息；只输出一段自然中文买家秀评价，建议40-100字，不带标题、引号、文件名或hash。" },
+          { role: "user", content: [
+            { type: "text", text: `模板分类：${templateLabel}。仅描述画面可见的沙发外观、色彩、造型、空间搭配、光线与整体氛围；不得编造物流、发货、安装、客服、售后、价格、尺寸、材质真假、皮质真伪、坐感或使用体验。场景：${row.group_name || "当前场景"}。任务说明仅作画面识别参考：${prompt || "无"}。` },
+            { type: "image_url", image_url: { url: dataUrl, detail: "low" } },
+          ] },
         ],
-        max_tokens: 160,
+        max_completion_tokens: 180,
+        temperature: 0.4,
+        thinking: false,
       });
-      const result = await Promise.race([generation, new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("review-generation-timeout")), 12_000))]) as Record<string, unknown>;
-      const candidate = typeof result.response === "string" ? result.response : "";
-      const automaticText = normalizeReviewText(candidate, 2000);
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timeoutId = setTimeout(() => reject(new Error("review-generation-timeout")), 12_000);
+      });
+      const result = await Promise.race([generation, timeout]);
+      const automaticText = normalizeReviewText(generatedReviewCandidate(result), 2000);
       if (!automaticText) throw new Error("review-generation-empty");
       const updatedAt = new Date().toISOString();
       const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='ai',final_source='automatic',updated_at=? WHERE job_id=? AND scene_id=?")
-        .bind(automaticText, updatedAt, c.req.param("jobId"), c.req.param("sceneId")).run();
+        .bind(automaticText, updatedAt, jobId, sceneId).run();
       if ((update.meta?.changes ?? 0) !== 1) throw new Error("review-update-failed");
       return c.json(sceneReviewJson(
         { ...row, automatic_text: automaticText, automatic_source: "ai", final_source: "automatic", updated_at: updatedAt },
@@ -1269,6 +1349,8 @@ export function createApp() {
       ));
     } catch {
       return c.json({ error: "review-generation-unavailable" }, 503);
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
   });
 

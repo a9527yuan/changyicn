@@ -115,7 +115,7 @@ describe("SceneReviewDrawer", () => {
 
     fireEvent.change(editor, { target: { value: "保存中的正文" } });
     await vi.advanceTimersByTimeAsync(450);
-    fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
+    fireEvent.click(screen.getByRole("button", { name: "AI重新生成" }));
     expect(onRegenerate).not.toHaveBeenCalled();
 
     await act(async () => { resolveSave({ ...review, finalText: "保存中的正文", source: "manual" }); await Promise.resolve(); });
@@ -132,8 +132,24 @@ describe("SceneReviewDrawer", () => {
     const onRegenerate = vi.fn().mockRejectedValue(new Error("offline"));
     render(<SceneReviewDrawer review={review} onSaveFinal={vi.fn()} onRegenerate={onRegenerate} onReviewChange={vi.fn()} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
-    expect(await screen.findByText("重新生成失败，已保留当前评价。可稍后重试。")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "AI重新生成" }));
+    expect(await screen.findByText("AI生成失败，已保留当前评价。可稍后重试。")).toBeInTheDocument();
     expect(screen.getByLabelText("当前图片的买家秀评价")).toHaveValue("布料柔软，坐着很舒服。");
+  });
+
+  it("shows that AI is looking at the image while generation is pending", async () => {
+    let resolveRegenerate!: (saved: SceneReview) => void;
+    const onRegenerate = vi.fn(() => new Promise<SceneReview>((resolve) => { resolveRegenerate = resolve; }));
+    render(<SceneReviewDrawer review={review} onSaveFinal={vi.fn()} onRegenerate={onRegenerate} onReviewChange={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "AI重新生成" }));
+    expect(screen.getByRole("button", { name: "AI正在看图生成…" })).toBeDisabled();
+    await act(async () => { await Promise.resolve(); });
+    expect(onRegenerate).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveRegenerate({ ...review, finalText: "AI 正文", source: "ai", automaticSource: "ai" });
+      await Promise.resolve();
+    });
   });
 });

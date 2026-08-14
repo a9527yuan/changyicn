@@ -18,7 +18,7 @@ type TaskCenterApi = {
   retryStep(jobId: string, stepId: string, taskType: TaskType): Promise<unknown>;
   fetchResult?(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob>;
   updateSceneReview?(jobId: string, sceneId: string, finalText: string): Promise<SceneReview>;
-  regenerateSceneReview?(jobId: string, sceneId: string): Promise<SceneReview>;
+  regenerateSceneReview?(jobId: string, sceneId: string, stepId: string): Promise<SceneReview>;
   deleteTask?(id: string, signal?: AbortSignal): Promise<{ kind: "deleted"; id: string }>;
 };
 type InFlight = { key: string; controller: AbortController; promise: Promise<void> };
@@ -356,8 +356,13 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   }, [api]);
   const regenerateSceneReview = useCallback((sceneId: string) => {
     if (!api.regenerateSceneReview || !selectedIdRef.current) return Promise.reject(new Error("scene-review-unavailable"));
-    return api.regenerateSceneReview(selectedIdRef.current, sceneId);
-  }, [api]);
+    const result = detail?.steps.find((step) => step.id === selectedResultId);
+    const review = detail?.sceneReviews?.find((item) => item.sceneId === sceneId);
+    if (!result || result.status !== "succeeded" || result.sceneId !== sceneId || review?.sceneId !== result.sceneId) {
+      return Promise.reject(new Error("scene-review-result-unavailable"));
+    }
+    return api.regenerateSceneReview(selectedIdRef.current, sceneId, result.id);
+  }, [api, detail, selectedResultId]);
 
 
   const confirmDelete = async () => {

@@ -93,7 +93,7 @@ export function SceneReviewDrawer({ review, onSaveFinal, onRegenerate, onReviewC
         <h3>{review.groupName || review.sourceName}</h3>
       </div>
       <button type="button" disabled={regenerating} onClick={() => void regenerate()}>
-        {regenerating ? "正在生成…" : "重新生成"}
+        {regenerating ? "AI正在看图生成…" : "AI重新生成"}
       </button>
     </header>
     <label htmlFor={`scene-review-${review.sceneId}`}>当前图片的买家秀评价</label>
@@ -118,7 +118,7 @@ export function SceneReviewDrawer({ review, onSaveFinal, onRegenerate, onReviewC
             : `${finalText.length} / 4000 · 下载时只写入这段正文`}
     </small>
     {regenerateError
-      ? <p className="scene-review-error" role="alert">重新生成失败，已保留当前评价。可稍后重试。</p>
+      ? <p className="scene-review-error" role="alert">AI生成失败，已保留当前评价。可稍后重试。</p>
       : null}
   </aside>;
 }

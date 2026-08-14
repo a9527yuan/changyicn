@@ -121,8 +121,8 @@ export class WorkbenchApi {
     return response.json() as Promise<NonNullable<TaskDetail["sceneReviews"]>[number]>;
   }
 
-  regenerateSceneReview(jobId: string, sceneId: string): Promise<NonNullable<TaskDetail["sceneReviews"]>[number]> {
-    return this.postJson(`/jobs/${encodeURIComponent(jobId)}/scenes/${encodeURIComponent(sceneId)}/review/regenerate`);
+  regenerateSceneReview(jobId: string, sceneId: string, stepId: string): Promise<NonNullable<TaskDetail["sceneReviews"]>[number]> {
+    return this.postJson(`/jobs/${encodeURIComponent(jobId)}/scenes/${encodeURIComponent(sceneId)}/review/regenerate`, { stepId });
   }
 
   async fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> {
