@@ -101,7 +101,7 @@ type CreateBatchJobBase = {
   submitKey: string;
   displayName: string;
   model: string;
-  reviewTemplateType: ReviewTemplateType;
+  reviewTemplateType?: ReviewTemplateType;
   customInstructions?: string;
   supportReferences: string[];
   conflictStrategy: "resume";

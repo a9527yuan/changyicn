@@ -1162,8 +1162,8 @@ export function createApp() {
     const templateType = normalizeTemplateType(job.review_template_type);
     let customCandidates: string[] | undefined;
     if (templateType === "general") {
-      const template = await c.env.DB.prepare("SELECT body,updated_at FROM buyer_review_templates WHERE owner_id=?")
-        .bind(c.get("owner")).first() as Promise<{ body: string; updated_at: string } | null>;
+      const template = (await c.env.DB.prepare("SELECT body,updated_at FROM buyer_review_templates WHERE owner_id=?")
+        .bind(c.get("owner")).first()) as { body: string; updated_at: string } | null;
       if (template?.body) {
         try { customCandidates = parseBuyerReviewTemplate(template.body); } catch { customCandidates = undefined; }
       }
@@ -1253,8 +1253,8 @@ export function createApp() {
     const templateType = normalizeTemplateType(job.review_template_type);
     let customCandidates: string[] | undefined;
     if (templateType === "general") {
-      const template = await c.env.DB.prepare("SELECT body,updated_at FROM buyer_review_templates WHERE owner_id=?")
-        .bind(c.get("owner")).first<{ body: string; updated_at: string }>();
+      const template = (await c.env.DB.prepare("SELECT body,updated_at FROM buyer_review_templates WHERE owner_id=?")
+        .bind(c.get("owner")).first()) as { body: string; updated_at: string } | null;
       if (template?.body) {
         try { customCandidates = parseBuyerReviewTemplate(template.body); } catch { customCandidates = undefined; }
       }

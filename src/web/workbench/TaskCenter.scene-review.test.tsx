@@ -15,7 +15,8 @@ const task: TaskSummary = {
 };
 const sceneReview: SceneReview = {
   sceneId: "scene-1", position: 1, sourceName: "001.png", groupName: "奶油风客厅",
-  automaticText: "本地评价正文", automaticSource: "local", promptSnapshot: "保持沙发颜色",
+  templateType: "fabric", finalText: "布料柔软，坐着很舒服。", source: "template",
+  automaticText: "布料柔软，坐着很舒服。", automaticSource: "local", promptSnapshot: "保持沙发颜色",
   manualText: "", updatedAt: "2026-08-13T00:00:00.000Z",
 };
 const detail: TaskDetail = {
@@ -39,46 +40,60 @@ function setup() {
   const api = {
     listTasks: vi.fn().mockResolvedValue([task]), getBridgeStatus: vi.fn().mockResolvedValue(bridge), getTask: vi.fn().mockResolvedValue(detail),
     fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })), controlJob: vi.fn(), retryStep: vi.fn(),
-    updateSceneReview: vi.fn().mockImplementation(async (_jobId: string, _sceneId: string, manualText: string) => ({ ...sceneReview, manualText })),
-    regenerateSceneReview: vi.fn().mockResolvedValue({ ...sceneReview, automaticText: "AI 润色后的评价", automaticSource: "ai" as const }),
+    updateSceneReview: vi.fn().mockImplementation(async (_jobId: string, _sceneId: string, finalText: string) => ({ ...sceneReview, finalText, source: "manual" as const })),
+    regenerateSceneReview: vi.fn().mockResolvedValue({ ...sceneReview, finalText: "AI 润色后的评价", automaticText: "AI 润色后的评价", source: "ai" as const, automaticSource: "ai" as const }),
   };
   render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
   return api;
 }
 
-describe("TaskCenter scene filtering and review txt", () => {
-  it("filters the gallery and activity list and selects the first remaining success", async () => {
+describe("TaskCenter result selection and buyer reviews", () => {
+  it("starts with nothing checked, uses Space to toggle and Left/Right only to navigate", async () => {
     setup();
     expect(await screen.findByRole("img", { name: "001_04_远景.png" })).toBeInTheDocument();
+    expect(screen.getByText("已选 0 张")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "下载已选 0 张" })).toBeDisabled();
 
-    fireEvent.change(screen.getByLabelText("画面类型"), { target: { value: "front" } });
+    fireEvent.keyDown(document, { key: " ", code: "Space" });
+    expect(screen.getByText("已选 1 张")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "ArrowLeft" });
     expect(await screen.findByRole("img", { name: "001_01_正面.png" })).toBeInTheDocument();
-    expect(within(screen.getByLabelText("已完成结果")).getAllByRole("listitem")).toHaveLength(1);
-    expect(screen.queryByText("002_02_侧面.png")).not.toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "ArrowUp" });
+    expect(screen.getByRole("img", { name: "001_01_正面.png" })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: " ", code: "Space" });
+    expect(screen.getByText("已选 2 张")).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText("画面类型"), { target: { value: "all" } });
-    fireEvent.change(screen.getByLabelText("结果状态"), { target: { value: "failed" } });
-    expect(screen.getByText("002_02_侧面.png")).toBeInTheDocument();
-    expect(screen.getByText("筛选结果中没有可预览图片")).toBeInTheDocument();
+    const search = screen.getByLabelText("搜索任务");
+    search.focus();
+    fireEvent.keyDown(search, { key: "ArrowRight" });
+    expect(screen.getByRole("img", { name: "001_01_正面.png" })).toBeInTheDocument();
   });
 
-  it("keeps the drawer closed by default, follows the selected scene, and wires save and regenerate", async () => {
+  it("supports every angle filter plus select-visible and clear-all controls", async () => {
+    setup();
+    await screen.findByRole("img", { name: "001_04_远景.png" });
+    const filter = screen.getByLabelText("画面类型");
+    expect(within(filter).getByRole("option", { name: "左前45度" })).toBeInTheDocument();
+    expect(within(filter).getByRole("option", { name: "右前45度" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "全选当前筛选" }));
+    expect(screen.getByText("已选 2 张")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "全部不选" }));
+    expect(screen.getByText("已选 0 张")).toBeInTheDocument();
+  });
+
+  it("keeps the center preview stable while buyer-review editing lives in the right inspector", async () => {
     const api = setup();
     await screen.findByRole("img", { name: "001_04_远景.png" });
-    expect(screen.queryByRole("complementary", { name: "场景评价" })).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "评价 TXT" }));
-    expect(screen.getByRole("complementary", { name: "场景评价" })).toHaveTextContent("奶油风客厅");
-    const manual = screen.getByLabelText("手动补充");
-    fireEvent.change(manual, { target: { value: "颜色很耐看" } });
-    fireEvent.keyDown(manual, { key: "ArrowLeft" });
-    await waitFor(() => expect(api.updateSceneReview).toHaveBeenCalledWith("job-1", "scene-1", "颜色很耐看"));
+    expect(screen.getByRole("tab", { name: "处理明细" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "买家秀评价" }));
+    const editor = screen.getByLabelText("当前图片的买家秀评价");
+    fireEvent.change(editor, { target: { value: "颜色很耐看，坐感也舒服。" } });
+    fireEvent.keyDown(editor, { key: "ArrowLeft" });
+    await waitFor(() => expect(api.updateSceneReview).toHaveBeenCalledWith("job-1", "scene-1", "颜色很耐看，坐感也舒服。"));
     expect(screen.getByRole("img", { name: "001_04_远景.png" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
     await waitFor(() => expect(api.regenerateSceneReview).toHaveBeenCalledWith("job-1", "scene-1"));
-    expect(await screen.findByText("AI 润色后的评价")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "关闭评价 TXT" }));
-    expect(screen.queryByRole("complementary", { name: "场景评价" })).not.toBeInTheDocument();
   });
 });
