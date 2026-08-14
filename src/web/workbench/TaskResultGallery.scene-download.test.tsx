@@ -5,41 +5,26 @@ import { TaskResultGallery } from "./TaskResultGallery";
 import type { SceneReview, TaskStep } from "./types";
 
 const step = (id: string, sceneId: string, outputName: string, position: number): TaskStep => ({
-  id,
-  sceneId,
-  outputName,
-  position,
-  sourceName: `${sceneId}.png`,
-  kind: "front",
-  status: "succeeded",
-  error: null,
-  downloadable: true,
+  id, sceneId, outputName, position, sourceName: `${sceneId}.png`,
+  kind: "front", status: "succeeded", error: null, downloadable: true,
 });
 
 const review = (sceneId: string, position: number, groupName: string): SceneReview => ({
-  sceneId,
-  position,
-  sourceName: `${sceneId}.png`,
-  groupName,
-  automaticText: `${groupName}整体自然协调。`,
-  automaticSource: "local",
-  promptSnapshot: "保持沙发主体",
-  manualText: `补充 ${groupName}`,
+  sceneId, position, sourceName: `${sceneId}.png`, groupName,
+  templateType: "general", finalText: `${groupName}这款沙发很好看，坐着也很舒服。`, source: "template",
+  automaticText: `${groupName}这款沙发很好看，坐着也很舒服。`,
+  automaticSource: "local", promptSnapshot: "", manualText: "",
   updatedAt: "2026-08-13T00:00:00.000Z",
 });
 
-describe("TaskResultGallery scene downloads", () => {
+describe("TaskResultGallery selected scene downloads", () => {
   beforeEach(() => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:preview");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
   });
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-  afterEach(() => {
-    cleanup();
-    vi.restoreAllMocks();
-  });
-
-  it("downloads every scene and one review TXT per scene even when the gallery is filtered", async () => {
+  it("downloads only checked images and one clean review TXT for their scenes", async () => {
     const allSteps = [
       step("front-1", "scene-1", "001_01_正面.png", 1),
       step("front-2", "scene-2", "002_01_正面.png", 2),
@@ -52,26 +37,37 @@ describe("TaskResultGallery scene downloads", () => {
       api={{ fetchResult }}
       jobId="job-scenes"
       taskName="批量洗图"
-      steps={[allSteps[0]]}
+      steps={allSteps}
       downloadSteps={allSteps}
       sceneReviews={sceneReviews}
+      selectedResultId="front-1"
+      selectedDownloadIds={new Set(["front-1"])}
+      onToggleDownload={vi.fn()}
       downloadEnvironment={{ saveBlob: async (blob) => { saved.push(blob); } }}
     />);
 
-    expect(screen.queryByRole("listitem", { name: "002_01_正面.png" })).not.toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: "打包下载 2 张" }));
+    expect(screen.queryByRole("link", { name: "下载当前图片" })).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "下载已选 1 张" }));
 
     await waitFor(() => expect(saved).toHaveLength(1));
     const files = unzipSync(new Uint8Array(await saved[0].arrayBuffer()));
     expect(Object.keys(files).sort()).toEqual([
       "01_奶油风客厅/01_正面.png",
       "01_奶油风客厅/评价.txt",
-      "02_原木风客厅/01_正面.png",
-      "02_原木风客厅/评价.txt",
     ].sort());
-    expect(new TextDecoder().decode(files["01_奶油风客厅/评价.txt"])).toContain("奶油风客厅整体自然协调。");
-    expect(fetchResult.mock.calls.filter(([, stepId]) => stepId === "front-1")).toHaveLength(2);
-    expect(fetchResult).toHaveBeenCalledWith("job-scenes", "front-2", expect.any(AbortSignal));
-    expect(await screen.findByText("下载完成：2 张图片、2 个评价 TXT 已保存到您选择的文件夹")).toBeInTheDocument();
+    expect(new TextDecoder().decode(files["01_奶油风客厅/评价.txt"])).toBe("奶油风客厅这款沙发很好看，坐着也很舒服。");
+    expect(fetchResult).not.toHaveBeenCalledWith("job-scenes", "front-2", expect.any(AbortSignal));
+    expect(await screen.findByText("下载完成：1 张图片、1 个评价 TXT 已保存到您选择的文件夹")).toBeInTheDocument();
+  });
+
+  it("disables downloading when no result is checked", async () => {
+    render(<TaskResultGallery
+      api={{ fetchResult: vi.fn().mockResolvedValue(new Blob(["image"])) }}
+      jobId="job-none"
+      steps={[step("front-1", "scene-1", "001_01_正面.png", 1)]}
+      selectedDownloadIds={new Set()}
+      onToggleDownload={vi.fn()}
+    />);
+    expect(await screen.findByRole("button", { name: "下载已选 0 张" })).toBeDisabled();
   });
 });

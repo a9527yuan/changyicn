@@ -128,9 +128,9 @@ describe("TaskCenter", () => {
     fireEvent.keyDown(window, { key: "ArrowRight" });
     await expectSelected("001_00_替换基础图.png");
     expect(scrollTo).toHaveBeenCalledWith({ top: 480, behavior: "smooth" });
-    fireEvent.keyDown(window, { key: "ArrowDown" });
+    fireEvent.keyDown(window, { key: "ArrowRight" });
     await expectSelected("001_02_侧面.png");
-    fireEvent.keyDown(window, { key: "ArrowDown" });
+    fireEvent.keyDown(window, { key: "ArrowRight" });
     await expectSelected("001_04_远景.png");
     fireEvent.keyDown(window, { key: "ArrowRight" });
     await expectSelected("001_00_替换基础图.png");
