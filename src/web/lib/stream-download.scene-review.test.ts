@@ -86,4 +86,28 @@ describe("scene review downloads", () => {
     expect(taskDirectory.getDirectoryHandle).toHaveBeenCalledWith("01_奶油风客厅", { create: true });
     expect(writes).toEqual(["01_正面.png", "评价.txt"]);
   });
+
+  it("always replaces the fixed review TXT instead of skipping or suffixing it", async () => {
+    const contents = new Map([["评价.txt", "旧内容"]]);
+    const writes: Array<{ name: string; content: string }> = [];
+    const sceneDirectory = {
+      getFileHandle: vi.fn(async (name: string, options?: { create?: boolean }) => {
+        if (!contents.has(name) && !options?.create) throw new DOMException("missing", "NotFoundError");
+        return {
+          getFile: async () => ({ size: new Blob([contents.get(name) ?? ""]).size }),
+          createWritable: async () => ({
+            write: async (blob: Blob) => { const content = await blob.text(); contents.set(name, content); writes.push({ name, content }); },
+            close: async () => undefined,
+          }),
+        };
+      }),
+    };
+    const sink = createDirectorySink({ getDirectoryHandle: vi.fn(async () => ({ getDirectoryHandle: vi.fn(async () => sceneDirectory) })) });
+
+    await sink.write(item({ id: "review", fileName: "评价.txt", folderPath: ["01_客厅"], itemKind: "text" }), new Blob(["新内容"]));
+
+    expect(writes).toEqual([{ name: "评价.txt", content: "新内容" }]);
+    expect([...contents.keys()]).toEqual(["评价.txt"]);
+  });
+
 });

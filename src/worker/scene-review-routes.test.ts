@@ -7,6 +7,7 @@ type ReviewRow = {
   prompt_snapshot: string;
   manual_text: string;
   updated_at: string;
+  final_source: "manual" | "automatic";
 };
 
 class SceneReviewDb {
@@ -52,16 +53,16 @@ class SceneReviewDb {
               automatic_text: this.review?.automatic_text ?? String(automaticText),
               automatic_source: this.review?.automatic_source ?? automaticSource as "local" | "ai",
               prompt_snapshot: this.review?.prompt_snapshot ?? String(promptSnapshot),
-              manual_text: String(manualText), updated_at: String(updatedAt),
+              manual_text: String(manualText), final_source: "manual", updated_at: String(updatedAt),
             };
           } else if (!this.review) {
-            this.review = { automatic_text: String(automaticText), automatic_source: automaticSource as "local" | "ai", prompt_snapshot: String(promptSnapshot), manual_text: String(manualText), updated_at: String(updatedAt) };
+            this.review = { automatic_text: String(automaticText), automatic_source: automaticSource as "local" | "ai", prompt_snapshot: String(promptSnapshot), manual_text: String(manualText), final_source: "manual", updated_at: String(updatedAt) };
           }
           return { meta: { changes: 1 } };
         }
         if (sql.startsWith("UPDATE scene_reviews SET automatic_text")) {
           if (!this.review) return { meta: { changes: 0 } };
-          this.review = { ...this.review, automatic_text: String(statement.args[0]), automatic_source: "ai", updated_at: String(statement.args[1]) };
+          this.review = { ...this.review, automatic_text: String(statement.args[0]), automatic_source: "ai", final_source: "automatic", updated_at: String(statement.args[1]) };
           return { meta: { changes: 1 } };
         }
         return { meta: { changes: 0 } };
@@ -136,7 +137,7 @@ describe("scene review routes", () => {
     expect(DB.generalTemplate?.body).toBe(text);
   });
 
-  it("replaces generated text only after valid AI text succeeds and preserves a manual override", async () => {
+  it("makes valid AI regeneration the new final text and keeps it when a later generation fails", async () => {
     const DB = new SceneReviewDb();
     await request("/api/jobs/job-1", {}, DB);
     await request("/api/jobs/job-1/scenes/scene-1/review", {
@@ -146,12 +147,15 @@ describe("scene review routes", () => {
 
     const success = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", { method: "POST" }, DB, AI);
     expect(success.status).toBe(200);
-    expect(await success.json()).toMatchObject({ source: "manual", finalText: "我自己的买家秀评价" });
+    expect(await success.json()).toMatchObject({ source: "ai", finalText: "这张客厅图的光线柔和，沙发融入空间很自然。" });
+    expect(DB.review?.manual_text).toBe("我自己的买家秀评价");
+    expect(DB.review?.final_source).toBe("automatic");
     const aiText = DB.review?.automatic_text;
 
     const empty = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", { method: "POST" }, DB, AI);
     expect(empty.status).toBe(503);
     expect(DB.review?.automatic_text).toBe(aiText);
     expect(DB.review?.manual_text).toBe("我自己的买家秀评价");
+    expect(DB.review?.final_source).toBe("automatic");
   });
 });

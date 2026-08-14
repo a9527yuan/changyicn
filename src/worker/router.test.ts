@@ -911,6 +911,32 @@ describe('full workbench batch extensions', () => {
     expect(changed.status).toBe(409);
   });
 
+  it('resumes pre-template jobs whose non-empty payload hash omitted reviewTemplateType', async () => {
+    const DB = new Task3Db();
+    const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const legacyHash = async (raw: any) => digest(JSON.stringify({
+      displayName: raw.displayName.trim(),
+      model: raw.model.trim(),
+      customInstructions: raw.customInstructions.trim(),
+      keepReplacement: true,
+      conflictStrategy: 'resume',
+      ...(raw.productHash ? { productHash: raw.productHash, sceneHashes: raw.scenes.map((scene: any) => scene.hash) } : {}),
+      scenes: raw.scenes.map((scene: any) => typeof scene === 'string' ? scene.trim() : scene.name.trim()),
+      supportReferences: raw.supportReferences,
+    }));
+
+    const plain = task3Input({ submitKey: 'legacy-plain' });
+    expect((await createApp().request('/api/jobs', task3Request(plain), env)).status).toBe(201);
+    DB.jobs.get('owner|legacy-plain')!.submit_payload_hash = await legacyHash(plain);
+    expect((await createApp().request('/api/jobs', task3Request(plain), env)).status).toBe(200);
+
+    const hashed = task3Input({ submitKey: 'legacy-hashed', productHash: 'a'.repeat(64), scenes: [{ name: 'one.png', hash: '1'.repeat(64) }], supportReferences: [] });
+    expect((await createApp().request('/api/jobs', task3Request(hashed), env)).status).toBe(201);
+    DB.jobs.get('owner|legacy-hashed')!.submit_payload_hash = await legacyHash(hashed);
+    expect((await createApp().request('/api/jobs', task3Request(hashed), env)).status).toBe(200);
+    expect((await createApp().request('/api/jobs', task3Request({ ...hashed, reviewTemplateType: 'fabric' }), env)).status).toBe(409);
+  });
+
   it.each([
     ['invalid product hash', { productHash: 'A'.repeat(64), scenes: [{ name: '20.png', hash: 'b'.repeat(64) }] }, 'bad-image-hash'],
     ['invalid scene hash', { productHash: 'a'.repeat(64), scenes: [{ name: '20.png', hash: 'not-a-hash' }] }, 'bad-image-hash'],

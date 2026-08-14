@@ -110,7 +110,16 @@ export function createDirectorySink(root: DirectoryHandle): DownloadSink {
   };
   return {
     async write(item, blob) {
-      const directory = await directoryForItem(item); const original = sanitizeWindowsFilename(item.fileName, "result.png"); let name = original; let size = await existingSize(directory, name);
+      const directory = await directoryForItem(item);
+      const original = sanitizeWindowsFilename(item.fileName, item.itemKind === "text" ? "review.txt" : "result.png");
+      if (item.itemKind === "text") {
+        const handle = await directory.getFileHandle!(original, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return { fileName: original, size: blob.size };
+      }
+      let name = original; let size = await existingSize(directory, name);
       if (size === blob.size) return { fileName: name, size: blob.size };
       for (let suffix = 2; size !== null; suffix += 1) { name = suffixedName(original, suffix); size = await existingSize(directory, name); if (size === blob.size) return { fileName: name, size: blob.size }; }
       const handle = await directory.getFileHandle!(name, { create: true }); const writable = await handle.createWritable(); await writable.write(blob); await writable.close(); return { fileName: name, size: blob.size };

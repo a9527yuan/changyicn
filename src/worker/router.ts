@@ -27,6 +27,7 @@ type SceneReviewRow = {
   automatic_source: "local" | "ai" | null;
   prompt_snapshot: string | null;
   manual_text: string | null;
+  final_source: "manual" | "automatic" | null;
   updated_at: string | null;
 };
 
@@ -49,14 +50,15 @@ function sceneReviewJson(
 ) {
   const automaticText = row.automatic_text ?? fallback.automaticText;
   const manualText = row.manual_text ?? "";
-  const source = manualText.trim() ? "manual" : (row.automatic_source === "ai" ? "ai" : "template");
+  const preferManual = row.final_source !== "automatic" && Boolean(manualText.trim());
+  const source = preferManual ? "manual" : (row.automatic_source === "ai" ? "ai" : "template");
   return {
     sceneId: String(row.id),
     position: Number(row.position),
     sourceName: String(row.source_name),
     groupName: String(row.group_name),
     templateType: fallback.templateType,
-    finalText: finalBuyerReview({ automaticText, manualText }),
+    finalText: finalBuyerReview({ automaticText, manualText: preferManual ? manualText : "" }),
     source,
     updatedAt: row.updated_at ?? fallback.updatedAt,
     automaticText,
@@ -804,6 +806,17 @@ export function createApp() {
       scenes: input.scenes,
       supportReferences: input.supportReferences,
     })) : null;
+    const legacySubmitPayloadHash = input?.reviewTemplateType === "general" ? await sha256(JSON.stringify({
+      displayName: input.displayName,
+      model: input.model,
+      customInstructions: input.customInstructions ?? "",
+      keepReplacement: true,
+      conflictStrategy: "resume",
+      ...(usesHashedScenes ? { productHash: raw.productHash, sceneHashes } : {}),
+      scenes: input.scenes,
+      supportReferences: input.supportReferences,
+    })) : null;
+    const matchesSubmitPayloadHash = (stored: string) => stored === submitPayloadHash || stored === legacySubmitPayloadHash;
     const owner = c.get("owner");
     const submitKey = input?.submitKey ?? null;
     type ExistingBatchJob = { id: string; status: string; keep_replacement: number; submit_payload_hash: string | null; conflict_strategy: string; display_name: string | null; model: string | null; review_template_type: string | null; custom_instructions: string | null };
@@ -833,7 +846,7 @@ export function createApp() {
     };
     const ensureExistingJob = async (job: ExistingBatchJob, desired: CreateBatchJobInput): Promise<"complete" | "conflict"> => {
       const desiredCustom = desired.customInstructions ?? "";
-      if (job.submit_payload_hash && job.submit_payload_hash !== submitPayloadHash) return "conflict";
+      if (job.submit_payload_hash && !matchesSubmitPayloadHash(job.submit_payload_hash)) return "conflict";
       if (Number(job.keep_replacement) !== 1 || job.conflict_strategy !== "resume" || (job.display_name ?? "") !== desired.displayName || (job.model ?? "") !== desired.model || normalizeTemplateType(job.review_template_type) !== desired.reviewTemplateType || (job.custom_instructions ?? "") !== desiredCustom) return "conflict";
       for (let attempt = 0; attempt < 8; attempt += 1) {
         const [storedReferences, storedScenes, storedSteps] = await Promise.all([
@@ -907,7 +920,7 @@ export function createApp() {
         .bind(owner, productHash, sceneHash).first<Reservation>();
     };
     if (existingJob && input && usesHashedScenes) {
-      if (!existingJob.submit_payload_hash || existingJob.submit_payload_hash !== submitPayloadHash) return c.json({ error: "idempotency-conflict" }, 409);
+      if (!existingJob.submit_payload_hash || !matchesSubmitPayloadHash(existingJob.submit_payload_hash)) return c.json({ error: "idempotency-conflict" }, 409);
       type SubmissionScene = { position: number; source_name: string; scene_hash: string; classification: "new" | "duplicate"; producer_job_id: string; producer_scene_id: string; producer_position: number; producer_job_status: string };
       let manifest: SubmissionScene[] | null = null;
       for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -1155,7 +1168,7 @@ export function createApp() {
   });
 
   const ownedSceneReview = (c: any) => c.env.DB.prepare(
-    "SELECT scenes.id,scenes.position,scenes.source_name,scenes.group_name,scene_reviews.automatic_text,scene_reviews.automatic_source,scene_reviews.prompt_snapshot,scene_reviews.manual_text,scene_reviews.updated_at FROM scenes JOIN jobs ON jobs.id=scenes.job_id LEFT JOIN scene_reviews ON scene_reviews.job_id=jobs.id AND scene_reviews.scene_id=scenes.id WHERE scenes.id=? AND jobs.id=? AND jobs.owner_id=?",
+    "SELECT scenes.id,scenes.position,scenes.source_name,scenes.group_name,scene_reviews.automatic_text,scene_reviews.automatic_source,scene_reviews.prompt_snapshot,scene_reviews.manual_text,scene_reviews.final_source,scene_reviews.updated_at FROM scenes JOIN jobs ON jobs.id=scenes.job_id LEFT JOIN scene_reviews ON scene_reviews.job_id=jobs.id AND scene_reviews.scene_id=scenes.id WHERE scenes.id=? AND jobs.id=? AND jobs.owner_id=?",
   ).bind(c.req.param("sceneId"), c.req.param("jobId"), c.get("owner")).first() as Promise<SceneReviewRow | null>;
 
   const reviewFallback = async (c: any, job: Record<string, unknown>, row: SceneReviewRow) => {
@@ -1199,10 +1212,10 @@ export function createApp() {
     const now = new Date().toISOString();
     const prompt = promptSnapshot(job);
     const fallback = await reviewFallback(c, job, row);
-    await c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO UPDATE SET manual_text=excluded.manual_text,updated_at=excluded.updated_at")
+    await c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO UPDATE SET manual_text=excluded.manual_text,final_source='manual',updated_at=excluded.updated_at")
       .bind(c.req.param("jobId"), c.req.param("sceneId"), fallback.automaticText, "local", prompt, manualText, now).run();
     return c.json(sceneReviewJson(
-      { ...row, manual_text: manualText, updated_at: now },
+      { ...row, manual_text: manualText, final_source: "manual", updated_at: now },
       { ...fallback, prompt, updatedAt: now },
     ));
   });
@@ -1231,11 +1244,11 @@ export function createApp() {
       const automaticText = normalizeReviewText(candidate, 2000);
       if (!automaticText) throw new Error("review-generation-empty");
       const updatedAt = new Date().toISOString();
-      const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='ai',updated_at=? WHERE job_id=? AND scene_id=?")
+      const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='ai',final_source='automatic',updated_at=? WHERE job_id=? AND scene_id=?")
         .bind(automaticText, updatedAt, c.req.param("jobId"), c.req.param("sceneId")).run();
       if ((update.meta?.changes ?? 0) !== 1) throw new Error("review-update-failed");
       return c.json(sceneReviewJson(
-        { ...row, automatic_text: automaticText, automatic_source: "ai", updated_at: updatedAt },
+        { ...row, automatic_text: automaticText, automatic_source: "ai", final_source: "automatic", updated_at: updatedAt },
         { ...fallback, prompt, updatedAt },
       ));
     } catch {
@@ -1247,7 +1260,7 @@ export function createApp() {
     const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("id"), c.get("owner")).first<Record<string, unknown>>();
     if (!job) return c.json({ error: "not-found" }, 404);
     const steps = await c.env.DB.prepare("SELECT steps.*,scenes.position,scenes.source_name,scenes.group_name FROM steps JOIN scenes ON scenes.id=steps.scene_id WHERE steps.job_id=? ORDER BY scenes.position,steps.step_index").bind(c.req.param("id")).all<Record<string, unknown>>();
-    const scenes = await c.env.DB.prepare("SELECT scenes.id,scenes.position,scenes.source_name,scenes.group_name,scene_reviews.automatic_text,scene_reviews.automatic_source,scene_reviews.prompt_snapshot,scene_reviews.manual_text,scene_reviews.updated_at FROM scenes LEFT JOIN scene_reviews ON scene_reviews.job_id=scenes.job_id AND scene_reviews.scene_id=scenes.id WHERE scenes.job_id=? ORDER BY scenes.position").bind(c.req.param("id")).all<SceneReviewRow>();
+    const scenes = await c.env.DB.prepare("SELECT scenes.id,scenes.position,scenes.source_name,scenes.group_name,scene_reviews.automatic_text,scene_reviews.automatic_source,scene_reviews.prompt_snapshot,scene_reviews.manual_text,scene_reviews.final_source,scene_reviews.updated_at FROM scenes LEFT JOIN scene_reviews ON scene_reviews.job_id=scenes.job_id AND scene_reviews.scene_id=scenes.id WHERE scenes.job_id=? ORDER BY scenes.position").bind(c.req.param("id")).all<SceneReviewRow>();
     const reviewPrompt = promptSnapshot(job);
     const reviewUpdatedAt = String(job.updated_at ?? job.created_at ?? new Date().toISOString());
     const templateType = normalizeTemplateType(job.review_template_type);
