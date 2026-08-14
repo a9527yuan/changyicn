@@ -1,3 +1,5 @@
+import { finalBuyerReview } from "./buyer-review";
+
 export type SceneReviewSource = "local" | "ai";
 
 export type SceneReview = {
@@ -32,14 +34,5 @@ export function buildLocalSceneReview(input: { sceneName: string; taskName: stri
 export function formatSceneReviewTxt(
   review: Pick<SceneReview, "automaticText" | "promptSnapshot" | "manualText">,
 ): string {
-  return [
-    "【自动买家评价】",
-    review.automaticText || "无",
-    "",
-    "【任务说明 / 提示词】",
-    review.promptSnapshot || "无",
-    "",
-    "【手动补充】",
-    review.manualText || "无",
-  ].join("\n");
+  return finalBuyerReview(review).trim();
 }
