@@ -12,7 +12,7 @@ import { buildBuyerReview, finalBuyerReview, parseBuyerReviewTemplate, selectIma
 export type Env = {
   DB: D1Database;
   ASSETS_KV: KVNamespace;
-  AI?: { run(model: string, input: Record<string, unknown>): Promise<unknown> };
+  AI?: Ai;
   OWNER_KEY: string;
   CANVAS_SSO_SECRET: string;
   BRIDGE_KEY: string;
@@ -1324,6 +1324,8 @@ export function createApp() {
     const fallback = await reviewFallback(c, job, row);
     const dataUrl = `data:${contentType};base64,${arrayBufferToBase64(image.value)}`;
     const templateLabel = REVIEW_TEMPLATE_LABELS[normalizeTemplateType(job.review_template_type)];
+    const controller = new AbortController();
+    let generationFinished = false;
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
       const generation = c.env.AI.run("@cf/google/gemma-4-26b-a4b-it", {
@@ -1337,11 +1339,28 @@ export function createApp() {
         max_completion_tokens: 180,
         temperature: 0.4,
         chat_template_kwargs: { enable_thinking: false },
-      });
+      }, { signal: controller.signal }).then(
+        (value) => {
+          generationFinished = true;
+          return value;
+        },
+        (error) => {
+          generationFinished = true;
+          throw error;
+        },
+      );
       const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(() => reject(new Error("review-generation-timeout")), 12_000);
+        timeoutId = setTimeout(() => {
+          controller.abort();
+          reject(new Error("review-generation-timeout"));
+        }, 12_000);
       });
       const result = await Promise.race([generation, timeout]);
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+      if (controller.signal.aborted) throw new Error("review-generation-aborted");
       const automaticText = normalizeReviewText(generatedReviewCandidate(result), 2000);
       if (!automaticText) throw new Error("review-generation-empty");
       const updatedAt = new Date().toISOString();
@@ -1356,6 +1375,7 @@ export function createApp() {
       return c.json({ error: "review-generation-unavailable" }, 503);
     } finally {
       if (timeoutId !== undefined) clearTimeout(timeoutId);
+      if (!generationFinished) controller.abort();
     }
   });
 

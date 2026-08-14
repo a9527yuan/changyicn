@@ -1,5 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "./router";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 type ReviewRow = {
   automatic_text: string;
@@ -26,6 +30,7 @@ class SceneReviewDb {
   bulkScenes: Array<{ id: string; job_id: string; position: number; source_name: string; group_name: string; review: ReviewRow }> | null = null;
   batchSizes: number[] = [];
   refreshUpdateRuns = 0;
+  aiUpsertRuns = 0;
   refreshRunsOutsideBatch = 0;
   runningBatch = false;
 
@@ -66,6 +71,7 @@ class SceneReviewDb {
         }
         if (sql.startsWith("INSERT INTO scene_reviews")) {
           if (sql.includes("DO UPDATE SET automatic_text=excluded.automatic_text")) {
+            this.aiUpsertRuns += 1;
             const [jobId, sceneId, automaticText, automaticSource, promptSnapshot, manualText, finalSource, updatedAt] = statement.args;
             const isStrictAiUpsert = jobId === this.job.id && sceneId === this.scene.id && automaticSource === "ai" && finalSource === "automatic"
               && sql.includes("automatic_source='ai'") && sql.includes("prompt_snapshot=excluded.prompt_snapshot")
@@ -498,6 +504,41 @@ describe("scene review routes", () => {
 
     expect(response.status).toBe(503);
     expect(DB.review).toEqual(before);
+  });
+
+  it("aborts deferred AI at twelve seconds and never writes a late result", async () => {
+    vi.useFakeTimers();
+    const DB = new SceneReviewDb();
+    let capturedSignal: AbortSignal | undefined;
+    let resolveAI!: (value: unknown) => void;
+    const AI = { run: vi.fn((_model: string, _input: Record<string, unknown>, options?: { signal?: AbortSignal }) => {
+      capturedSignal = options?.signal;
+      return new Promise<unknown>((resolve) => { resolveAI = resolve; });
+    }) };
+
+    try {
+      const responsePromise = request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+      }, DB, AI);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(AI.run).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(12_000);
+      const response = await responsePromise;
+      expect(response.status).toBe(503);
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(DB.aiUpsertRuns).toBe(0);
+      expect(DB.review).toBeNull();
+
+      resolveAI({ choices: [{ message: { content: "这条迟到结果不能写入数据库。" } }] });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(DB.aiUpsertRuns).toBe(0);
+      expect(DB.review).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not create a review when AI generation fails", async () => {
