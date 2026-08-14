@@ -1300,8 +1300,8 @@ export function createApp() {
       .bind(c.req.param("id"), scene.id, localReview(scene), "local", reviewPrompt, "", reviewUpdatedAt)));
     const refreshedReviews = await Promise.all(scenes.results.filter(refreshableLegacyLocalReview).map(async (scene) => {
       const automaticText = localReview(scene);
-      const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='local',prompt_snapshot=?,final_source='automatic',updated_at=? WHERE job_id=? AND scene_id=? AND automatic_source='local' AND TRIM(COALESCE(manual_text,''))='' AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id=scene_reviews.job_id AND jobs.owner_id=?)")
-        .bind(automaticText, reviewPrompt, reviewUpdatedAt, c.req.param("id"), scene.id, c.get("owner")).run();
+      const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='local',prompt_snapshot=?,final_source='automatic',updated_at=? WHERE job_id=? AND scene_id=? AND automatic_source='local' AND TRIM(COALESCE(manual_text,''))='' AND (TRIM(COALESCE(automatic_text,''))='' OR instr(automatic_text,?)>0) AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id=scene_reviews.job_id AND jobs.owner_id=?)")
+        .bind(automaticText, reviewPrompt, reviewUpdatedAt, c.req.param("id"), scene.id, legacyLocalReviewText, c.get("owner")).run();
       return (update.meta?.changes ?? 0) === 1 ? [scene.id, automaticText] as const : null;
     }));
     const refreshedBySceneId = new Map(refreshedReviews.filter((review): review is readonly [string, string] => review !== null));
