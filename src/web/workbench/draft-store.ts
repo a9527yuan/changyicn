@@ -1,3 +1,5 @@
+import type { ReviewTemplateType } from "../../shared/buyer-review";
+
 export const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 export const DRAFT_SCHEMA_VERSION = 2;
 const DATABASE_NAME = "changyi-wash-studio";
@@ -27,6 +29,7 @@ export type WashDraft = {
   schemaVersion?: number;
   displayName: string;
   customInstructions: string;
+  reviewTemplateType?: ReviewTemplateType;
   submitKey: string;
   jobId?: string;
   confirmed: boolean;
@@ -81,6 +84,7 @@ function cloneAsset(asset: DraftImageAsset): DraftImageAsset {
 function cloneDraft(draft: WashDraft): WashDraft {
   return {
     ...draft,
+    reviewTemplateType: ["general", "fabric", "functional", "leather"].includes(draft.reviewTemplateType ?? "") ? draft.reviewTemplateType : "general",
     product: draft.product ? cloneAsset(draft.product) : null,
     supports: draft.supports.map(cloneAsset),
     scenes: draft.scenes.map(cloneAsset),
@@ -177,7 +181,7 @@ export function createDraftStore(options: StoreOptions = {}): DraftStore {
           await store.clear();
           return null;
         }
-        return draft;
+        return cloneDraft(draft);
       }, () => {
         if (!memoryDraft) return null;
         if (memoryDraft.schemaVersion !== DRAFT_SCHEMA_VERSION) {

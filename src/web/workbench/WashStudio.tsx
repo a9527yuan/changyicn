@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { BATCH_OUTPUT_COUNT, BATCH_OUTPUTS, buildScenePlan, naturalCompare } from "../../shared/naming";
 import type { CreateBatchJobInput, CreatedBatchJob, DuplicateBatchScene } from "./types";
 import { DRAFT_SCHEMA_VERSION, createDraftStore, sha256Blob, type DraftImageAsset, type DraftStore, type WashDraft } from "./draft-store";
+import { BuyerReviewTemplatePicker } from "./BuyerReviewTemplatePicker";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 export const BATCH_UPLOAD_CONCURRENCY = 3;
@@ -13,6 +14,7 @@ const SUPPORTED_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/
 
 export type WashStudioApi = {
   createBatchJob(input: CreateBatchJobInput, signal?: AbortSignal): Promise<CreatedBatchJob>;
+  saveGeneralReviewTemplate?(text: string): Promise<{ candidateCount: number; updatedAt: string }>;
   uploadBatchMain(jobId: string, body: Blob, signal?: AbortSignal): Promise<void>;
   uploadBatchSupport(jobId: string, referenceId: string, body: Blob, signal?: AbortSignal): Promise<void>;
   uploadBatchScene(jobId: string, sceneId: string, body: Blob, signal?: AbortSignal): Promise<void>;
@@ -33,6 +35,7 @@ function emptyDraft(): WashDraft {
     schemaVersion: DRAFT_SCHEMA_VERSION,
     displayName: `批量洗图 ${new Date().toLocaleDateString("zh-CN")}`,
     customInstructions: "",
+    reviewTemplateType: "general",
     submitKey: freshSubmitKey(),
     confirmed: false,
     updatedAt: Date.now(),
@@ -249,8 +252,9 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       await store.cleanup();
       const restored = await store.load();
       if (active && restored && !dirtyRef.current) {
-        draftRef.current = restored;
-        setDraft(restored);
+        const normalized = { ...restored, reviewTemplateType: restored.reviewTemplateType ?? "general" };
+        draftRef.current = normalized;
+        setDraft(normalized);
         if (restored.jobId) setStatus(restored.confirmed ? "任务已提交，可前往结果查看" : "已恢复本机草稿，可继续上传缺失文件");
       }
       if (active) setReady(true);
@@ -501,6 +505,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     submitKey: current.submitKey,
     displayName: current.displayName.trim(),
     model: model.trim(),
+    reviewTemplateType: current.reviewTemplateType ?? "general",
     customInstructions: current.customInstructions.trim(),
     supportReferences: current.supports.map((asset) => asset.name),
     conflictStrategy: "resume",
@@ -607,6 +612,15 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
         <label><span>补充要求 <small>{draft.customInstructions.length}/1200</small></span><textarea aria-label="补充要求" value={draft.customInstructions} disabled={contractLocked} onChange={(event) => edit((current) => ({ ...current, customInstructions: event.target.value }))} /></label>
       </div>
       {customTooLong ? <p className="field-error">补充要求最多 1200 字</p> : null}
+      <BuyerReviewTemplatePicker
+        value={draft.reviewTemplateType ?? "general"}
+        disabled={contractLocked}
+        onChange={(reviewTemplateType) => edit((current) => ({ ...current, reviewTemplateType }))}
+        onSaveGeneralTemplate={(text) => {
+          if (!api.saveGeneralReviewTemplate) return Promise.reject(new Error("评价模板接口不可用"));
+          return api.saveGeneralReviewTemplate(text);
+        }}
+      />
       <div className="wash-pickers">
         <label className="wash-picker"><b>唯一主产品</b><span>选择 1 张产品原图</span><input aria-label="选择主产品图片" type="file" disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseProduct(input.files).finally(() => { input.value = ""; }); }} /></label>
         <label className="wash-picker"><b>结构参考</b><span>可选 0–4 张</span><input aria-label="选择结构参考图" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseMany("supports", input.files).finally(() => { input.value = ""; }); }} /></label>

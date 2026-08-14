@@ -111,6 +111,11 @@ export class WorkbenchApi {
     };
   }
 
+  async saveGeneralReviewTemplate(text: string): Promise<{ templateType: "general"; candidateCount: number; updatedAt: string }> {
+    const response = await this.request("/review-templates/general", this.jsonInit("PUT", { text }));
+    return response.json() as Promise<{ templateType: "general"; candidateCount: number; updatedAt: string }>;
+  }
+
   async updateSceneReview(jobId: string, sceneId: string, finalText: string): Promise<NonNullable<TaskDetail["sceneReviews"]>[number]> {
     const response = await this.request(`/jobs/${encodeURIComponent(jobId)}/scenes/${encodeURIComponent(sceneId)}/review`, this.jsonInit("PATCH", { finalText }));
     return response.json() as Promise<NonNullable<TaskDetail["sceneReviews"]>[number]>;
