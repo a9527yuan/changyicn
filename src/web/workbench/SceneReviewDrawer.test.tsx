@@ -60,6 +60,28 @@ describe("SceneReviewDrawer", () => {
     expect(onSaveFinal).toHaveBeenLastCalledWith("scene-1", "第二版评价，不能丢。");
   });
 
+  it("does not send a newer autosave until the older server write finishes", async () => {
+    vi.useFakeTimers();
+    let resolveFirst!: (saved: SceneReview) => void;
+    const onSaveFinal = vi.fn()
+      .mockImplementationOnce(() => new Promise<SceneReview>((resolve) => { resolveFirst = resolve; }))
+      .mockImplementation(async (_sceneId: string, finalText: string) => ({ ...review, finalText, source: "manual" as const }));
+    render(<SceneReviewDrawer review={review} onSaveFinal={onSaveFinal} onRegenerate={vi.fn()} onReviewChange={vi.fn()} />);
+    const editor = screen.getByLabelText("当前图片的买家秀评价");
+
+    fireEvent.change(editor, { target: { value: "写入 A" } });
+    await vi.advanceTimersByTimeAsync(450);
+    fireEvent.change(editor, { target: { value: "写入 B" } });
+    await vi.advanceTimersByTimeAsync(450);
+    expect(onSaveFinal).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst({ ...review, finalText: "写入 A", source: "manual" });
+      await Promise.resolve();
+    });
+    expect(onSaveFinal).toHaveBeenLastCalledWith("scene-1", "写入 B");
+  });
+
   it("autosaves the next edit after a previous edit was confirmed", async () => {
     vi.useFakeTimers();
     const onSaveFinal = vi.fn().mockImplementation(async (_sceneId: string, finalText: string) => ({ ...review, finalText, source: "manual" as const }));
@@ -78,6 +100,32 @@ describe("SceneReviewDrawer", () => {
     await vi.advanceTimersByTimeAsync(450);
     expect(onSaveFinal).toHaveBeenLastCalledWith("scene-1", "第二轮也必须保存");
     expect(onSaveFinal).toHaveBeenCalledTimes(2);
+  });
+
+  it("orders regenerate between an older save and later typing", async () => {
+    vi.useFakeTimers();
+    let resolveSave!: (saved: SceneReview) => void;
+    let resolveRegenerate!: (saved: SceneReview) => void;
+    const onSaveFinal = vi.fn()
+      .mockImplementationOnce(() => new Promise<SceneReview>((resolve) => { resolveSave = resolve; }))
+      .mockImplementation(async (_sceneId: string, finalText: string) => ({ ...review, finalText, source: "manual" as const }));
+    const onRegenerate = vi.fn(() => new Promise<SceneReview>((resolve) => { resolveRegenerate = resolve; }));
+    render(<SceneReviewDrawer review={review} onSaveFinal={onSaveFinal} onRegenerate={onRegenerate} onReviewChange={vi.fn()} />);
+    const editor = screen.getByLabelText("当前图片的买家秀评价");
+
+    fireEvent.change(editor, { target: { value: "保存中的正文" } });
+    await vi.advanceTimersByTimeAsync(450);
+    fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
+    expect(onRegenerate).not.toHaveBeenCalled();
+
+    await act(async () => { resolveSave({ ...review, finalText: "保存中的正文", source: "manual" }); await Promise.resolve(); });
+    expect(onRegenerate).toHaveBeenCalledTimes(1);
+    fireEvent.change(editor, { target: { value: "生成期间继续输入" } });
+    await vi.advanceTimersByTimeAsync(450);
+    expect(onSaveFinal).toHaveBeenCalledTimes(1);
+
+    await act(async () => { resolveRegenerate({ ...review, finalText: "AI 正文", source: "ai", automaticSource: "ai" }); await Promise.resolve(); });
+    expect(onSaveFinal).toHaveBeenLastCalledWith("scene-1", "生成期间继续输入");
   });
 
   it("keeps the current review when regeneration fails", async () => {

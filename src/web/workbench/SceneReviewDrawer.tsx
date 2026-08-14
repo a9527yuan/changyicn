@@ -23,6 +23,12 @@ export function SceneReviewDrawer({ review, onSaveFinal, onRegenerate, onReviewC
   const editVersion = useRef(0);
   const dirty = useRef(false);
   const sceneId = useRef(review.sceneId);
+  const operationTail = useRef<Promise<void>>(Promise.resolve());
+  const enqueueOperation = <T,>(operation: () => Promise<T>): Promise<T> => {
+    const result = operationTail.current.then(operation, operation);
+    operationTail.current = result.then(() => undefined, () => undefined);
+    return result;
+  };
 
   useEffect(() => {
     const changedScene = sceneId.current !== review.sceneId;
@@ -43,14 +49,18 @@ export function SceneReviewDrawer({ review, onSaveFinal, onRegenerate, onReviewC
     }
     const version = editVersion.current;
     const timer = window.setTimeout(() => {
-      setSaveState("saving");
-      void onSaveFinal(review.sceneId, finalText).then((saved) => {
+      void enqueueOperation(async () => {
         if (version !== editVersion.current) return;
-        dirty.current = false;
-        onReviewChange(saved);
-        setSaveState("saved");
-      }).catch(() => {
-        if (version === editVersion.current) setSaveState("error");
+        setSaveState("saving");
+        try {
+          const saved = await onSaveFinal(review.sceneId, finalText);
+          if (version !== editVersion.current) return;
+          dirty.current = false;
+          onReviewChange(saved);
+          setSaveState("saved");
+        } catch {
+          if (version === editVersion.current) setSaveState("error");
+        }
       });
     }, 400);
     return () => window.clearTimeout(timer);
@@ -64,8 +74,8 @@ export function SceneReviewDrawer({ review, onSaveFinal, onRegenerate, onReviewC
     setRegenerating(true);
     setRegenerateError(false);
     try {
-      const saved = await onRegenerate(review.sceneId);
-      if (version !== editVersion.current) return;
+      const saved = await enqueueOperation(async () => version === editVersion.current ? onRegenerate(review.sceneId) : null);
+      if (!saved || version !== editVersion.current) return;
       dirty.current = false;
       setFinalText(saved.finalText);
       onReviewChange(saved);
