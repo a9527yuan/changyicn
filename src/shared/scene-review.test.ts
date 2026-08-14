@@ -14,21 +14,18 @@ describe("scene review text", () => {
     expect(text).not.toMatch(/物流|安装|售后|送货/);
   });
 
-  it("formats the three fixed UTF-8 txt sections and keeps an empty manual section explicit", () => {
+  it("formats only the final buyer-review body with a manual override", () => {
+    expect(formatSceneReviewTxt({
+      automaticText: "整体搭配自然。",
+      promptSnapshot: "保持沙发主体不变",
+      manualText: "我的买家秀评价",
+    })).toBe("我的买家秀评价");
+
     expect(formatSceneReviewTxt({
       automaticText: "整体搭配自然。",
       promptSnapshot: "保持沙发主体不变",
       manualText: "",
-    })).toBe([
-      "【自动买家评价】",
-      "整体搭配自然。",
-      "",
-      "【任务说明 / 提示词】",
-      "保持沙发主体不变",
-      "",
-      "【手动补充】",
-      "无",
-    ].join("\n"));
+    })).toBe("整体搭配自然。");
   });
 
   it("trims review text and rejects values beyond the persisted limit", () => {
