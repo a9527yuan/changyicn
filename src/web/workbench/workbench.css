@@ -1330,6 +1330,11 @@ button {
 }
 .task-detail-header h2 { font-size: 20px; letter-spacing: -.025em; }
 .task-detail-header .status-pill { background: var(--v2-green); }
+.task-detail-panel > .task-header-controls {
+  margin: 0;
+  padding: 0 22px 14px;
+  border-bottom: 1px solid var(--v2-line);
+}
 .detail-stats {
   display: flex;
   align-items: center;

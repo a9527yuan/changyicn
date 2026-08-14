@@ -39,7 +39,7 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 function setup() {
   const api = {
     listTasks: vi.fn().mockResolvedValue([task]), getBridgeStatus: vi.fn().mockResolvedValue(bridge), getTask: vi.fn().mockResolvedValue(detail),
-    fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })), controlJob: vi.fn(), retryStep: vi.fn(),
+    fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })), controlJob: vi.fn(), retryStep: vi.fn(), deleteTask: vi.fn(),
     updateSceneReview: vi.fn().mockImplementation(async (_jobId: string, _sceneId: string, finalText: string) => ({ ...sceneReview, finalText, source: "manual" as const })),
     regenerateSceneReview: vi.fn().mockResolvedValue({ ...sceneReview, finalText: "AI 润色后的评价", automaticText: "AI 润色后的评价", source: "ai" as const, automaticSource: "ai" as const }),
   };
@@ -105,18 +105,6 @@ describe("TaskCenter result selection and buyer reviews", () => {
     expect(await screen.findByRole("img", { name: "001_04_远景.png" })).toBeInTheDocument();
   });
 
-  it("uses Space on an activity row to toggle the current preview without moving", async () => {
-    setup();
-    await screen.findByRole("img", { name: "001_04_远景.png" });
-    const activity = screen.getByRole("region", { name: "处理步骤" });
-    const frontRow = within(activity).getByRole("button", { name: /001_01_正面/ });
-
-    fireEvent.keyDown(frontRow, { key: " ", code: "Space" });
-
-    expect(screen.getByText("已选 1 张")).toBeInTheDocument();
-    expect(screen.getByRole("img", { name: "001_04_远景.png" })).toBeInTheDocument();
-  });
-
   it("does not steal Space from unrelated action buttons", async () => {
     setup();
     await screen.findByRole("img", { name: "001_04_远景.png" });
@@ -141,11 +129,13 @@ describe("TaskCenter result selection and buyer reviews", () => {
     expect(screen.getByText("已选 0 张")).toBeInTheDocument();
   });
 
-  it("keeps the center preview stable while buyer-review editing lives in the right inspector", async () => {
+  it("removes the result activity controls and shows buyer-review editing directly", async () => {
     const api = setup();
     await screen.findByRole("img", { name: "001_04_远景.png" });
-    expect(screen.getByRole("tab", { name: "处理明细" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "买家秀评价" }));
+    expect(screen.queryByRole("tab", { name: "处理明细" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "删除当前任务" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "处理步骤" })).not.toBeInTheDocument();
+    expect(screen.queryByText("任务动态")).not.toBeInTheDocument();
     const editor = screen.getByLabelText("当前图片的买家秀评价");
     fireEvent.change(editor, { target: { value: "颜色很耐看，坐感也舒服。" } });
     fireEvent.keyDown(editor, { key: "ArrowLeft" });
@@ -156,11 +146,11 @@ describe("TaskCenter result selection and buyer reviews", () => {
     await waitFor(() => expect(api.regenerateSceneReview).toHaveBeenCalledWith("job-1", "scene-1"));
   });
 
-  it("places the detail tabs below the large preview in the same main result pane", async () => {
+  it("places buyer-review editing below the large preview in the same main result pane", async () => {
     setup();
     await screen.findByRole("img", { name: "001_04_远景.png" });
     const gallery = screen.getByRole("region", { name: "实时结果画廊" });
-    const inspector = screen.getByRole("complementary", { name: "任务检查区" });
+    const inspector = screen.getByRole("region", { name: "买家秀评价编辑区" });
 
     expect(gallery.parentElement).toBe(inspector.parentElement);
     expect(gallery.parentElement).toHaveClass("task-result-pane");

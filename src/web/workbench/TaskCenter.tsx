@@ -5,7 +5,7 @@ import { statusLabel, typeLabel } from "./DashboardPage";
 import { SceneReviewDrawer } from "./SceneReviewDrawer";
 import { clearResultSelection, selectVisibleResults, toggleResultSelection } from "./result-selection";
 import { TaskDeleteDialog } from "./TaskDeleteDialog";
-import { TaskResultGallery, resultKindLabel } from "./TaskResultGallery";
+import { TaskResultGallery } from "./TaskResultGallery";
 import type { BridgeStatus } from "./service-status";
 import type { TaskDetail, TaskListFilters, TaskSummary, TaskType } from "./types";
 import type { SceneReview } from "./types";
@@ -44,7 +44,7 @@ function shouldIgnoreResultShortcut(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const interactive = target.closest('button,input,textarea,select,a,[contenteditable],[role="button"]');
   if (!interactive) return false;
-  return !target.closest('.task-result-strip button,.task-result-strip input,.task-result-stage-check input,.step-list [role="button"]');
+  return !target.closest('.task-result-strip button,.task-result-strip input,.task-result-stage-check input');
 }
 
 function abortInFlight(ref: InFlightRef, key?: string) {
@@ -89,11 +89,10 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   const [status, setStatus] = useState<TaskSummary["status"] | "all">("all");
   const [search, setSearch] = useState("");
   const [lockedJobs, setLockedJobs] = useState<string[]>([]);
+  const [actionError, setActionError] = useState<{ jobId: string; message: string } | null>(null);
   const [resultKind, setResultKind] = useState<ResultKindFilter>("all");
   const [resultStatus, setResultStatus] = useState<ResultStatusFilter>("all");
   const [selectedDownloadIds, setSelectedDownloadIds] = useState<Set<string>>(() => new Set());
-  const [inspectorTab, setInspectorTab] = useState<"activity" | "review">("activity");
-  const [actionError, setActionError] = useState<{ jobId: string; message: string } | null>(null);
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [deleteIds, setDeleteIds] = useState<string[] | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -115,8 +114,6 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   const bridgeInFlight = useRef<AbortController | null>(null);
   const detailInFlight = useRef<InFlight | null>(null);
   const mutationLocks = useRef(new Map<string, symbol>());
-  const activityListRef = useRef<HTMLElement>(null);
-  const activityResultRefs = useRef(new Map<string, HTMLElement>());
   const lastResultWheelAt = useRef(Number.NEGATIVE_INFINITY);
   const alive = useRef(true);
   const selectedIdRef = useRef(selectedId);
@@ -251,7 +248,6 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
 
   useEffect(() => {
     setSelectedDownloadIds(clearResultSelection());
-    setInspectorTab("activity");
   }, [selectedId]);
 
   useEffect(() => {
@@ -307,15 +303,6 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     };
   }, [availableResults, navigateResult, selectedResultId, toggleDownload]);
 
-  useEffect(() => {
-    const list = activityListRef.current;
-    const node = activityResultRefs.current.get(selectedResultId);
-    if (list && node && typeof list.scrollTo === "function") {
-      const top = Math.max(0, node.offsetTop - (list.clientHeight - node.offsetHeight) / 2);
-      list.scrollTo({ top, behavior: "smooth" });
-    }
-  }, [selectedResultId]);
-
   const selectedSummary = tasks.find((task) => task.id === selectedId);
   const allVisibleChecked = visibleTasks.length > 0 && visibleTasks.every((task) => checkedIds.includes(task.id));
 
@@ -356,12 +343,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     const labels = { pause: "暂停", resume: "继续", stop: "停止" };
     void runMutation(selectedId, labels[action], () => api.controlJob(selectedId, action));
   };
-  const retry = (stepId: string) => {
-    if (!detail) return;
-    void runMutation(detail.id, "重试", () => api.retryStep(detail.id, stepId, detail.taskType));
-  };
-  const mutationBusy = !!detail && lockedJobs.includes(detail.id);
-  const updateLocalReview = useCallback((review: SceneReview) => {
+  const mutationBusy = !!detail && lockedJobs.includes(detail.id);  const updateLocalReview = useCallback((review: SceneReview) => {
     setDetail((current) => current ? {
       ...current,
       sceneReviews: [...(current.sceneReviews ?? []).filter((item) => item.sceneId !== review.sceneId), review]
@@ -441,9 +423,14 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
       <section className="task-detail-panel" aria-label="任务详情">
         {!selectedId ? <div className="dashboard-empty"><h2>选择一个任务</h2><p>查看已出图片、实时进度和任务操作。</p></div> : detailError ? <div className="connection-state compact" role="alert"><h2>详情连接中断</h2><button type="button" onClick={() => void loadDetailFor(selectedId, true)}>重试</button></div> : !detail ? <p role="status">正在读取任务详情…</p> : <>
           <header className="task-detail-header"><div><small>{typeLabel(detail.taskType)}</small><h2>{selectedSummary?.displayName ?? detail.displayName}</h2><p>{detail.id}</p></div><span className={`status-pill task-${detail.status}`}>{statusLabel(detail.status)}</span></header>
+          {["queued", "running", "paused"].includes(detail.status) ? <div className="task-controls task-header-controls" role="group" aria-label="任务控制">
+            {["queued", "running"].includes(detail.status) ? <button type="button" disabled={mutationBusy} onClick={() => control("pause")}>暂停</button> : null}
+            {detail.status === "paused" ? <button type="button" disabled={mutationBusy} onClick={() => control("resume")}>继续</button> : null}
+            {["queued", "running", "paused"].includes(detail.status) ? <button type="button" className="danger-action" disabled={mutationBusy} onClick={() => control("stop")}>停止</button> : null}
+          </div> : null}
+          {actionError?.jobId === detail.id ? <p className="task-action-error" role="status" aria-live="polite">{actionError.message}</p> : null}
           {selectedSummary ? <BridgePerformanceStatus bridge={bridge} task={selectedSummary} /> : null}
           {selectedSummary ? <dl className="detail-stats"><div><dt>总计</dt><dd>{selectedSummary.total}</dd></div><div><dt>成功</dt><dd>{selectedSummary.succeeded}</dd></div><div><dt>失败</dt><dd>{selectedSummary.failed}</dd></div><div><dt>处理中</dt><dd>{selectedSummary.pending + selectedSummary.claimed}</dd></div></dl> : null}
-          {actionError?.jobId === detail.id ? <p className="task-action-error" role="status" aria-live="polite">{actionError.message}</p> : null}
           <section className="result-view-filters" aria-label="画面筛选">
             <label>画面类型<select aria-label="画面类型" value={resultKind} onChange={(event) => setResultKind(event.target.value as ResultKindFilter)}><option value="all">全部画面</option><option value="replace">基础图</option><option value="front">正面</option><option value="left45">左前45度</option><option value="right45">右前45度</option><option value="side">侧面</option><option value="close">近景</option><option value="wide">远景</option></select></label>
             <label>结果状态<select aria-label="结果状态" value={resultStatus} onChange={(event) => setResultStatus(event.target.value as ResultStatusFilter)}><option value="all">全部状态</option><option value="succeeded">成功</option><option value="failed">失败</option></select></label>
@@ -458,27 +445,11 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
           <div className="task-live-layout">
             <div className="task-result-pane">
               {api.fetchResult ? <TaskResultGallery api={api as TaskCenterApi & { fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> }} jobId={detail.id} taskName={selectedSummary?.displayName ?? detail.displayName} steps={visibleSteps} downloadSteps={detail.steps} sceneReviews={detail.sceneReviews} selectedResultId={selectedResultId} onSelectResult={setSelectedResultId} onNavigateResult={navigateResultByWheel} selectedDownloadIds={selectedDownloadIds} onToggleDownload={toggleDownload} emptyMessage="筛选结果中没有可预览图片" /> : <section className="task-result-gallery"><div className="task-result-stage"><div className="task-gallery-state"><b>成功结果会在这里自动出现</b><span>当前任务仍在排队或生成中。</span></div></div></section>}
-              <aside className="task-activity-panel task-inspector-panel" aria-label="任务检查区">
-              <div className="task-inspector-tabs" role="tablist" aria-label="结果检查">
-                <button type="button" role="tab" aria-selected={inspectorTab === "activity"} onClick={() => setInspectorTab("activity")}>处理明细</button>
-                <button type="button" role="tab" aria-selected={inspectorTab === "review"} onClick={() => setInspectorTab("review")}>买家秀评价</button>
-              </div>
-              {inspectorTab === "activity" ? <>
-              <div className="task-controls">
-                {["queued", "running"].includes(detail.status) ? <button type="button" disabled={mutationBusy} onClick={() => control("pause")}>暂停</button> : null}
-                {detail.status === "paused" ? <button type="button" disabled={mutationBusy} onClick={() => control("resume")}>继续</button> : null}
-                {["queued", "running", "paused"].includes(detail.status) ? <button type="button" className="danger-action" disabled={mutationBusy} onClick={() => control("stop")}>停止</button> : null}
-                {api.deleteTask ? <button type="button" className="danger-action" disabled={mutationBusy} onClick={() => setDeleteIds([detail.id])}>删除当前任务</button> : null}
-              </div>
-              <section ref={activityListRef} className="step-list" aria-label="处理步骤" onWheel={(event) => { if (Math.abs(event.deltaY) < 10) return; event.preventDefault(); navigateResultByWheel(event.deltaY > 0 ? 1 : -1); }}><h3>任务动态</h3>{visibleSteps.length === 0 ? <p>当前筛选没有结果</p> : visibleSteps.map((step) => {
-                const selectable = step.status === "succeeded" && !!step.downloadable && !step.expired;
-                return <article ref={(node) => { if (node) activityResultRefs.current.set(step.id, node); else activityResultRefs.current.delete(step.id); }} key={step.id} role={selectable ? "button" : undefined} tabIndex={selectable ? 0 : undefined} aria-current={step.id === selectedResultId ? "true" : undefined} onClick={() => { if (selectable) setSelectedResultId(step.id); }} onKeyDown={(event) => { if (selectable && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); setSelectedResultId(step.id); } }}><span className={`task-dot task-${step.status}`} /><span><b>{step.outputName}</b><small>{resultKindLabel(step.kind)} · {step.status}{step.error ? ` · ${step.error}` : ""}</small></span>{step.status === "failed" ? <button type="button" aria-label={`重试 ${step.outputName}`} disabled={mutationBusy} onClick={() => retry(step.id)}>重试</button> : null}</article>;
-              })}</section>
-              <p className="task-retention-note"><b>到期彻底删除</b><span>结果保留 24 小时，随后删除图片、任务、日志和关联信息。</span></p>
-              </> : selectedReview && api.updateSceneReview && api.regenerateSceneReview
+              <section className="task-activity-panel task-inspector-panel" aria-label="买家秀评价编辑区">
+              {selectedReview && api.updateSceneReview && api.regenerateSceneReview
                 ? <SceneReviewDrawer review={selectedReview} onSaveFinal={saveSceneReview} onRegenerate={regenerateSceneReview} onReviewChange={updateLocalReview} />
                 : <div className="task-inspector-empty"><b>当前图片暂无买家秀评价</b><span>选择一张带场景信息的成功图片后，可在这里编辑最终随下载保存的评价正文。</span></div>}
-              </aside>
+              </section>
             </div>
           </div>
         </>}
