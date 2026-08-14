@@ -18,7 +18,7 @@ class SceneReviewDb {
     updated_at: "2026-08-13T00:00:00.000Z", created_at: "2026-08-13T00:00:00.000Z",
   };
   readonly scene = { id: "scene-1", job_id: "job-1", position: 1, source_name: "e9ebdff1cdd27ff93171aa1eb791dbf0.png", group_name: "奶油风客厅" };
-  readonly step = { id: "wide", scene_id: "scene-1", job_id: "job-1", status: "succeeded", result_asset_key: "jobs/job-1/results/scene-1/wide.jpg", result_expires_at: "2099-08-13T00:00:00.000Z", output_name: "001_04_远景.jpg" };
+  readonly step: { id: string; scene_id: string; job_id: string; status: string; result_asset_key: string | null; result_expires_at: string | null; output_name: string } = { id: "wide", scene_id: "scene-1", job_id: "job-1", status: "succeeded", result_asset_key: "jobs/job-1/results/scene-1/wide.jpg", result_expires_at: "2099-08-13T00:00:00.000Z", output_name: "001_04_远景.jpg" };
   stepMismatch: "owner" | "job" | "scene" | null = null;
   review: ReviewRow | null = null;
   generalTemplate: { body: string; updated_at: string } | null = null;
@@ -65,6 +65,18 @@ class SceneReviewDb {
           return { meta: { changes: 1 } };
         }
         if (sql.startsWith("INSERT INTO scene_reviews")) {
+          if (sql.includes("DO UPDATE SET automatic_text=excluded.automatic_text")) {
+            const [jobId, sceneId, automaticText, automaticSource, promptSnapshot, manualText, finalSource, updatedAt] = statement.args;
+            const isStrictAiUpsert = jobId === this.job.id && sceneId === this.scene.id && automaticSource === "ai" && finalSource === "automatic"
+              && sql.includes("automatic_source='ai'") && sql.includes("prompt_snapshot=excluded.prompt_snapshot")
+              && sql.includes("final_source='automatic'") && !sql.includes("manual_text=excluded.manual_text");
+            if (!isStrictAiUpsert) return { meta: { changes: 0 } };
+            this.review = {
+              automatic_text: String(automaticText), automatic_source: "ai", prompt_snapshot: String(promptSnapshot),
+              manual_text: this.review?.manual_text ?? String(manualText), final_source: "automatic", updated_at: String(updatedAt),
+            };
+            return { meta: { changes: 1 } };
+          }
           const [, , automaticText, automaticSource, promptSnapshot, manualText, updatedAt] = statement.args;
           if (sql.includes("DO UPDATE SET manual_text")) {
             this.review = {
@@ -353,10 +365,8 @@ describe("scene review routes", () => {
     expect(AI.run).not.toHaveBeenCalled();
   });
 
-  it("does not update or call AI when the selected result image is unavailable", async () => {
+  it("does not create a review or call AI when KV has no selected image", async () => {
     const DB = new SceneReviewDb();
-    await request("/api/jobs/job-1", {}, DB);
-    const before = { ...DB.review! };
     const ASSETS_KV = new SceneReviewKv();
     ASSETS_KV.value = null;
     const AI = { run: vi.fn() };
@@ -367,7 +377,7 @@ describe("scene review routes", () => {
 
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ error: "review-image-unavailable" });
-    expect(DB.review).toEqual(before);
+    expect(DB.review).toBeNull();
     expect(AI.run).not.toHaveBeenCalled();
   });
 
@@ -397,8 +407,109 @@ describe("scene review routes", () => {
     expect(rules).toContain("布艺");
     expect(rules).toContain("仅描述画面可见");
     for (const forbidden of ["物流", "发货", "安装", "客服", "售后", "价格", "尺寸", "材质真假", "皮质真伪", "坐感", "使用体验"]) expect(rules).toContain(forbidden);
-    expect(input).toMatchObject({ max_completion_tokens: 180, temperature: 0.4 });
+    expect(input).toMatchObject({ max_completion_tokens: 180, temperature: 0.4, chat_template_kwargs: { enable_thinking: false } });
+    expect(input).not.toHaveProperty("thinking");
     expect(DB.review).toMatchObject({ automatic_source: "ai", final_source: "automatic", automatic_text: "奶油色沙发造型简洁，和客厅暖光及浅色软装搭配自然，画面清爽又温馨。" });
+  });
+
+  it.each([
+    ["application/json", "render.JPG", "image/jpeg"],
+    ["image/png; charset=binary", "render.unknown", "image/png"],
+  ])("normalizes metadata %s and output %s to %s", async (metadataContentType, outputName, expectedContentType) => {
+    const DB = new SceneReviewDb();
+    DB.step.output_name = outputName;
+    await request("/api/jobs/job-1", {}, DB);
+    const ASSETS_KV = new SceneReviewKv();
+    ASSETS_KV.metadata = { contentType: metadataContentType };
+    const AI = { run: vi.fn().mockResolvedValue({ choices: [{ message: { content: "画面里的浅色沙发造型简洁，和暖光客厅搭配自然，整体氛围清爽温馨。" } }] }) };
+
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+    }, DB, AI, ASSETS_KV);
+
+    expect(response.status).toBe(200);
+    const input = AI.run.mock.calls[0][1] as Record<string, unknown>;
+    const messages = input.messages as Array<{ content: unknown }>;
+    expect(messages[1].content).toEqual(expect.arrayContaining([
+      { type: "image_url", image_url: { url: `data:${expectedContentType};base64,/9j/`, detail: "low" } },
+    ]));
+  });
+
+  it("rejects an invalid metadata type with an unknown extension before AI", async () => {
+    const DB = new SceneReviewDb();
+    DB.step.output_name = "render.gif";
+    const ASSETS_KV = new SceneReviewKv();
+    ASSETS_KV.metadata = { contentType: "application/json" };
+    const AI = { run: vi.fn() };
+
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+    }, DB, AI, ASSETS_KV);
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: "review-image-unavailable" });
+    expect(DB.review).toBeNull();
+    expect(AI.run).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["expired", 410],
+    ["null-key", 404],
+    ["oversized", 503],
+  ] as const)("rejects an %s result before AI without creating a review", async (reason, expectedStatus) => {
+    const DB = new SceneReviewDb();
+    const ASSETS_KV = new SceneReviewKv();
+    if (reason === "expired") DB.step.result_expires_at = "2000-01-01T00:00:00.000Z";
+    if (reason === "null-key") DB.step.result_asset_key = null;
+    if (reason === "oversized") ASSETS_KV.value = new ArrayBuffer(10 * 1024 * 1024 + 1);
+    const AI = { run: vi.fn() };
+
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+    }, DB, AI, ASSETS_KV);
+
+    expect(response.status).toBe(expectedStatus);
+    expect(DB.review).toBeNull();
+    expect(AI.run).not.toHaveBeenCalled();
+  });
+
+  it("creates an AI final review after valid generation when scene_reviews has no row", async () => {
+    const DB = new SceneReviewDb();
+    const AI = { run: vi.fn().mockResolvedValue({ choices: [{ message: { content: [{ type: "text", text: "奶油色沙发轮廓简洁，搭配客厅暖光和浅色软装，画面显得自然又温馨。" }] } }] }) };
+
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+    }, DB, AI);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ source: "ai", finalText: "奶油色沙发轮廓简洁，搭配客厅暖光和浅色软装，画面显得自然又温馨。" });
+    expect(DB.review).toMatchObject({ automatic_source: "ai", final_source: "automatic", manual_text: "", prompt_snapshot: "保持沙发颜色不变" });
+  });
+
+  it("rejects the legacy response field and preserves the current review", async () => {
+    const DB = new SceneReviewDb();
+    await request("/api/jobs/job-1", {}, DB);
+    const before = { ...DB.review! };
+    const AI = { run: vi.fn().mockResolvedValue({ response: "不再接受的旧响应" }) };
+
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+    }, DB, AI);
+
+    expect(response.status).toBe(503);
+    expect(DB.review).toEqual(before);
+  });
+
+  it("does not create a review when AI generation fails", async () => {
+    const DB = new SceneReviewDb();
+    const AI = { run: vi.fn().mockRejectedValue(new Error("offline")) };
+
+    const response = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stepId: "wide" }),
+    }, DB, AI);
+
+    expect(response.status).toBe(503);
+    expect(DB.review).toBeNull();
   });
 
   it("keeps the previous database review when AI generation fails", async () => {

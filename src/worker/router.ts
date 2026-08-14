@@ -52,12 +52,16 @@ const REVIEW_TEMPLATE_LABELS: Record<ReviewTemplateType, string> = {
   leather: "皮艺",
 };
 
-function resultImageContentType(metadataContentType: unknown, outputName: string): string {
-  if (typeof metadataContentType === "string" && metadataContentType.trim()) return metadataContentType.trim();
+function resultImageContentType(metadataContentType: unknown, outputName: string): string | null {
+  const normalized = typeof metadataContentType === "string"
+    ? metadataContentType.split(";", 1)[0].trim().toLowerCase()
+    : "";
+  if (normalized === "image/png" || normalized === "image/jpeg" || normalized === "image/webp") return normalized;
   const extension = outputName.toLowerCase().split(".").pop();
+  if (extension === "png") return "image/png";
   if (extension === "jpg" || extension === "jpeg") return "image/jpeg";
   if (extension === "webp") return "image/webp";
-  return "image/png";
+  return null;
 }
 
 function arrayBufferToBase64(value: ArrayBuffer): string {
@@ -90,7 +94,7 @@ function generatedReviewCandidate(value: unknown): string {
       }
     }
   }
-  return typeof result.response === "string" ? result.response : "";
+  return "";
 }
 
 const legacyLocalReviewText = "这组画面整体自然协调，沙发主体清晰，和空间的色彩、光线搭配舒服，作为家居展示图很耐看。";
@@ -1307,6 +1311,8 @@ export function createApp() {
       return c.json({ error: "review-image-unavailable" }, 503);
     }
     if (!image.value || image.value.byteLength > REVIEW_IMAGE_LIMIT_BYTES) return c.json({ error: "review-image-unavailable" }, 503);
+    const contentType = resultImageContentType(image.metadata?.contentType, step.output_name);
+    if (!contentType) return c.json({ error: "review-image-unavailable" }, 503);
 
     const row = await ownedSceneReview(c);
     if (!row) return c.json({ error: "not-found" }, 404);
@@ -1316,7 +1322,6 @@ export function createApp() {
 
     const prompt = promptSnapshot(job);
     const fallback = await reviewFallback(c, job, row);
-    const contentType = resultImageContentType(image.metadata?.contentType, step.output_name);
     const dataUrl = `data:${contentType};base64,${arrayBufferToBase64(image.value)}`;
     const templateLabel = REVIEW_TEMPLATE_LABELS[normalizeTemplateType(job.review_template_type)];
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -1331,7 +1336,7 @@ export function createApp() {
         ],
         max_completion_tokens: 180,
         temperature: 0.4,
-        thinking: false,
+        chat_template_kwargs: { enable_thinking: false },
       });
       const timeout = new Promise<never>((_resolve, reject) => {
         timeoutId = setTimeout(() => reject(new Error("review-generation-timeout")), 12_000);
@@ -1340,8 +1345,8 @@ export function createApp() {
       const automaticText = normalizeReviewText(generatedReviewCandidate(result), 2000);
       if (!automaticText) throw new Error("review-generation-empty");
       const updatedAt = new Date().toISOString();
-      const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='ai',final_source='automatic',updated_at=? WHERE job_id=? AND scene_id=?")
-        .bind(automaticText, updatedAt, jobId, sceneId).run();
+      const update = await c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,final_source,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO UPDATE SET automatic_text=excluded.automatic_text,automatic_source='ai',prompt_snapshot=excluded.prompt_snapshot,final_source='automatic',updated_at=excluded.updated_at")
+        .bind(jobId, sceneId, automaticText, "ai", prompt, "", "automatic", updatedAt).run();
       if ((update.meta?.changes ?? 0) !== 1) throw new Error("review-update-failed");
       return c.json(sceneReviewJson(
         { ...row, automatic_text: automaticText, automatic_source: "ai", final_source: "automatic", updated_at: updatedAt },
