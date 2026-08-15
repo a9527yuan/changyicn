@@ -24,6 +24,16 @@ type TaskCenterApi = {
 type InFlight = { key: string; controller: AbortController; promise: Promise<void> };
 type InFlightRef = { current: InFlight | null };
 type ControllerRef = { current: AbortController | null };
+const taskCreatedAtFormatter = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", hour12: false,
+});
+export function formatTaskCreatedAt(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "未知创建时间";
+  const parts = new Map(taskCreatedAtFormatter.formatToParts(date).map((part) => [part.type, part.value]));
+  return `${parts.get("year")}/${parts.get("month")}/${parts.get("day")} ${parts.get("hour")}:${parts.get("minute")}`;
+}
 const TASK_TYPE_FILTERS = ["all", "sofa_pipeline", "image_generation", "image_reference_edit"] as const;
 const TASK_STATUS_FILTERS = ["all", "queued", "running", "paused", "completed", "failed", "stopped"] as const;
 type ResultKindFilter = "all" | "replace" | "front" | "left45" | "right45" | "side" | "close" | "wide";
@@ -241,7 +251,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     const term = search.trim().toLocaleLowerCase("zh-CN");
     return tasks.filter((task) => type === "all" || task.taskType === type)
       .filter((task) => status === "all" || task.status === status)
-      .filter((task) => !term || task.displayName.toLocaleLowerCase("zh-CN").includes(term) || task.id.toLocaleLowerCase().includes(term));
+      .filter((task) => !term || formatTaskCreatedAt(task.createdAt).toLocaleLowerCase("zh-CN").includes(term) || task.id.toLocaleLowerCase().includes(term));
   }, [tasks, type, status, search]);
   const visibleSteps = useMemo(() => (detail?.steps ?? []).filter((step) => resultKind === "all" || step.kind === resultKind).filter((step) => resultStatus === "all" || step.status === resultStatus), [detail?.steps, resultKind, resultStatus]);
   const availableResults = useMemo(() => visibleSteps.filter((step) => step.status === "succeeded" && step.downloadable && !step.expired), [visibleSteps]);
@@ -304,6 +314,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   }, [availableResults, navigateResult, selectedResultId, toggleDownload]);
 
   const selectedSummary = tasks.find((task) => task.id === selectedId);
+  const selectedTaskLabel = selectedSummary ? formatTaskCreatedAt(selectedSummary.createdAt) : "任务详情";
   const allVisibleChecked = visibleTasks.length > 0 && visibleTasks.every((task) => checkedIds.includes(task.id));
 
   const select = (id: string) => {
@@ -406,7 +417,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     <section className="task-filters" aria-label="任务筛选">
       <div className="task-filter-stepper"><button type="button" aria-label="上一个任务类型" disabled={type === TASK_TYPE_FILTERS[0]} onClick={() => stepType(-1)}>‹</button><label>任务类型<select aria-label="任务类型" value={type} onChange={(event) => setType(event.target.value as TaskType | "all")} onWheel={(event) => handleFilterWheel(event, stepType)} onKeyDown={(event) => handleFilterKey(event, stepType)}><option value="all">全部类型</option><option value="sofa_pipeline">批量洗图</option><option value="image_generation">提示词生图</option><option value="image_reference_edit">参考图编辑</option></select></label><button type="button" aria-label="下一个任务类型" disabled={type === TASK_TYPE_FILTERS.at(-1)} onClick={() => stepType(1)}>›</button></div>
       <div className="task-filter-stepper"><button type="button" aria-label="上一个任务状态" disabled={status === TASK_STATUS_FILTERS[0]} onClick={() => stepStatus(-1)}>‹</button><label>任务状态<select aria-label="任务状态" value={status} onChange={(event) => setStatus(event.target.value as TaskSummary["status"] | "all")} onWheel={(event) => handleFilterWheel(event, stepStatus)} onKeyDown={(event) => handleFilterKey(event, stepStatus)}><option value="all">全部状态</option><option value="queued">排队中</option><option value="running">运行中</option><option value="paused">已暂停</option><option value="completed">已完成</option><option value="failed">失败</option><option value="stopped">已停止</option></select></label><button type="button" aria-label="下一个任务状态" disabled={status === TASK_STATUS_FILTERS.at(-1)} onClick={() => stepStatus(1)}>›</button></div>
-      <label className="task-search">搜索任务<input aria-label="搜索任务" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="名称或任务 ID" /></label>
+      <label className="task-search">搜索任务<input aria-label="搜索任务" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="日期或任务 ID" /></label>
       <button type="button" className="quiet-action" onClick={() => void loadTasks(true)}>刷新</button>
     </section>
     {api.deleteTask ? <section className="task-selection-tools" aria-label="批量操作">
@@ -418,16 +429,18 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     {listError ? <section className="connection-state compact" role="alert"><h2>连接中断</h2><p>任务列表暂时无法更新，已显示最后一次成功读取的内容。</p><button type="button" onClick={() => void loadTasks(true)}>重试</button></section> : null}
     <div className="task-layout results-workspace">
       <section className="task-list-panel" aria-label="任务列表">
-        {loading ? <p role="status">正在加载任务…</p> : visibleTasks.length === 0 ? <div className="dashboard-empty"><h2>暂无任务</h2><p>请到“上传”页面提交新的图片任务。</p></div> : visibleTasks.map((task) => <article className="task-row-shell" key={task.id}>
-          {api.deleteTask ? <input type="checkbox" aria-label={`选择任务 ${task.displayName}`} checked={checkedIds.includes(task.id)} onChange={() => setCheckedIds((current) => current.includes(task.id) ? current.filter((id) => id !== task.id) : [...current, task.id])} /> : null}
-          <button type="button" className="task-row" aria-current={task.id === selectedId ? "true" : undefined} onClick={() => select(task.id)} aria-label={`${task.displayName}，${statusLabel(task.status)}`}>
-            <span className={`task-dot task-${task.status}`} /><span className="task-row-copy"><b>{task.displayName}</b><small>{typeLabel(task.taskType)} · {statusLabel(task.status)} · {formatTime(task.updatedAt)}</small>{["queued", "running", "paused"].includes(task.status) ? <BridgePerformanceStatus bridge={bridge} task={task} compact /> : null}<progress max={Math.max(1, task.total)} value={task.succeeded + task.failed} aria-label={`${task.displayName}进度`} /></span><span className="task-row-numbers"><b>{task.succeeded}/{task.total}</b>{task.queuePosition ? <small>队列第 {task.queuePosition} 位</small> : <small>失败 {task.failed}</small>}</span>
+        {loading ? <p role="status">正在加载任务…</p> : visibleTasks.length === 0 ? <div className="dashboard-empty"><h2>暂无任务</h2><p>请到“上传”页面提交新的图片任务。</p></div> : visibleTasks.map((task) => {
+          const taskLabel = formatTaskCreatedAt(task.createdAt);
+          return <article className="task-row-shell" key={task.id}>
+          {api.deleteTask ? <input type="checkbox" aria-label={`选择任务 ${taskLabel}`} checked={checkedIds.includes(task.id)} onChange={() => setCheckedIds((current) => current.includes(task.id) ? current.filter((id) => id !== task.id) : [...current, task.id])} /> : null}
+          <button type="button" className="task-row" aria-current={task.id === selectedId ? "true" : undefined} onClick={() => select(task.id)} aria-label={`${taskLabel}，${statusLabel(task.status)}`}>
+            <span className={`task-dot task-${task.status}`} /><span className="task-row-copy"><b>{taskLabel}</b><small>{typeLabel(task.taskType)} · {statusLabel(task.status)} · {formatTime(task.updatedAt)}</small>{["queued", "running", "paused"].includes(task.status) ? <BridgePerformanceStatus bridge={bridge} task={task} compact /> : null}<progress max={Math.max(1, task.total)} value={task.succeeded + task.failed} aria-label={`${taskLabel}进度`} /></span><span className="task-row-numbers"><b>{task.succeeded}/{task.total}</b>{task.queuePosition ? <small>队列第 {task.queuePosition} 位</small> : <small>失败 {task.failed}</small>}</span>
           </button>
-        </article>)}
+        </article>;})}
       </section>
       <section className="task-detail-panel" aria-label="任务详情">
         {!selectedId ? <div className="dashboard-empty"><h2>选择一个任务</h2><p>查看已出图片、实时进度和任务操作。</p></div> : detailError ? <div className="connection-state compact" role="alert"><h2>详情连接中断</h2><button type="button" onClick={() => void loadDetailFor(selectedId, true)}>重试</button></div> : !detail ? <p role="status">正在读取任务详情…</p> : <>
-          <header className="task-detail-header"><div><small>{typeLabel(detail.taskType)}</small><h2>{selectedSummary?.displayName ?? detail.displayName}</h2><p>{detail.id}</p></div><span className={`status-pill task-${detail.status}`}>{statusLabel(detail.status)}</span></header>
+          <header className="task-detail-header"><div><small>{typeLabel(detail.taskType)}</small><h2>{selectedTaskLabel}</h2><p>{detail.id}</p></div><span className={`status-pill task-${detail.status}`}>{statusLabel(detail.status)}</span></header>
           {["queued", "running", "paused"].includes(detail.status) ? <div className="task-controls task-header-controls" role="group" aria-label="任务控制">
             {["queued", "running"].includes(detail.status) ? <button type="button" disabled={mutationBusy} onClick={() => control("pause")}>暂停</button> : null}
             {detail.status === "paused" ? <button type="button" disabled={mutationBusy} onClick={() => control("resume")}>继续</button> : null}
@@ -449,7 +462,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
           </section>
           <div className="task-live-layout">
             <div className="task-result-pane">
-              {api.fetchResult ? <TaskResultGallery api={api as TaskCenterApi & { fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> }} jobId={detail.id} taskName={selectedSummary?.displayName ?? detail.displayName} steps={visibleSteps} downloadSteps={detail.steps} sceneReviews={detail.sceneReviews} selectedResultId={selectedResultId} onSelectResult={setSelectedResultId} onNavigateResult={navigateResultByWheel} selectedDownloadIds={selectedDownloadIds} onToggleDownload={toggleDownload} emptyMessage="筛选结果中没有可预览图片" /> : <section className="task-result-gallery"><div className="task-result-stage"><div className="task-gallery-state"><b>成功结果会在这里自动出现</b><span>当前任务仍在排队或生成中。</span></div></div></section>}
+              {api.fetchResult ? <TaskResultGallery api={api as TaskCenterApi & { fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> }} jobId={detail.id} taskName={selectedTaskLabel} steps={visibleSteps} downloadSteps={detail.steps} sceneReviews={detail.sceneReviews} selectedResultId={selectedResultId} onSelectResult={setSelectedResultId} onNavigateResult={navigateResultByWheel} selectedDownloadIds={selectedDownloadIds} onToggleDownload={toggleDownload} emptyMessage="筛选结果中没有可预览图片" /> : <section className="task-result-gallery"><div className="task-result-stage"><div className="task-gallery-state"><b>成功结果会在这里自动出现</b><span>当前任务仍在排队或生成中。</span></div></div></section>}
               <section className="task-activity-panel task-inspector-panel" aria-label="买家秀评价编辑区">
               {selectedReview && api.updateSceneReview && api.regenerateSceneReview
                 ? <SceneReviewDrawer review={selectedReview} onSaveFinal={saveSceneReview} onRegenerate={regenerateSceneReview} onReviewChange={updateLocalReview} />

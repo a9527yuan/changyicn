@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TaskCenter } from "./TaskCenter";
+import { formatTaskCreatedAt, TaskCenter } from "./TaskCenter";
 import type { BridgeStatus } from "./service-status";
 import type { TaskDetail, TaskSummary } from "./types";
 
@@ -15,6 +15,8 @@ const detail = (status: TaskDetail["status"] = "running"): TaskDetail => ({
   id: "job-1", displayName: "客厅批次", taskType: "sofa_pipeline", status,
   steps: [{ id: "step-failed", outputName: "front.png", kind: "front", status: "failed", error: "生成失败" }],
 });
+const taskCreatedLabel = "2026/07/24 16:00";
+const laterTaskCreatedLabel = "2026/07/25 17:30";
 const deferred = <T,>() => { let resolve!: (value: T) => void; let reject!: (reason?: unknown) => void; const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; };
 const defaultBridgeStatus: BridgeStatus = {
   online: true,
@@ -31,39 +33,63 @@ beforeEach(() => { Object.defineProperty(document, "hidden", { configurable: tru
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("TaskCenter", () => {
+  it("labels every task by its Asia/Shanghai creation time instead of hidden display names", async () => {
+    expect(formatTaskCreatedAt("2026-07-24T08:00:00.000Z")).toBe("2026/07/24 16:00");
+    expect(formatTaskCreatedAt("2026-07-25T09:30:00.000Z")).toBe("2026/07/25 17:30");
+    const firstCreatedLabel = "2026/07/24 16:00";
+    const secondCreatedLabel = "2026/07/25 17:30";
+    const rows = [
+      summary({ displayName: "不应显示的旧名称" }),
+      summary({ id: "job-2", displayName: "另一个旧名称", createdAt: "2026-07-25T09:30:00.000Z" }),
+    ];
+    const api = { getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus), listTasks: vi.fn().mockResolvedValue(rows), getTask: vi.fn(), controlJob: vi.fn(), retryStep: vi.fn() };
+    render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    expect(await screen.findByRole("button", { name: new RegExp(firstCreatedLabel) })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: new RegExp(secondCreatedLabel) })).toBeInTheDocument();
+    expect(screen.queryByText("不应显示的旧名称")).not.toBeInTheDocument();
+    expect(screen.queryByText("另一个旧名称")).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText("日期或任务 ID")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("搜索任务"), { target: { value: "2026/07/25" } });
+    expect(screen.queryByRole("button", { name: new RegExp(firstCreatedLabel) })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: new RegExp(secondCreatedLabel) })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("搜索任务"), { target: { value: "job-1" } });
+    expect(screen.getByRole("button", { name: new RegExp(firstCreatedLabel) })).toBeInTheDocument();
+  });
+
   it("filters real tasks, keeps terminal tasks visible, and restores selection", async () => {
-    const rows = [summary(), summary({ id: "done", displayName: "已完成任务", status: "completed", taskType: "image_generation", pending: 0, claimed: 0, failed: 0, succeeded: 4, total: 4 })];
+    const rows = [summary(), summary({ id: "done", displayName: "已完成任务", createdAt: "2026-07-25T09:30:00.000Z", status: "completed", taskType: "image_generation", pending: 0, claimed: 0, failed: 0, succeeded: 4, total: 4 })];
     const api = { getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus), listTasks: vi.fn().mockResolvedValue(rows), getTask: vi.fn().mockResolvedValue(detail("completed")), controlJob: vi.fn(), retryStep: vi.fn() };
     const onSelectTask = vi.fn();
     render(<TaskCenter api={api} initialTaskId="done" onSelectTask={onSelectTask} onViewResults={vi.fn()} />);
 
-    expect(await screen.findByRole("heading", { name: "已完成任务" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: laterTaskCreatedLabel })).toBeInTheDocument();
     expect(api.getTask).toHaveBeenCalledWith("done", expect.any(AbortSignal));
-    expect(screen.getByRole("button", { name: /已完成任务/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: new RegExp(laterTaskCreatedLabel) })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("任务类型"), { target: { value: "sofa_pipeline" } });
-    expect(screen.queryByRole("button", { name: /已完成任务/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: new RegExp(laterTaskCreatedLabel) })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("任务类型"), { target: { value: "all" } });
-    fireEvent.change(screen.getByLabelText("搜索任务"), { target: { value: "客厅" } });
-    expect(screen.getByRole("button", { name: /客厅批次/ })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /已完成任务/ })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /客厅批次/ }));
+    fireEvent.change(screen.getByLabelText("搜索任务"), { target: { value: taskCreatedLabel } });
+    expect(screen.getByRole("button", { name: new RegExp(taskCreatedLabel) })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: new RegExp(laterTaskCreatedLabel) })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(taskCreatedLabel) }));
     expect(onSelectTask).toHaveBeenCalledWith("job-1");
   });
 
   it("changes the real filter options with buttons, wheel, and left-right keys", async () => {
-    const rows = [summary(), summary({ id: "done", displayName: "已完成任务", status: "completed", taskType: "image_generation" })];
+    const rows = [summary(), summary({ id: "done", displayName: "已完成任务", createdAt: "2026-07-25T09:30:00.000Z", status: "completed", taskType: "image_generation" })];
     const api = { getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus), listTasks: vi.fn().mockResolvedValue(rows), getTask: vi.fn().mockResolvedValue(detail()), controlJob: vi.fn(), retryStep: vi.fn() };
     render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
-    await screen.findByRole("button", { name: /客厅批次/ });
+    await screen.findByRole("button", { name: new RegExp(taskCreatedLabel) });
     fireEvent.click(screen.getByRole("button", { name: "下一个任务类型" }));
     expect(screen.getByLabelText("任务类型")).toHaveValue("sofa_pipeline");
-    expect(screen.queryByRole("button", { name: /已完成任务/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: new RegExp(laterTaskCreatedLabel) })).not.toBeInTheDocument();
     const status = screen.getByLabelText("任务状态");
     fireEvent.wheel(status, { deltaY: 120 });
     expect(status).toHaveValue("queued");
     fireEvent.keyDown(status, { key: "ArrowRight" });
     expect(status).toHaveValue("running");
-    expect(screen.getByRole("button", { name: /客厅批次/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: new RegExp(taskCreatedLabel) })).toBeInTheDocument();
   });
   it("renders real succeeded outputs in the image-first gallery without exposing failed activity details", async () => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:task-result");
@@ -255,7 +281,7 @@ describe("TaskCenter", () => {
   });
   it("aborts stale detail work and renders a newly selected task without waiting for the old promise", async () => {
     const oldDetail = deferred<TaskDetail>();
-    const rows = [summary({ id: "job-a", displayName: "任务 A" }), summary({ id: "job-b", displayName: "任务 B" })];
+    const rows = [summary({ id: "job-a", displayName: "任务 A" }), summary({ id: "job-b", displayName: "任务 B", createdAt: "2026-07-25T09:30:00.000Z" })];
     const api = {
       getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
       listTasks: vi.fn().mockResolvedValue(rows),
@@ -270,10 +296,10 @@ describe("TaskCenter", () => {
 
     await waitFor(() => expect(api.getTask).toHaveBeenCalledWith("job-b", expect.any(AbortSignal)));
     expect(oldSignal.aborted).toBe(true);
-    expect(await screen.findByRole("heading", { name: "任务 B" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: laterTaskCreatedLabel })).toBeInTheDocument();
     await act(async () => { oldDetail.resolve({ ...detail(), id: "job-a", displayName: "任务 A" }); await oldDetail.promise; });
-    expect(screen.getByRole("heading", { name: "任务 B" })).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "任务 A" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: laterTaskCreatedLabel })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: taskCreatedLabel })).not.toBeInTheDocument();
   });
 
 });
@@ -281,7 +307,7 @@ describe("TaskCenter", () => {
 
 describe("TaskCenter permanent deletion", () => {
   it("removes one selected task only after explicit confirmation", async () => {
-    const rows = [summary(), summary({ id: "job-2", displayName: "保留任务" })];
+    const rows = [summary(), summary({ id: "job-2", displayName: "保留任务", createdAt: "2026-07-25T09:30:00.000Z" })];
     const api = {
       getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
       listTasks: vi.fn().mockResolvedValue(rows),
@@ -292,22 +318,22 @@ describe("TaskCenter permanent deletion", () => {
     };
     render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
 
-    expect(await screen.findByRole("heading", { name: "客厅批次" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("checkbox", { name: "选择任务 客厅批次" }));
+    expect(await screen.findByRole("heading", { name: taskCreatedLabel })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: `选择任务 ${taskCreatedLabel}` }));
     fireEvent.click(screen.getByRole("button", { name: "删除所选（1）" }));
     expect(api.deleteTask).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
 
     await waitFor(() => expect(api.deleteTask).toHaveBeenCalledWith("job-1"));
-    expect(screen.queryByRole("button", { name: /客厅批次/ })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /保留任务/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: new RegExp(taskCreatedLabel) })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: new RegExp(laterTaskCreatedLabel) })).toBeInTheDocument();
   });
 
   it("bulk deletes with at most two active requests", async () => {
     const rows = [
       summary({ id: "job-1", displayName: "任务一" }),
-      summary({ id: "job-2", displayName: "任务二" }),
-      summary({ id: "job-3", displayName: "任务三" }),
+      summary({ id: "job-2", displayName: "任务二", createdAt: "2026-07-25T09:30:00.000Z" }),
+      summary({ id: "job-3", displayName: "任务三", createdAt: "2026-07-26T09:30:00.000Z" }),
     ];
     const gates = new Map(rows.map((row) => [row.id, deferred<{ kind: "deleted"; id: string }>()]));
     let active = 0;
@@ -326,8 +352,8 @@ describe("TaskCenter permanent deletion", () => {
     };
     render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
 
-    await screen.findByRole("button", { name: /任务一/ });
-    for (const row of rows) fireEvent.click(screen.getByRole("checkbox", { name: `选择任务 ${row.displayName}` }));
+    await screen.findByRole("button", { name: new RegExp(taskCreatedLabel) });
+    for (const row of rows) fireEvent.click(screen.getByRole("checkbox", { name: `选择任务 ${formatTaskCreatedAt(row.createdAt)}` }));
     fireEvent.click(screen.getByRole("button", { name: "删除所选（3）" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
 
@@ -352,13 +378,13 @@ describe("TaskCenter permanent deletion", () => {
     };
     render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
 
-    await screen.findByRole("heading", { name: "客厅批次" });
-    fireEvent.click(screen.getByRole("checkbox", { name: "选择任务 客厅批次" }));
+    await screen.findByRole("heading", { name: taskCreatedLabel });
+    fireEvent.click(screen.getByRole("checkbox", { name: `选择任务 ${taskCreatedLabel}` }));
     fireEvent.click(screen.getByRole("button", { name: "删除所选（1）" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("1 个任务删除失败");
-    expect(screen.getByRole("button", { name: /客厅批次/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: new RegExp(taskCreatedLabel) })).toBeInTheDocument();
   });
 });
 describe("TaskCenter bridge performance integration", () => {
@@ -377,7 +403,7 @@ describe("TaskCenter bridge performance integration", () => {
   it("fetches bridge status with the task signal and renders compact active rows plus full selected detail", async () => {
     const rows = [
       summary({ id: "active", displayName: "Active task", status: "running" }),
-      summary({ id: "done", displayName: "Completed task", status: "completed", pending: 0, claimed: 0 }),
+      summary({ id: "done", displayName: "Completed task", createdAt: "2026-07-25T09:30:00.000Z", status: "completed", pending: 0, claimed: 0 }),
     ];
     const api = {
       listTasks: vi.fn().mockResolvedValue(rows),
@@ -391,12 +417,12 @@ describe("TaskCenter bridge performance integration", () => {
 
     await waitFor(() => expect(api.getBridgeStatus).toHaveBeenCalledWith(expect.any(AbortSignal)));
     expect(api.listTasks.mock.calls[0][1]).toBe(api.getBridgeStatus.mock.calls[0][0]);
-    const activeRow = await screen.findByRole("button", { name: /Active task/ });
-    const completedRow = screen.getByRole("button", { name: /Completed task/ });
+    const activeRow = await screen.findByRole("button", { name: new RegExp(taskCreatedLabel) });
+    const completedRow = screen.getByRole("button", { name: new RegExp(laterTaskCreatedLabel) });
     expect(within(activeRow).getByText("稳定模式：双通道")).toBeInTheDocument();
     expect(within(completedRow).queryByText("稳定模式：双通道")).not.toBeInTheDocument();
 
-    await screen.findByRole("heading", { name: "Active task" });
+    await screen.findByRole("heading", { name: taskCreatedLabel });
     const detailPanel = document.querySelector(".task-detail-panel")!;
     const fullStatus = detailPanel.querySelector(".bridge-performance:not(.bridge-performance-compact)")!;
     const statistics = detailPanel.querySelector(".detail-stats")!;
@@ -430,7 +456,7 @@ describe("TaskCenter bridge performance integration", () => {
     const api = {
       listTasks: vi.fn()
         .mockResolvedValueOnce([summary({ id: "first", displayName: "First task" })])
-        .mockResolvedValueOnce([summary({ id: "second", displayName: "Second task" })]),
+        .mockResolvedValueOnce([summary({ id: "second", displayName: "Second task", createdAt: "2026-07-25T09:30:00.000Z" })]),
       getBridgeStatus: vi.fn().mockReturnValue(pendingBridge.promise),
       getTask: vi.fn(),
       controlJob: vi.fn(),
@@ -440,7 +466,7 @@ describe("TaskCenter bridge performance integration", () => {
     render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
     await act(async () => undefined);
 
-    expect(screen.getByRole("button", { name: /First task/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: new RegExp(taskCreatedLabel) })).toBeInTheDocument();
     expect(screen.queryByText("正在加载任务…")).not.toBeInTheDocument();
     const firstSignal = api.getBridgeStatus.mock.calls[0][0] as AbortSignal;
 
@@ -449,7 +475,7 @@ describe("TaskCenter bridge performance integration", () => {
     expect(api.listTasks).toHaveBeenCalledTimes(2);
     expect(api.getBridgeStatus).toHaveBeenCalledTimes(2);
     expect(firstSignal.aborted).toBe(true);
-    expect(screen.getByRole("button", { name: /Second task/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: new RegExp(laterTaskCreatedLabel) })).toBeInTheDocument();
   });
   it("aborts bridge polling and ignores a late response after unmount", async () => {
     const pendingBridge = deferred<BridgeStatus>();
