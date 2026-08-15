@@ -3246,6 +3246,12 @@ button:disabled {
   text-align: center;
 }
 
+.wash-picker:not(.is-primary) > strong {
+  border: 1px solid #cbd9d1;
+  color: var(--workbench-green);
+  background: #edf3ef;
+}
+
 .wash-inputs .wash-picker input.visually-hidden {
   position: absolute !important;
   inline-size: 1px !important;

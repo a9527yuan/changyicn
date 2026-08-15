@@ -1,8 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+// @ts-expect-error Vitest exposes this test-only Node API, while app typecheck omits Node globals.
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DraftStore, WashDraft } from "./draft-store";
 import type { CreateBatchJobInput } from "./types";
 import { BATCH_UPLOAD_CONCURRENCY, WashStudio, runWithLimit } from "./WashStudio";
+const workbenchCss = readFileSync("src/web/workbench/workbench.css", "utf8");
 
 const file = (name: string, bytes = name, type = name.endsWith(".webp") ? "image/webp" : name.endsWith(".png") ? "image/png" : "image/jpeg") =>
   new File([bytes], name, { type });
@@ -78,6 +81,17 @@ describe("upload worker settlement", () => {
 });
 
 describe("WashStudio", () => {
+  it("keeps only the product and scene upload cards primary", () => {
+    render(<WashStudio api={apiMock()} draftStore={memoryStore()} inspectImage={inspectImage} />);
+
+    const productCard = screen.getByText("主产品").closest("label") as HTMLLabelElement;
+    const structureCard = screen.getByText("结构参考").closest("label") as HTMLLabelElement;
+    const sceneCard = screen.getByText("场景图片").closest("label") as HTMLLabelElement;
+    expect(productCard).toHaveClass("is-primary");
+    expect(structureCard).not.toHaveClass("is-primary");
+    expect(sceneCard).toHaveClass("is-primary");
+    expect(workbenchCss).toContain(".wash-picker:not(.is-primary) > strong");
+  });
   it("presents the image-first batch workspace without public task metadata inputs", () => {
     render(<WashStudio api={apiMock()} draftStore={memoryStore()} inspectImage={inspectImage} />);
 
