@@ -728,6 +728,52 @@ describe("WashStudio", () => {
       submitKey: "wash-new-legacy", displayName: "批量任务", customInstructions: "",
     }), expect.any(AbortSignal));
   });
+  it("persists accepted new-job metadata for later missing-contract recovery", async () => {
+    const asset = (name: string, hash: string) => ({
+      localId: name, blob: file(name), name, type: file(name).type, size: file(name).size,
+      width: 800, height: 800, hash, selected: true, uploadStatus: "pending" as const,
+    });
+    const restored: WashDraft = {
+      id: "active", displayName: "旧任务名", customInstructions: "旧补充要求", submitKey: "wash-fingerprint", confirmed: false, updatedAt: Date.now(),
+      product: asset("sofa.png", "product-hash"), supports: [asset("support.png", "support-hash")], scenes: [asset("1.jpg", "scene-hash")],
+    };
+    const createContract = {
+      id: "job-fingerprint", status: "draft" as const, sceneCount: 1,
+      scenes: [{ id: "scene-fingerprint", position: 0, sourceName: "1.jpg" }],
+      references: [{ id: "support-fingerprint", position: 0, originalName: "support.png" }],
+    };
+    const firstApi = apiMock();
+    firstApi.createBatchJob.mockResolvedValue(createContract);
+    firstApi.uploadBatchMain.mockRejectedValue(new Error("pause after accepted contract"));
+    const firstStore = memoryStore(restored);
+    const firstView = render(<WashStudio api={firstApi} draftStore={firstStore} inspectImage={inspectImage} />);
+    fireEvent.click(await screen.findByRole("button", { name: "扫描并预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+    expect(await screen.findByText("pause after accepted contract")).toBeInTheDocument();
+
+    const locked = firstStore.save.mock.calls.map(([saved]) => saved as WashDraft).filter((saved) => saved.jobId === "job-fingerprint").at(-1)!;
+    expect(locked).toMatchObject({ submitKey: "wash-fingerprint", displayName: "批量任务", customInstructions: "" });
+    firstView.unmount();
+    const recovery: WashDraft = {
+      ...locked,
+      product: { ...locked.product!, remoteId: "main", uploadStatus: "uploaded" },
+      supports: locked.supports.map((item) => ({ ...item, remoteId: undefined, uploadStatus: "pending" })),
+      scenes: locked.scenes.map((item) => ({ ...item, remoteId: undefined, uploadStatus: "pending" })),
+    };
+    const secondApi = apiMock();
+    secondApi.createBatchJob.mockImplementation(async (input) => {
+      if (input.submitKey !== "wash-fingerprint" || input.displayName !== "批量任务" || input.customInstructions !== "") {
+        throw new Error("idempotency fingerprint changed");
+      }
+      return createContract;
+    });
+    render(<WashStudio api={secondApi} draftStore={memoryStore(recovery)} inspectImage={inspectImage} />);
+    fireEvent.click(await screen.findByRole("button", { name: "继续上传缺失文件" }));
+    await waitFor(() => expect(secondApi.confirmBatchJob).toHaveBeenCalledWith("job-fingerprint", expect.any(AbortSignal)));
+    expect(secondApi.createBatchJob).toHaveBeenCalledWith(expect.objectContaining({
+      submitKey: "wash-fingerprint", displayName: "批量任务", customInstructions: "",
+    }), expect.any(AbortSignal));
+  });
   it("ignores a slow stale product selection after a newer product finishes", async () => {
     const oldInspection = deferred<{ width: number; height: number }>();
     const inspect = vi.fn((input: File) => input.name === "old.png" ? oldInspection.promise : Promise.resolve({ width: 800, height: 800 }));

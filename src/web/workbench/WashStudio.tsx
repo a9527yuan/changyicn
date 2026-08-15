@@ -155,7 +155,7 @@ function validateHashedContract(draft: WashDraft, created: CreatedBatchJob): voi
   }
 }
 
-function applyCreatedContract(draft: WashDraft, created: CreatedBatchJob, expectedJobId?: string): WashDraft {
+function applyCreatedContract(draft: WashDraft, created: CreatedBatchJob, expectedJobId?: string, acceptedMetadata?: Pick<CreateBatchJobInput, "displayName" | "customInstructions">): WashDraft {
   if (typeof created.id !== "string" || !created.id.trim()) throw invalidContract("任务 ID 缺失");
   if (expectedJobId && created.id !== expectedJobId) throw invalidContract("任务 ID 与已恢复草稿不一致");
 
@@ -200,6 +200,7 @@ function applyCreatedContract(draft: WashDraft, created: CreatedBatchJob, expect
   let selectedPosition = 0;
   return {
     ...draft,
+    ...(acceptedMetadata ? { displayName: acceptedMetadata.displayName, customInstructions: acceptedMetadata.customInstructions } : {}),
     jobId: created.id,
     product: draft.product ? { ...draft.product, remoteId: "main" } : null,
     supports: draft.supports.map((asset, position) => ({ ...asset, remoteId: supportIds.get(position)! })),
@@ -539,7 +540,8 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
       const needsRemoteContract = current.supports.some((asset) => !asset.remoteId?.trim()) || selected.some((asset) => !asset.remoteId?.trim());
       if (!jobId || needsRemoteContract) {
         setCurrentStatus(jobId ? "正在恢复上传契约…" : "正在创建任务草稿…");
-        const created = await api.createBatchJob(createInput(current), execution.controller.signal);
+        const createRequest = createInput(current);
+        const created = await api.createBatchJob(createRequest, execution.controller.signal);
         if (!isCurrentExecution(execution)) return;
         validateHashedContract(current, created);
         if ("newScenes" in created) {
@@ -549,7 +551,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
             return;
           }
         }
-        current = applyCreatedContract(current, created, jobId);
+        current = applyCreatedContract(current, created, jobId, createRequest);
         await commit(current, execution);
         if (!isCurrentExecution(execution)) return;
         jobId = current.jobId;
