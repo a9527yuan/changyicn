@@ -21,7 +21,7 @@ beforeEach(() => {
     if (url.includes("/api/image-models")) return json({ models: ["gpt-image-2"] });
     if (url.includes("/api/tasks")) return json({ tasks });
     if (url.includes("/api/jobs/job-1")) return json({
-      job: { id: "job-1", display_name: "线上批次", task_type: "sofa_pipeline", status: "completed" },
+      job: { id: "job-1", display_name: "线上批次", created_at: "2026-07-25T01:00:00.000Z", task_type: "sofa_pipeline", status: "completed" },
       steps: [],
     });
     return json({});
@@ -39,7 +39,8 @@ describe("WorkbenchApp legacy links in the two-page workflow", () => {
     window.history.replaceState({}, "", "/#/tasks/job-1");
     render(<WorkbenchApp />);
 
-    expect(await screen.findByRole("heading", { name: "线上批次" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "2026/07/25 09:00" })).toBeInTheDocument();
+    expect(screen.queryByText(tasks[0].displayName)).not.toBeInTheDocument();
     expect(window.location.hash).toBe("#/results/job-1");
     expect(screen.getByRole("button", { name: "结果" })).toHaveAttribute("aria-current", "page");
   });
@@ -48,8 +49,9 @@ describe("WorkbenchApp legacy links in the two-page workflow", () => {
     window.history.replaceState({}, "", "/#/results");
     render(<WorkbenchApp />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /线上批次/ }));
-    expect(await screen.findByRole("heading", { name: "线上批次" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "2026/07/25 09:00（job-1），已完成" }));
+    expect(await screen.findByRole("heading", { name: "2026/07/25 09:00" })).toBeInTheDocument();
+    expect(screen.queryByText(tasks[0].displayName)).not.toBeInTheDocument();
     expect(window.location.hash).toBe("#/results/job-1");
   });
 
@@ -74,7 +76,8 @@ describe("WorkbenchApp legacy links in the two-page workflow", () => {
   it("survives a malformed task id received through hashchange", async () => {
     window.history.replaceState({}, "", "/#/results/job-1");
     render(<WorkbenchApp />);
-    expect(await screen.findByRole("heading", { name: "线上批次" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "2026/07/25 09:00" })).toBeInTheDocument();
+    expect(screen.queryByText(tasks[0].displayName)).not.toBeInTheDocument();
 
     window.history.replaceState({}, "", "/#/tasks/%E0%A4%A");
     window.dispatchEvent(new HashChangeEvent("hashchange"));

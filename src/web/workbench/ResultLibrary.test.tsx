@@ -43,6 +43,7 @@ const summary = (overrides: Partial<ResultSummaryGroup> = {}): ResultSummaryGrou
 const detail = (overrides: Partial<TaskDetail> = {}): TaskDetail => ({
   id: "job-1",
   displayName: "两场景批次",
+  createdAt: "2026-07-25T01:00:00.000Z",
   taskType: "sofa_pipeline",
   status: "completed",
   steps: [

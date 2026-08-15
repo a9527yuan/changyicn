@@ -12,7 +12,7 @@ describe("WorkbenchApi scene reviews", () => {
 
   it("maps final buyer reviews from task detail", async () => {
     vi.mocked(fetch).mockResolvedValue(json({
-      job: { id: "job 1", display_name: "客厅批次", task_type: "sofa_pipeline", status: "completed" },
+      job: { id: "job 1", display_name: "客厅批次", created_at: "2026-08-13T00:00:00.000Z", task_type: "sofa_pipeline", status: "completed" },
       steps: [],
       sceneReviews: [{
         sceneId: "scene/1", position: 1, sourceName: "001.png", groupName: "客厅",
@@ -21,6 +21,7 @@ describe("WorkbenchApi scene reviews", () => {
     }));
 
     await expect(new WorkbenchApi().getTask("job 1")).resolves.toMatchObject({
+      createdAt: "2026-08-13T00:00:00.000Z",
       sceneReviews: [{ sceneId: "scene/1", groupName: "客厅", templateType: "fabric", source: "template" }],
     });
   });

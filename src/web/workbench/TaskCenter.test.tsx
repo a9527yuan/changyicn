@@ -76,6 +76,19 @@ describe("TaskCenter", () => {
     expect(screen.queryByText("不应显示的旧名称")).not.toBeInTheDocument();
   });
 
+  it("uses the stable task ID label when neither list nor detail has a valid creation time", async () => {
+    const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
+      listTasks: vi.fn().mockResolvedValue([]),
+      getTask: vi.fn().mockResolvedValue({ ...detail("completed"), displayName: "不应显示的旧名称", createdAt: "invalid-detail-date" }),
+      controlJob: vi.fn(), retryStep: vi.fn(),
+    };
+    render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "任务 job-1" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "任务详情" })).not.toBeInTheDocument();
+    expect(screen.queryByText("不应显示的旧名称")).not.toBeInTheDocument();
+  });
   it("uses the detail creation time when the selected summary timestamp is invalid", async () => {
     const api = {
       getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
