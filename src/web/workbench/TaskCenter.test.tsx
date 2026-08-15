@@ -62,6 +62,30 @@ describe("TaskCenter", () => {
     expect(formatTaskCreatedAt("not-a-date")).toBe("未知创建时间");
   });
 
+  it("uses stable ID labels for invalid task timestamps across list controls and detail", async () => {
+    const rows = [
+      summary({ id: "bad-1", displayName: "旧名称一", createdAt: "invalid-one" }),
+      summary({ id: "bad-2", displayName: "旧名称二", createdAt: "invalid-two" }),
+    ];
+    const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
+      listTasks: vi.fn().mockResolvedValue(rows),
+      getTask: vi.fn().mockImplementation((id: string) => Promise.resolve({ ...detail(), id, displayName: `旧名称 ${id}`, createdAt: "invalid-detail" })),
+      controlJob: vi.fn(), retryStep: vi.fn(), deleteTask: vi.fn(),
+    };
+    render(<TaskCenter api={api} onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+
+    expect(await screen.findByText("任务 bad-1")).toBeInTheDocument();
+    expect(screen.getByText("任务 bad-2")).toBeInTheDocument();
+    expect(screen.queryByText("未知创建时间")).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "选择任务 任务 bad-1（bad-1）" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "选择任务 任务 bad-2（bad-2）" })).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "任务 bad-1（bad-1）进度" })).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "任务 bad-2（bad-2）进度" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "任务 bad-2（bad-2），运行中" }));
+    expect(await screen.findByRole("heading", { name: "任务 bad-2" })).toBeInTheDocument();
+  });
   it("keeps a deep-linked detail label when its task is absent from the list", async () => {
     const api = {
       getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),

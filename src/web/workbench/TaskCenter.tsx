@@ -34,6 +34,14 @@ export function formatTaskCreatedAt(value: string): string {
   const parts = new Map(taskCreatedAtFormatter.formatToParts(date).map((part) => [part.type, part.value]));
   return `${parts.get("year")}/${parts.get("month")}/${parts.get("day")} ${parts.get("hour")}:${parts.get("minute")}`;
 }
+function hasValidTaskCreatedAt(value: string | null | undefined): value is string {
+  return Boolean(value && !Number.isNaN(Date.parse(value)));
+}
+
+export function formatTaskLabel(createdAt: string | null | undefined, id: string): string {
+  return hasValidTaskCreatedAt(createdAt) ? formatTaskCreatedAt(createdAt) : `任务 ${id}`;
+}
+
 const TASK_TYPE_FILTERS = ["all", "sofa_pipeline", "image_generation", "image_reference_edit"] as const;
 const TASK_STATUS_FILTERS = ["all", "queued", "running", "paused", "completed", "failed", "stopped"] as const;
 type ResultKindFilter = "all" | "replace" | "front" | "left45" | "right45" | "side" | "close" | "wide";
@@ -251,7 +259,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     const term = search.trim().toLocaleLowerCase("zh-CN");
     return tasks.filter((task) => type === "all" || task.taskType === type)
       .filter((task) => status === "all" || task.status === status)
-      .filter((task) => !term || formatTaskCreatedAt(task.createdAt).toLocaleLowerCase("zh-CN").includes(term) || task.id.toLocaleLowerCase().includes(term));
+      .filter((task) => !term || (hasValidTaskCreatedAt(task.createdAt) && formatTaskCreatedAt(task.createdAt).toLocaleLowerCase("zh-CN").includes(term)) || task.id.toLocaleLowerCase().includes(term));
   }, [tasks, type, status, search]);
   const visibleSteps = useMemo(() => (detail?.steps ?? []).filter((step) => resultKind === "all" || step.kind === resultKind).filter((step) => resultStatus === "all" || step.status === resultStatus), [detail?.steps, resultKind, resultStatus]);
   const availableResults = useMemo(() => visibleSteps.filter((step) => step.status === "succeeded" && step.downloadable && !step.expired), [visibleSteps]);
@@ -318,9 +326,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   const selectedCreatedAt = summaryCreatedAt && !Number.isNaN(Date.parse(summaryCreatedAt))
     ? summaryCreatedAt
     : detail?.createdAt;
-  const selectedTaskLabel = selectedCreatedAt && !Number.isNaN(Date.parse(selectedCreatedAt))
-    ? formatTaskCreatedAt(selectedCreatedAt)
-    : `任务 ${selectedId}`;
+  const selectedTaskLabel = formatTaskLabel(selectedCreatedAt, selectedId);
   const allVisibleChecked = visibleTasks.length > 0 && visibleTasks.every((task) => checkedIds.includes(task.id));
 
   const select = (id: string) => {
@@ -436,7 +442,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
     <div className="task-layout results-workspace">
       <section className="task-list-panel" aria-label="任务列表">
         {loading ? <p role="status">正在加载任务…</p> : visibleTasks.length === 0 ? <div className="dashboard-empty"><h2>暂无任务</h2><p>请到“上传”页面提交新的图片任务。</p></div> : visibleTasks.map((task) => {
-          const taskLabel = formatTaskCreatedAt(task.createdAt);
+          const taskLabel = formatTaskLabel(task.createdAt, task.id);
           const taskAccessibleLabel = `${taskLabel}（${task.id}）`;
           return <article className="task-row-shell" key={task.id}>
           {api.deleteTask ? <input type="checkbox" aria-label={`选择任务 ${taskAccessibleLabel}`} checked={checkedIds.includes(task.id)} onChange={() => setCheckedIds((current) => current.includes(task.id) ? current.filter((id) => id !== task.id) : [...current, task.id])} /> : null}
