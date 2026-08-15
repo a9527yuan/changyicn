@@ -1,10 +1,19 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+// @ts-expect-error Vitest exposes this test-only Node API, while app typecheck omits Node globals.
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BuyerReviewTemplatePicker } from "./BuyerReviewTemplatePicker";
+
+const workbenchCss = readFileSync("src/web/workbench/workbench.css", "utf8");
 
 afterEach(cleanup);
 
 describe("BuyerReviewTemplatePicker", () => {
+  it("places the review dot before copy in the card grid", () => {
+    expect(workbenchCss).toMatch(/\.wash-inputs \.buyer-review-template-dot\s*\{(?=[^}]*\bgrid-column:\s*1;)(?=[^}]*\bgrid-row:\s*1;)[^}]*\}/);
+    expect(workbenchCss).toMatch(/\.wash-inputs \.buyer-review-template-copy\s*\{(?=[^}]*\bgrid-column:\s*2;)(?=[^}]*\bgrid-row:\s*1;)(?=[^}]*\bmin-width:\s*0;)[^}]*\}/);
+  });
+
   it("renders four accessible review template radios with general selected", () => {
     render(<BuyerReviewTemplatePicker value="general" onChange={vi.fn()} />);
 
