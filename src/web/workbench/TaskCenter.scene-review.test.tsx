@@ -20,7 +20,7 @@ const sceneReview: SceneReview = {
   manualText: "", updatedAt: "2026-08-13T00:00:00.000Z",
 };
 const detail: TaskDetail = {
-  id: "job-1", displayName: "客厅批次", taskType: "sofa_pipeline", status: "completed",
+  id: "job-1", displayName: "客厅批次", createdAt: "2026-08-13T00:00:00.000Z", taskType: "sofa_pipeline", status: "completed",
   steps: [
     { id: "front", sceneId: "scene-1", position: 1, sourceName: "001.png", outputName: "001_01_正面.png", kind: "front", status: "succeeded", error: null, downloadable: true },
     { id: "wide", sceneId: "scene-1", position: 4, sourceName: "001.png", outputName: "001_04_远景.png", kind: "wide", status: "succeeded", error: null, downloadable: true },

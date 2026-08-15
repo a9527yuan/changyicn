@@ -86,6 +86,7 @@ export class WorkbenchApi {
     return {
       id: String(job.id),
       displayName: String(displayName ?? job.id),
+      createdAt: String(job.created_at ?? ""),
       taskType: job.task_type as TaskType,
       status: job.status as TaskDetail["status"],
       steps: rawSteps.map((step) => {

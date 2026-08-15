@@ -61,10 +61,10 @@ describe("WorkbenchApi live task operations", () => {
   });
   it("normalizes task detail and reuses the real control and retry routes", async () => {
     vi.mocked(fetch)
-      .mockResolvedValueOnce(new Response(JSON.stringify({ job: { id: "j1", display_name: "批次", task_type: "sofa_pipeline", status: "running" }, steps: [{ id: "s1", output_name: "front.png", kind: "front", status: "failed", error: "bad" }] }), { status: 200, headers: { "Content-Type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ job: { id: "j1", display_name: "批次", created_at: "2026-07-24T08:00:00.000Z", task_type: "sofa_pipeline", status: "running" }, steps: [{ id: "s1", output_name: "front.png", kind: "front", status: "failed", error: "bad" }] }), { status: 200, headers: { "Content-Type": "application/json" } }))
       .mockImplementation(async () => new Response(JSON.stringify({ status: "ok" }), { status: 200, headers: { "Content-Type": "application/json" } }));
     const api = new WorkbenchApi();
-    await expect(api.getTask("j1")).resolves.toEqual({ id: "j1", displayName: "批次", taskType: "sofa_pipeline", status: "running", steps: [{ id: "s1", outputName: "front.png", kind: "front", status: "failed", error: "bad" }] });
+    await expect(api.getTask("j1")).resolves.toEqual({ id: "j1", displayName: "批次", createdAt: "2026-07-24T08:00:00.000Z", taskType: "sofa_pipeline", status: "running", steps: [{ id: "s1", outputName: "front.png", kind: "front", status: "failed", error: "bad" }] });
     await api.controlJob("j1", "pause");
     await api.retryStep("j1", "s1", "sofa_pipeline");
     await api.retryStep("image 1", "step/1", "image_generation");

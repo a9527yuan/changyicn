@@ -90,6 +90,7 @@ export type SceneReview = {
 export type TaskDetail = {
   id: string;
   displayName: string;
+  createdAt?: string;
   taskType: TaskType;
   status: TaskStatus;
   steps: TaskStep[];

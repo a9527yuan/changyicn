@@ -26,7 +26,7 @@ type InFlightRef = { current: InFlight | null };
 type ControllerRef = { current: AbortController | null };
 const taskCreatedAtFormatter = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-  hour: "2-digit", minute: "2-digit", hour12: false,
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
 export function formatTaskCreatedAt(value: string): string {
   const date = new Date(value);
@@ -314,7 +314,13 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   }, [availableResults, navigateResult, selectedResultId, toggleDownload]);
 
   const selectedSummary = tasks.find((task) => task.id === selectedId);
-  const selectedTaskLabel = selectedSummary ? formatTaskCreatedAt(selectedSummary.createdAt) : "任务详情";
+  const summaryCreatedAt = selectedSummary?.createdAt;
+  const selectedCreatedAt = summaryCreatedAt && !Number.isNaN(Date.parse(summaryCreatedAt))
+    ? summaryCreatedAt
+    : detail?.createdAt;
+  const selectedTaskLabel = selectedCreatedAt && !Number.isNaN(Date.parse(selectedCreatedAt))
+    ? formatTaskCreatedAt(selectedCreatedAt)
+    : `任务 ${selectedId}`;
   const allVisibleChecked = visibleTasks.length > 0 && visibleTasks.every((task) => checkedIds.includes(task.id));
 
   const select = (id: string) => {
@@ -431,10 +437,11 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
       <section className="task-list-panel" aria-label="任务列表">
         {loading ? <p role="status">正在加载任务…</p> : visibleTasks.length === 0 ? <div className="dashboard-empty"><h2>暂无任务</h2><p>请到“上传”页面提交新的图片任务。</p></div> : visibleTasks.map((task) => {
           const taskLabel = formatTaskCreatedAt(task.createdAt);
+          const taskAccessibleLabel = `${taskLabel}（${task.id}）`;
           return <article className="task-row-shell" key={task.id}>
-          {api.deleteTask ? <input type="checkbox" aria-label={`选择任务 ${taskLabel}`} checked={checkedIds.includes(task.id)} onChange={() => setCheckedIds((current) => current.includes(task.id) ? current.filter((id) => id !== task.id) : [...current, task.id])} /> : null}
-          <button type="button" className="task-row" aria-current={task.id === selectedId ? "true" : undefined} onClick={() => select(task.id)} aria-label={`${taskLabel}，${statusLabel(task.status)}`}>
-            <span className={`task-dot task-${task.status}`} /><span className="task-row-copy"><b>{taskLabel}</b><small>{typeLabel(task.taskType)} · {statusLabel(task.status)} · {formatTime(task.updatedAt)}</small>{["queued", "running", "paused"].includes(task.status) ? <BridgePerformanceStatus bridge={bridge} task={task} compact /> : null}<progress max={Math.max(1, task.total)} value={task.succeeded + task.failed} aria-label={`${taskLabel}进度`} /></span><span className="task-row-numbers"><b>{task.succeeded}/{task.total}</b>{task.queuePosition ? <small>队列第 {task.queuePosition} 位</small> : <small>失败 {task.failed}</small>}</span>
+          {api.deleteTask ? <input type="checkbox" aria-label={`选择任务 ${taskAccessibleLabel}`} checked={checkedIds.includes(task.id)} onChange={() => setCheckedIds((current) => current.includes(task.id) ? current.filter((id) => id !== task.id) : [...current, task.id])} /> : null}
+          <button type="button" className="task-row" aria-current={task.id === selectedId ? "true" : undefined} onClick={() => select(task.id)} aria-label={`${taskAccessibleLabel}，${statusLabel(task.status)}`}>
+            <span className={`task-dot task-${task.status}`} /><span className="task-row-copy"><b>{taskLabel}</b><small>{typeLabel(task.taskType)} · {statusLabel(task.status)} · {formatTime(task.updatedAt)}</small>{["queued", "running", "paused"].includes(task.status) ? <BridgePerformanceStatus bridge={bridge} task={task} compact /> : null}<progress max={Math.max(1, task.total)} value={task.succeeded + task.failed} aria-label={`${taskAccessibleLabel}进度`} /></span><span className="task-row-numbers"><b>{task.succeeded}/{task.total}</b>{task.queuePosition ? <small>队列第 {task.queuePosition} 位</small> : <small>失败 {task.failed}</small>}</span>
           </button>
         </article>;})}
       </section>
