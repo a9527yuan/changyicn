@@ -11,10 +11,11 @@ const OUTPUT_LABELS = BATCH_OUTPUTS.map((output) => ({
   label: output.kind === "replace" ? "替换基础" : output.angleName,
 }));
 const SUPPORTED_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
+const INTERNAL_BATCH_NAME = "批量任务";
 
 export type WashStudioApi = {
   createBatchJob(input: CreateBatchJobInput, signal?: AbortSignal): Promise<CreatedBatchJob>;
-  saveGeneralReviewTemplate?(text: string): Promise<{ candidateCount: number; updatedAt: string }>;
+
   uploadBatchMain(jobId: string, body: Blob, signal?: AbortSignal): Promise<void>;
   uploadBatchSupport(jobId: string, referenceId: string, body: Blob, signal?: AbortSignal): Promise<void>;
   uploadBatchScene(jobId: string, sceneId: string, body: Blob, signal?: AbortSignal): Promise<void>;
@@ -33,7 +34,7 @@ function emptyDraft(): WashDraft {
   return {
     id: "active",
     schemaVersion: DRAFT_SCHEMA_VERSION,
-    displayName: `批量洗图 ${new Date().toLocaleDateString("zh-CN")}`,
+    displayName: INTERNAL_BATCH_NAME,
     customInstructions: "",
     reviewTemplateType: "general",
     submitKey: freshSubmitKey(),
@@ -426,8 +427,8 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
   const uploadAssets = [...(draft.product ? [draft.product] : []), ...draft.supports, ...selectedScenes];
   const uploadedCount = uploadAssets.filter((asset) => asset.uploadStatus === "uploaded").length;
   const remainingUploadCount = uploadAssets.length - uploadedCount;
-  const customTooLong = draft.customInstructions.length > 1200;
-  const canScan = ready && !contractLocked && !!draft.product && selectedScenes.length >= 1 && selectedScenes.length <= 100 && !customTooLong && !!draft.displayName.trim() && !!model.trim() && duplicateNames.size === 0 && hashConflicts.length === 0 && !busy;
+
+  const canScan = ready && !contractLocked && !!draft.product && selectedScenes.length >= 1 && selectedScenes.length <= 100 && !!model.trim() && duplicateNames.size === 0 && hashConflicts.length === 0 && !busy;
 
   const scan = () => {
     if (!canScan) return;
@@ -503,10 +504,10 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     scenes: current.scenes.filter((asset) => asset.selected !== false).map((asset) => ({ name: asset.name, hash: asset.hash })),
     keepReplacement: true,
     submitKey: current.submitKey,
-    displayName: current.displayName.trim(),
+    displayName: INTERNAL_BATCH_NAME,
     model: model.trim(),
     reviewTemplateType: current.reviewTemplateType ?? "general",
-    customInstructions: current.customInstructions.trim(),
+    customInstructions: "",
     supportReferences: current.supports.map((asset) => asset.name),
     conflictStrategy: "resume",
   });
@@ -607,24 +608,17 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
 
     <section className="wash-panel wash-inputs">
       <header><span>01</span><div><h2>产品与规则</h2><p>所有图片支持 PNG/JPG/JPEG/WEBP，单张不超过 25 MiB。</p></div></header>
-      <div className="wash-field-grid">
-        <label><span>任务名称</span><input value={draft.displayName} maxLength={120} disabled={contractLocked} onChange={(event) => edit((current) => ({ ...current, displayName: event.target.value }))} /></label>
-        <label><span>补充要求 <small>{draft.customInstructions.length}/1200</small></span><textarea aria-label="补充要求" value={draft.customInstructions} disabled={contractLocked} onChange={(event) => edit((current) => ({ ...current, customInstructions: event.target.value }))} /></label>
-      </div>
-      {customTooLong ? <p className="field-error">补充要求最多 1200 字</p> : null}
       <BuyerReviewTemplatePicker
         value={draft.reviewTemplateType ?? "general"}
         disabled={contractLocked}
         onChange={(reviewTemplateType) => edit((current) => ({ ...current, reviewTemplateType }))}
-        onSaveGeneralTemplate={(text) => {
-          if (!api.saveGeneralReviewTemplate) return Promise.reject(new Error("评价模板接口不可用"));
-          return api.saveGeneralReviewTemplate(text);
-        }}
       />
+      <div className="wash-input-divider" aria-hidden="true" />
+      <div className="wash-input-section-heading"><h3>准备图片</h3><p>主产品 1 · 结构参考 0–4 · 场景 1–100</p></div>
       <div className="wash-pickers">
-        <label className="wash-picker"><b>唯一主产品</b><span>选择 1 张产品原图</span><input aria-label="选择主产品图片" type="file" disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseProduct(input.files).finally(() => { input.value = ""; }); }} /></label>
-        <label className="wash-picker"><b>结构参考</b><span>可选 0–4 张</span><input aria-label="选择结构参考图" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseMany("supports", input.files).finally(() => { input.value = ""; }); }} /></label>
-        <label className="wash-picker"><b>场景图片</b><span>选择 1–100 张</span><input aria-label="选择场景图片" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseMany("scenes", input.files).finally(() => { input.value = ""; }); }} /></label>
+        <label className="wash-picker is-primary"><span className="wash-picker-kicker">必须</span><b>主产品</b><span>选择 1 张产品原图</span><strong>选择主产品</strong><input className="visually-hidden" aria-label="选择主产品图片" type="file" disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseProduct(input.files).finally(() => { input.value = ""; }); }} /></label>
+        <label className="wash-picker"><span className="wash-picker-kicker">可选 · 0–4 张</span><b>结构参考</b><span>补充结构和角度参考</span><strong>添加参考图</strong><input className="visually-hidden" aria-label="选择结构参考图" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseMany("supports", input.files).finally(() => { input.value = ""; }); }} /></label>
+        <label className="wash-picker is-primary"><span className="wash-picker-kicker">1–100 张</span><b>场景图片</b><span>选择需要批量处理的场景</span><strong>选择场景图片</strong><input className="visually-hidden" aria-label="选择场景图片" type="file" multiple disabled={contractLocked} accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => { const input = event.currentTarget; void chooseMany("scenes", input.files).finally(() => { input.value = ""; }); }} /></label>
       </div>
       {draft.product || draft.supports.length || draft.scenes.length ? <div className="wash-picker-tools"><span>删除只会移出网页清单，不会删除电脑原文件。</span><button type="button" aria-label="清空全部已选图片" disabled={contractLocked} onClick={clearSelectedImages}>清空全部图片</button></div> : null}
       {draft.product ? <AssetCard asset={draft.product} label="主产品" disabled={contractLocked} onRemove={removeProduct} /> : null}

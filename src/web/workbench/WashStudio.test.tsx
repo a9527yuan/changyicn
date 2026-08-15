@@ -78,6 +78,19 @@ describe("upload worker settlement", () => {
 });
 
 describe("WashStudio", () => {
+  it("presents the image-first batch workspace without public task metadata inputs", () => {
+    render(<WashStudio api={apiMock()} draftStore={memoryStore()} inspectImage={inspectImage} />);
+
+    expect(screen.queryByLabelText("任务名称")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("补充要求")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("上传通用评价 TXT")).not.toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "买家秀评价模板" })).toBeInTheDocument();
+    for (const label of ["选择主产品图片", "选择结构参考图", "选择场景图片"]) {
+      expect(screen.getByLabelText(label)).toHaveAttribute("type", "file");
+    }
+    for (const text of ["主产品", "结构参考", "场景图片"]) expect(screen.getByText(text)).toBeInTheDocument();
+  });
+
   it("scans locally without API calls, sorts scenes naturally, and previews replacement, front, side, and wide outputs", async () => {
     const api = apiMock();
     render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} />);
@@ -163,7 +176,7 @@ describe("WashStudio", () => {
     expect(screen.getAllByTestId("scene-name").map((node) => node.textContent)).toEqual(["1.jpg", "2.jpg"]);
   });
 
-  it("rejects damaged files, SHA-256 duplicates, a product repeated as a scene, and excessive custom instructions", async () => {
+  it("rejects damaged files, SHA-256 duplicates, and a product repeated as a scene", async () => {
     const api = apiMock();
     render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} />);
 
@@ -177,9 +190,7 @@ describe("WashStudio", () => {
     expect(screen.getByText(/图片文件已损坏或无法解码/)).toBeInTheDocument();
     expect(screen.getAllByTestId("scene-name").map((node) => node.textContent)).toEqual(["2.jpg"]);
 
-    fireEvent.change(screen.getByLabelText("补充要求"), { target: { value: "x".repeat(1201) } });
-    expect(screen.getByText("补充要求最多 1200 字")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "扫描并预览" })).toBeDisabled();
+
     expect(api.createBatchJob).not.toHaveBeenCalled();
   });
 
@@ -213,8 +224,8 @@ describe("WashStudio", () => {
     await choose("选择主产品图片", [file("sofa.png", "product")]);
     await choose("选择结构参考图", [file("a.png"), file("b.png"), file("c.png"), file("d.png")]);
     await choose("选择场景图片", [file("4.jpg"), file("2.jpg"), file("1.jpg"), file("3.jpg")]);
-    fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: " 客厅批次 " } });
-    fireEvent.change(screen.getByLabelText("补充要求"), { target: { value: " 保持木扶手 " } });
+
+
     fireEvent.click(screen.getByRole("radio", { name: "布艺" }));
     fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
     expect(api.createBatchJob).not.toHaveBeenCalled();
@@ -241,10 +252,10 @@ describe("WashStudio", () => {
       scenes: ["1.jpg", "2.jpg", "3.jpg", "4.jpg"].map((name) => ({ name, hash: expect.stringMatching(/^[0-9a-f]{64}$/) })),
       keepReplacement: true,
       submitKey: expect.stringMatching(/^wash-/),
-      displayName: "客厅批次",
+      displayName: "批量任务",
       model: "gpt-image-2",
       reviewTemplateType: "fabric",
-      customInstructions: "保持木扶手",
+      customInstructions: "",
       supportReferences: ["a.png", "b.png", "c.png", "d.png"],
       conflictStrategy: "resume",
     }, expect.any(AbortSignal));
@@ -468,14 +479,14 @@ describe("WashStudio", () => {
     await choose("选择主产品图片", [file("sofa.png", "product")]);
     await choose("选择结构参考图", [file("support.png", "support")]);
     await choose("选择场景图片", [file("1.jpg", "scene")]);
-    fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "锁定批次" } });
-    fireEvent.change(screen.getByLabelText("补充要求"), { target: { value: "保持扶手" } });
+
+
     fireEvent.click(screen.getByRole("button", { name: "扫描并预览" }));
     fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
 
     expect(await screen.findByText(/任务已创建，继续上传缺失文件；如需修改请清空本批新建任务/)).toBeInTheDocument();
-    expect(screen.getByLabelText("任务名称")).toBeDisabled();
-    expect(screen.getByLabelText("补充要求")).toBeDisabled();
+
+
     expect(screen.getByLabelText("选择主产品图片")).toBeDisabled();
     expect(screen.getByLabelText("选择结构参考图")).toBeDisabled();
     expect(screen.getByLabelText("选择场景图片")).toBeDisabled();
@@ -486,18 +497,18 @@ describe("WashStudio", () => {
     expect(screen.getByRole("button", { name: "上移 1.jpg" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "下移 1.jpg" })).toBeDisabled();
 
-    fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "不应生效" } });
-    fireEvent.change(screen.getByLabelText("补充要求"), { target: { value: "不应生效" } });
+
+
     fireEvent.click(screen.getByRole("button", { name: "删除 1.jpg" }));
     fireEvent.change(screen.getByLabelText("选择主产品图片"), { target: { files: [file("other.png", "other")] } });
-    expect(screen.getByLabelText("任务名称")).toHaveValue("锁定批次");
-    expect(screen.getByLabelText("补充要求")).toHaveValue("保持扶手");
+
+
     expect(screen.getByTestId("scene-name")).toHaveTextContent("1.jpg");
 
     fireEvent.click(screen.getByRole("button", { name: "继续上传缺失文件" }));
     await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledWith("job-locked", expect.any(AbortSignal)));
     expect(api.createBatchJob).toHaveBeenCalledTimes(1);
-    expect(api.createBatchJob.mock.calls[0][0]).toMatchObject({ displayName: "锁定批次", customInstructions: "保持扶手", productHash: expect.stringMatching(/^[0-9a-f]{64}$/), scenes: [{ name: "1.jpg", hash: expect.stringMatching(/^[0-9a-f]{64}$/) }], supportReferences: ["support.png"] });
+    expect(api.createBatchJob.mock.calls[0][0]).toMatchObject({ displayName: "批量任务", customInstructions: "", productHash: expect.stringMatching(/^[0-9a-f]{64}$/), scenes: [{ name: "1.jpg", hash: expect.stringMatching(/^[0-9a-f]{64}$/) }], supportReferences: ["support.png"] });
     expect(api.uploadBatchMain).toHaveBeenCalledTimes(2);
     expect(api.uploadBatchMain.mock.calls.every(([jobId]) => jobId === "job-locked")).toBe(true);
     expect(api.uploadBatchSupport).toHaveBeenCalledTimes(1);
