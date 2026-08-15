@@ -3246,7 +3246,7 @@ button:disabled {
   text-align: center;
 }
 
-.wash-picker:not(.is-primary) > strong {
+.wash-inputs .wash-picker:not(.is-primary) > strong {
   border: 1px solid #cbd9d1;
   color: var(--workbench-green);
   background: #edf3ef;

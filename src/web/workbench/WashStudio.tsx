@@ -504,10 +504,10 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     scenes: current.scenes.filter((asset) => asset.selected !== false).map((asset) => ({ name: asset.name, hash: asset.hash })),
     keepReplacement: true,
     submitKey: current.submitKey,
-    displayName: INTERNAL_BATCH_NAME,
+    displayName: current.jobId ? current.displayName : INTERNAL_BATCH_NAME,
     model: model.trim(),
     reviewTemplateType: current.reviewTemplateType ?? "general",
-    customInstructions: "",
+    customInstructions: current.jobId ? current.customInstructions : "",
     supportReferences: current.supports.map((asset) => asset.name),
     conflictStrategy: "resume",
   });

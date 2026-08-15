@@ -90,7 +90,7 @@ describe("WashStudio", () => {
     expect(productCard).toHaveClass("is-primary");
     expect(structureCard).not.toHaveClass("is-primary");
     expect(sceneCard).toHaveClass("is-primary");
-    expect(workbenchCss).toContain(".wash-picker:not(.is-primary) > strong");
+    expect(workbenchCss).toMatch(/\.wash-inputs \.wash-picker:not\(\.is-primary\) > strong\s*\{\s*border: 1px solid #cbd9d1;\s*color: var\(--workbench-green\);\s*background: #edf3ef;\s*\}/);
   });
   it("presents the image-first batch workspace without public task metadata inputs", () => {
     render(<WashStudio api={apiMock()} draftStore={memoryStore()} inspectImage={inspectImage} />);
@@ -686,7 +686,7 @@ describe("WashStudio", () => {
       width: 800, height: 800, hash: name, selected: true, uploadStatus: "pending" as const, remoteId,
     });
     const restored: WashDraft = {
-      id: "active", displayName: "恢复契约", customInstructions: "", submitKey: "wash-recover", jobId: "job-existing", confirmed: false, updatedAt: Date.now(),
+      id: "active", displayName: "旧任务名", customInstructions: "旧补充要求", submitKey: "wash-recover", jobId: "job-existing", confirmed: false, updatedAt: Date.now(),
       product: asset("sofa.png", "main"), supports: [asset("support.png")], scenes: [asset("1.jpg")],
     };
     const api = apiMock();
@@ -700,11 +700,34 @@ describe("WashStudio", () => {
     fireEvent.click(await screen.findByRole("button", { name: "继续上传缺失文件" }));
     await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledTimes(1));
 
-    expect(api.createBatchJob).toHaveBeenCalledWith(expect.objectContaining({ submitKey: "wash-recover" }), expect.any(AbortSignal));
+    expect(api.createBatchJob).toHaveBeenCalledWith(expect.objectContaining({ submitKey: "wash-recover", displayName: "旧任务名", customInstructions: "旧补充要求" }), expect.any(AbortSignal));
     expect(api.uploadBatchSupport).toHaveBeenCalledWith("job-existing", "support-recovered", expect.any(Blob), expect.any(AbortSignal));
     expect(api.uploadBatchScene).toHaveBeenCalledWith("job-existing", "scene-recovered", expect.any(Blob), expect.any(AbortSignal));
   });
 
+  it("normalizes stale metadata when an unlocked legacy draft creates a new job", async () => {
+    const asset = (name: string, hash: string) => ({
+      localId: name, blob: file(name), name, type: file(name).type, size: file(name).size,
+      width: 800, height: 800, hash, selected: true, uploadStatus: "pending" as const,
+    });
+    const restored: WashDraft = {
+      id: "active", displayName: "旧任务名", customInstructions: "旧补充要求", submitKey: "wash-new-legacy", confirmed: false, updatedAt: Date.now(),
+      product: asset("sofa.png", "product-hash"), supports: [], scenes: [asset("1.jpg", "scene-hash")],
+    };
+    const api = apiMock();
+    api.createBatchJob.mockResolvedValue({
+      id: "job-new-legacy", status: "draft", sceneCount: 1,
+      scenes: [{ id: "scene-new", position: 0, sourceName: "1.jpg" }], references: [],
+    });
+    render(<WashStudio api={api} draftStore={memoryStore(restored)} inspectImage={inspectImage} />);
+    fireEvent.click(await screen.findByRole("button", { name: "扫描并预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认执行" }));
+
+    await waitFor(() => expect(api.confirmBatchJob).toHaveBeenCalledWith("job-new-legacy", expect.any(AbortSignal)));
+    expect(api.createBatchJob).toHaveBeenCalledWith(expect.objectContaining({
+      submitKey: "wash-new-legacy", displayName: "批量任务", customInstructions: "",
+    }), expect.any(AbortSignal));
+  });
   it("ignores a slow stale product selection after a newer product finishes", async () => {
     const oldInspection = deferred<{ width: number; height: number }>();
     const inspect = vi.fn((input: File) => input.name === "old.png" ? oldInspection.promise : Promise.resolve({ width: 800, height: 800 }));
