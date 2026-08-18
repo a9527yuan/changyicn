@@ -57,7 +57,7 @@ function filterKeyOffset(event: KeyboardEvent<HTMLSelectElement>): number | null
 }
 
 const RESULT_KEY_OFFSETS = { ArrowLeft: -1, ArrowRight: 1 } as const;
-const RESULT_WHEEL_DELAY_MS = 300;
+const RESULT_WHEEL_DELAY_MS = 650;
 function shouldIgnoreResultShortcut(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const interactive = target.closest('button,input,textarea,select,a,[contenteditable],[role="button"]');

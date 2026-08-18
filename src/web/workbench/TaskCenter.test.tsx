@@ -279,9 +279,10 @@ describe("TaskCenter", () => {
     const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
     fireEvent.wheel(strip, { deltaX: -120 });
     expect(await screen.findByRole("img", { name: "result-144.png" })).toBeInTheDocument();
+    now.mockReturnValue(1_649);
     fireEvent.wheel(strip, { deltaX: -120 });
     expect(screen.getByRole("img", { name: "result-144.png" })).toBeInTheDocument();
-    now.mockReturnValue(1_300);
+    now.mockReturnValue(1_650);
     fireEvent.wheel(strip, { deltaX: -120 });
     expect(await screen.findByRole("img", { name: "result-143.png" })).toBeInTheDocument();
     fireEvent.click(within(strip).getByRole("button", { name: "result-99.png" }));
