@@ -185,5 +185,47 @@ class AdaptiveRuntimeMigrationTests(unittest.TestCase):
         self.assertIn("idx_steps_retry_eligibility", indexes)
 
 
+
+class WatermarkRemovalMigrationTests(unittest.TestCase):
+    def test_accepts_watermark_jobs_and_preserves_legacy_rows(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("PRAGMA foreign_keys=ON")
+        migrations = Path(__file__).parents[2] / "migrations"
+        for migration in sorted(migrations.glob("*.sql")):
+            db.executescript(migration.read_text(encoding="utf-8"))
+
+        db.execute(
+            "INSERT INTO principals(id,kind,display_name,created_at,updated_at) "
+            "VALUES('owner','customer','Owner','now','now')"
+        )
+        for index, task_type in enumerate((
+            "sofa_pipeline", "image_generation", "image_reference_edit"
+        )):
+            db.execute(
+                "INSERT INTO jobs(id,status,owner_id,task_type,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                (f"job-{index}", "draft", "owner", task_type, "now", "now"),
+            )
+        db.execute(
+            "INSERT INTO jobs(id,status,owner_id,task_type,workflow_type,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+            ("job-3", "draft", "owner", "image_reference_edit", "watermark_removal", "now", "now"),
+        )
+
+        self.assertEqual(
+            [row[0] for row in db.execute("SELECT task_type FROM jobs ORDER BY id")],
+            ["sofa_pipeline", "image_generation", "image_reference_edit", "image_reference_edit"],
+        )
+        job_columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        self.assertIn("workflow_type", job_columns)
+        self.assertEqual(
+            "watermark_removal",
+            db.execute("SELECT workflow_type FROM jobs WHERE id='job-3'").fetchone()[0],
+        )
+        scene_columns = {row[1] for row in db.execute("PRAGMA table_info(scenes)")}
+        self.assertTrue({"source_type", "source_width", "source_height"} <= scene_columns)
+        self.assertEqual([], db.execute("PRAGMA foreign_key_check").fetchall())
 if __name__ == "__main__":
     unittest.main()
+
+
+
+

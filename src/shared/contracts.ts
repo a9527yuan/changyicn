@@ -33,7 +33,7 @@ export interface ImageJobOutput {
   status: StepStatus;
 }
 
-export type TaskKind = "sofa_pipeline" | "image_generation" | "image_reference_edit";
+export type TaskKind = "sofa_pipeline" | "image_generation" | "image_reference_edit" | "watermark_removal";
 
 export interface PlannedStep {
   kind: NewStepKind;
@@ -67,10 +67,24 @@ export interface ImageJobReference {
   position: number;
 }
 
+export type WatermarkRemovalClaim = {
+  id: string;
+  jobId: string;
+  claimToken: string;
+  leaseUntil: string;
+  taskType: "watermark_removal";
+  sourceAssetKey: string;
+  sourceName: string;
+  sourceType: "image/jpeg" | "image/png" | "image/webp";
+  sourceWidth: number;
+  sourceHeight: number;
+  outputName: string;
+};
 export type BridgeClaim =
   | ({ taskType: "sofa_pipeline" } & Record<string, unknown>)
   | { id: string; jobId: string; taskType: "image_generation"; prompt: string; model: string; ratio: ImageRatio; outputPosition: number; outputName: string }
-  | { id: string; jobId: string; taskType: "image_reference_edit"; prompt: string; model: string; ratio: ImageRatio; outputPosition: number; outputName: string; referenceAssetKeys: string[] };
+  | { id: string; jobId: string; taskType: "image_reference_edit"; prompt: string; model: string; ratio: ImageRatio; outputPosition: number; outputName: string; referenceAssetKeys: string[] }
+  | WatermarkRemovalClaim;
 
 
 
@@ -86,3 +100,5 @@ export interface CreateBatchJobInput {
   supportReferences: string[];
   conflictStrategy: "resume";
 }
+
+
