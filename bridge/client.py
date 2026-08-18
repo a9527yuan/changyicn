@@ -254,8 +254,9 @@ class BridgeClient:
             if status==200:return
             if status not in (408,429,500,502,503,504):break
         raise RuntimeError(f'terminal report failed: HTTP {last}')
-    def complete(self,step_id,image,claim_token=None,attempts=3):
-        headers={'X-Bridge-Key':self.bridge_key,'Content-Type':'image/png'}
+    def complete(self,step_id,image,claim_token=None,attempts=3,content_type='image/png'):
+        if content_type not in ('image/jpeg','image/png','image/webp'):raise ValueError('invalid result content type')
+        headers={'X-Bridge-Key':self.bridge_key,'Content-Type':content_type}
         if claim_token:headers['X-Claim-Token']=claim_token
         self._report('PUT',f"{self.worker_url.rstrip('/')}/api/bridge/steps/{step_id}/result",headers,image,attempts)
     def fail(self,step_id,error,claim_token=None,attempts=3,status=None,error_kind=None):

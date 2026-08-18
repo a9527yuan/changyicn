@@ -1,9 +1,10 @@
 from __future__ import annotations
 import json,os,re,threading,time
 from .client import BridgeClient,ImageResultError,MAX_REFERENCE_BYTES
-from .prompts import ANGLE_PROMPTS,REPLACE_PROMPT,build_sofa_prompt
+from .prompts import ANGLE_PROMPTS,REPLACE_PROMPT,WATERMARK_REMOVAL_PROMPT,build_sofa_prompt
 from .concurrency import AdaptiveConcurrencyController,failure_details
 from .image_routing import render_image
+from .image_preprocessing import restore_image_output
 from .proxy_route import ImageRouteFailover,MihomoController
 from .scheduler import BridgeScheduler
 from .throughput import ThroughputTracker
@@ -40,6 +41,13 @@ def validate_step(step):
         if task=='image_reference_edit':
             refs=step.get('referenceAssetKeys')
             if not isinstance(refs,list) or not 1<=len(refs)<=10 or any(not isinstance(x,str) or not x for x in refs):raise ValueError('referenceAssetKeys must contain 1 to 10 strings')
+    elif task=='watermark_removal':
+        _nonempty(step,'sourceAssetKey'); source_type=_nonempty(step,'sourceType')
+        if source_type not in ('jpg','png','webp'):raise ValueError('invalid sourceType')
+        for key in ('sourceWidth','sourceHeight'):
+            value=step.get(key)
+            if not isinstance(value,int) or isinstance(value,bool) or value<=0:raise ValueError(f'invalid {key}')
+        _nonempty(step,'outputName')
     elif task=='sofa_pipeline':
         _nonempty(step,'main_asset_key'); kind=_nonempty(step,'kind')
         if kind=='replace':_nonempty(step,'source_asset_key')
@@ -76,6 +84,10 @@ def process_step(client,step,sofa_model):
     task=step['taskType']; processing_error=None; result=None
     try:
         if task=='image_generation':result=render_image(client,[],context_prompt(step.get('messages'),step['prompt']),step['ratio'],sofa_model)
+        elif task=='watermark_removal':
+            source=client.download_asset(step['sourceAssetKey'])
+            edited=render_image(client,[source],WATERMARK_REMOVAL_PROMPT,'source',sofa_model)
+            result=restore_image_output(edited,step['sourceType'],step['sourceWidth'],step['sourceHeight'])
         elif task=='image_reference_edit':
             references=[]; remaining=MAX_REFERENCE_BYTES
             for key in step['referenceAssetKeys']:
@@ -98,7 +110,11 @@ def process_step(client,step,sofa_model):
         if isinstance(client,BridgeClient):client.fail(step_id,str(processing_error),step.get('claimToken'),status=status,error_kind=error_kind)
         else:client.fail(step_id,str(processing_error),step.get('claimToken')) if step.get('claimToken') else client.fail(step_id,str(processing_error))
         raise processing_error
-    client.complete(step_id,result,step.get('claimToken')) if step.get('claimToken') else client.complete(step_id,result)
+    if task=='watermark_removal':
+        content_type={'jpg':'image/jpeg','png':'image/png','webp':'image/webp'}[step['sourceType']]
+        client.complete(step_id,result,step.get('claimToken'),content_type=content_type) if step.get('claimToken') else client.complete(step_id,result,content_type=content_type)
+    else:
+        client.complete(step_id,result,step.get('claimToken')) if step.get('claimToken') else client.complete(step_id,result)
     return True
 def _process_with_heartbeat(client,step,model,process):
     if not hasattr(client,'renew') or not step.get('claimToken'):

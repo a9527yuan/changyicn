@@ -41,7 +41,7 @@ describe("WorkbenchApp legacy links in the two-page workflow", () => {
 
     expect(await screen.findByRole("heading", { name: "线上批次" })).toBeInTheDocument();
     expect(window.location.hash).toBe("#/results/job-1");
-    expect(screen.getByRole("button", { name: "结果" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("button", { name: "任务结果" })).toHaveAttribute("aria-current", "page");
   });
 
   it("selects a previous task and keeps its canonical Results hash", async () => {
@@ -66,7 +66,7 @@ describe("WorkbenchApp legacy links in the two-page workflow", () => {
     window.history.replaceState({}, "", "/#/tasks/%E0%A4%A");
     render(<WorkbenchApp />);
 
-    expect(await screen.findByRole("heading", { name: "结果" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "任务结果" })).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "选择一个任务" })).toBeInTheDocument();
     expect(window.location.hash).toBe("#/results");
   });

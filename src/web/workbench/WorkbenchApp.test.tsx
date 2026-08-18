@@ -36,10 +36,10 @@ describe("WorkbenchApp two-page shell", () => {
     render(<WorkbenchApp />);
 
     const nav = await screen.findByRole("navigation", { name: "主导航" });
-    expect(within(nav).getByRole("button", { name: "上传" })).toHaveAttribute("aria-current", "page");
-    expect(within(nav).getByRole("button", { name: "结果" })).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: "批量替换" })).toHaveAttribute("aria-current", "page");
+    expect(within(nav).getByRole("button", { name: "任务结果" })).toBeInTheDocument();
     expect(within(nav).getByRole("button", { name: "无限画布" })).toBeInTheDocument();
-    expect(within(nav).getAllByRole("button")).toHaveLength(3);
+    expect(within(nav).getAllByRole("button")).toHaveLength(4);
     for (const removed of ["首页", "生成", "任务中心", "结果库", "设置", "继续上传下一批"]) {
       expect(screen.queryByText(removed)).not.toBeInTheDocument();
     }
@@ -51,9 +51,9 @@ describe("WorkbenchApp two-page shell", () => {
     render(<WorkbenchApp />);
     const nav = await screen.findByRole("navigation", { name: "主导航" });
 
-    fireEvent.click(within(nav).getByRole("button", { name: "结果" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "任务结果" }));
 
-    expect(within(nav).getByRole("button", { name: "结果" })).toHaveAttribute("aria-current", "page");
+    expect(within(nav).getByRole("button", { name: "任务结果" })).toHaveAttribute("aria-current", "page");
     expect(await screen.findByText("暂无任务")).toBeInTheDocument();
     expect(window.location.hash).toBe("#/results");
   });
@@ -95,7 +95,7 @@ describe("WorkbenchApp two-page shell", () => {
         expect(document.querySelector(".primary-nav")).toBeInTheDocument();
       });
       const nav = document.querySelector(".primary-nav") as HTMLElement;
-      expect(within(nav).getAllByRole("button")).toHaveLength(2);
+      expect(within(nav).getAllByRole("button")).toHaveLength(3);
       expect(document.querySelector(".infinite-canvas-host")).not.toBeInTheDocument();
       expect(document.querySelector("iframe")).not.toBeInTheDocument();
       await waitFor(() => {
@@ -110,7 +110,7 @@ describe("WorkbenchApp two-page shell", () => {
     render(<WorkbenchApp />);
 
     const nav = await screen.findByRole("navigation", { name: "主导航" });
-    expect(within(nav).getByRole("button", { name: "结果" })).toHaveAttribute("aria-current", "page");
+    expect(within(nav).getByRole("button", { name: "任务结果" })).toHaveAttribute("aria-current", "page");
     expect(await screen.findByText("暂无任务")).toBeInTheDocument();
   });
 

@@ -66,5 +66,5 @@ export function DashboardPage({ api, now, onCreate, onOpenTask }: {
   </div>;
 }
 
-export const typeLabel = (type: TaskSummary["taskType"]) => type === "sofa_pipeline" ? "批量洗图" : type === "image_reference_edit" ? "参考图编辑" : "提示词生图";
+export const typeLabel = (type: TaskSummary["taskType"]) => type === "sofa_pipeline" ? "批量洗图" : type === "watermark_removal" ? "自动去水印" : type === "image_reference_edit" ? "参考图编辑" : "提示词生图";
 export const statusLabel = (status: TaskSummary["status"]) => ({ draft: "待提交", queued: "排队中", running: "运行中", paused: "已暂停", stopped: "已停止", completed: "已完成", failed: "失败" })[status];

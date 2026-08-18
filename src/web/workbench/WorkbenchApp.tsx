@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from "./AuthProvider";
 import { InfiniteCanvasPage } from "./InfiniteCanvasPage";
 import { TaskCenter } from "./TaskCenter";
 import { UploadWorkspace } from "./UploadWorkspace";
+import { WatermarkRemovalPage } from "./WatermarkRemovalPage";
 import type { NavPage } from "./types";
 
 export type WorkbenchRoute = {
@@ -28,6 +29,7 @@ export function routeFromHash(hash = window.location.hash): WorkbenchRoute {
     return { page: "results", ...(decoded(rawValue) ? { taskId: decoded(rawValue) } : {}) };
   }
   if (section === "upload") return { page: "upload" };
+  if (section === "watermark") return { page: "watermark" };
   if (section === "infinite-canvas") return { page: "infinite-canvas" };
   if (section === "create") return { page: "upload" };
   return { page: "upload" };
@@ -38,6 +40,7 @@ function routeHash(route: WorkbenchRoute): string {
     return route.taskId ? `#/results/${encodeURIComponent(route.taskId)}` : "#/results";
   }
   if (route.page === "infinite-canvas") return "#/infinite-canvas";
+  if (route.page === "watermark") return "#/watermark";
   return "#/upload";
 }
 
@@ -84,8 +87,9 @@ function WorkbenchShell({ api }: { api: WorkbenchApi }) {
   return <div className={`workbench-shell two-page-shell${route.page === "infinite-canvas" ? " canvas-route" : ""}`}>
     <header className="v2-appbar compact-appbar">
       <nav className="primary-nav two-tab-nav" aria-label="主导航">
-        <button type="button" aria-current={route.page === "upload" ? "page" : undefined} onClick={() => commitRoute({ page: "upload" })}>上传</button>
-        <button type="button" aria-current={route.page === "results" ? "page" : undefined} onClick={() => commitRoute({ page: "results" })}>结果</button>
+        <button type="button" aria-current={route.page === "upload" ? "page" : undefined} onClick={() => commitRoute({ page: "upload" })}>批量替换</button>
+        <button type="button" aria-current={route.page === "watermark" ? "page" : undefined} onClick={() => commitRoute({ page: "watermark" })}>自动去水印</button>
+        <button type="button" aria-current={route.page === "results" ? "page" : undefined} onClick={() => commitRoute({ page: "results" })}>任务结果</button>
         {canOpenCanvas && <button type="button" aria-current={route.page === "infinite-canvas" ? "page" : undefined} onClick={() => commitRoute({ page: "infinite-canvas" })}>无限画布</button>}
       </nav>
       <button className="quiet-action" type="button" onClick={() => void logout()}>退出登录</button>
@@ -94,9 +98,11 @@ function WorkbenchShell({ api }: { api: WorkbenchApi }) {
       <main className="workbench-main" tabIndex={-1}>
         {route.page === "upload"
           ? <UploadWorkspace api={api} onOpenTask={openTask} />
-          : route.page === "results"
-            ? <TaskCenter api={api} initialTaskId={route.taskId} onSelectTask={openTask} onViewResults={openTask} />
-            : <InfiniteCanvasPage src={canvasUrl} api={api} />}
+          : route.page === "watermark"
+            ? <WatermarkRemovalPage api={api} onOpenTask={openTask} />
+            : route.page === "results"
+              ? <TaskCenter api={api} initialTaskId={route.taskId} onSelectTask={openTask} onViewResults={openTask} />
+              : <InfiniteCanvasPage src={canvasUrl} api={api} />}
       </main>
     </section>
   </div>;

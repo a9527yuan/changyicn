@@ -86,7 +86,7 @@ export class WorkbenchApi {
     return {
       id: String(job.id),
       displayName: String(displayName ?? job.id),
-      taskType: job.task_type as TaskType,
+      taskType: (job.workflow_type ?? job.task_type) as TaskType,
       status: job.status as TaskDetail["status"],
       steps: rawSteps.map((step) => {
         const expiresAt = step.result_expires_at == null ? null : String(step.result_expires_at);
@@ -205,7 +205,7 @@ export class WorkbenchApi {
     return {
       id: String(body.job.id),
       status: body.job.status as ImageJobStatus["status"],
-      taskType: body.job.task_type as ImageJobStatus["taskType"],
+      taskType: (body.job.workflow_type ?? body.job.task_type) as ImageJobStatus["taskType"],
       outputs: (body.outputs ?? []).map((output) => ({
         id: String(output.id),
         position: Number(output.position),
@@ -321,4 +321,3 @@ export class WorkbenchApi {
     );
   }
 }
-

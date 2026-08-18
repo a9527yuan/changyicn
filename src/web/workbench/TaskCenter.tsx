@@ -19,7 +19,7 @@ type TaskCenterApi = {
 type InFlight = { key: string; controller: AbortController; promise: Promise<void> };
 type InFlightRef = { current: InFlight | null };
 type ControllerRef = { current: AbortController | null };
-const TASK_TYPE_FILTERS = ["all", "sofa_pipeline", "image_generation", "image_reference_edit"] as const;
+const TASK_TYPE_FILTERS = ["all", "sofa_pipeline", "image_generation", "image_reference_edit", "watermark_removal"] as const;
 const TASK_STATUS_FILTERS = ["all", "queued", "running", "paused", "completed", "failed", "stopped"] as const;
 function steppedFilter<T extends string>(values: readonly T[], current: T, offset: number): T {
   const index = Math.max(0, values.indexOf(current));
@@ -344,9 +344,9 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
   };
 
   return <div className="page-stack task-center">
-    <header className="page-heading results-heading"><p className="eyebrow">RESULTS</p><h1>结果</h1><p>历史任务、实时进度和已完成图片集中在这里。</p></header>
+    <header className="page-heading results-heading"><p className="eyebrow">RESULTS</p><h1>任务结果</h1><p>历史任务、实时进度和已完成图片集中在这里。</p></header>
     <section className="task-filters" aria-label="任务筛选">
-      <div className="task-filter-stepper"><button type="button" aria-label="上一个任务类型" disabled={type === TASK_TYPE_FILTERS[0]} onClick={() => stepType(-1)}>‹</button><label>任务类型<select aria-label="任务类型" value={type} onChange={(event) => setType(event.target.value as TaskType | "all")} onWheel={(event) => handleFilterWheel(event, stepType)} onKeyDown={(event) => handleFilterKey(event, stepType)}><option value="all">全部类型</option><option value="sofa_pipeline">批量洗图</option><option value="image_generation">提示词生图</option><option value="image_reference_edit">参考图编辑</option></select></label><button type="button" aria-label="下一个任务类型" disabled={type === TASK_TYPE_FILTERS.at(-1)} onClick={() => stepType(1)}>›</button></div>
+      <div className="task-filter-stepper"><button type="button" aria-label="上一个任务类型" disabled={type === TASK_TYPE_FILTERS[0]} onClick={() => stepType(-1)}>‹</button><label>任务类型<select aria-label="任务类型" value={type} onChange={(event) => setType(event.target.value as TaskType | "all")} onWheel={(event) => handleFilterWheel(event, stepType)} onKeyDown={(event) => handleFilterKey(event, stepType)}><option value="all">全部类型</option><option value="sofa_pipeline">批量洗图</option><option value="image_generation">提示词生图</option><option value="image_reference_edit">参考图编辑</option><option value="watermark_removal">自动去水印</option></select></label><button type="button" aria-label="下一个任务类型" disabled={type === TASK_TYPE_FILTERS.at(-1)} onClick={() => stepType(1)}>›</button></div>
       <div className="task-filter-stepper"><button type="button" aria-label="上一个任务状态" disabled={status === TASK_STATUS_FILTERS[0]} onClick={() => stepStatus(-1)}>‹</button><label>任务状态<select aria-label="任务状态" value={status} onChange={(event) => setStatus(event.target.value as TaskSummary["status"] | "all")} onWheel={(event) => handleFilterWheel(event, stepStatus)} onKeyDown={(event) => handleFilterKey(event, stepStatus)}><option value="all">全部状态</option><option value="queued">排队中</option><option value="running">运行中</option><option value="paused">已暂停</option><option value="completed">已完成</option><option value="failed">失败</option><option value="stopped">已停止</option></select></label><button type="button" aria-label="下一个任务状态" disabled={status === TASK_STATUS_FILTERS.at(-1)} onClick={() => stepStatus(1)}>›</button></div>
       <label className="task-search">搜索任务<input aria-label="搜索任务" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="名称或任务 ID" /></label>
       <button type="button" className="quiet-action" onClick={() => void loadTasks(true)}>刷新</button>
