@@ -402,13 +402,13 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
           {selectedSummary ? <BridgePerformanceStatus bridge={bridge} task={selectedSummary} /> : null}
           {selectedSummary ? <dl className="detail-stats"><div><dt>总计</dt><dd>{selectedSummary.total}</dd></div><div><dt>成功</dt><dd>{selectedSummary.succeeded}</dd></div><div><dt>失败</dt><dd>{selectedSummary.failed}</dd></div><div><dt>处理中</dt><dd>{selectedSummary.pending + selectedSummary.claimed}</dd></div></dl> : null}
           {actionError?.jobId === detail.id ? <p className="task-action-error" role="status" aria-live="polite">{actionError.message}</p> : null}
-          <section className="result-view-filters" aria-label="画面筛选"><label>画面类型<select aria-label="画面类型" value={resultKind} onChange={(event) => setResultKind(event.target.value as ResultKindFilter)}><option value="all">全部画面</option><option value="replace">基础图</option><option value="front">正面</option><option value="side">侧面</option><option value="close">近景</option><option value="wide">远景</option></select></label><label>结果状态<select aria-label="结果状态" value={resultStatus} onChange={(event) => setResultStatus(event.target.value as ResultStatusFilter)}><option value="all">全部状态</option><option value="succeeded">成功</option><option value="failed">失败</option></select></label>{selectedReview && api.updateSceneReview && api.regenerateSceneReview ? <button type="button" aria-expanded={reviewOpen} onClick={() => setReviewOpen((current) => !current)}>评价 TXT</button> : null}</section>
+          <section className="result-view-filters" aria-label="画面筛选"><label>画面类型<select aria-label="画面类型" value={resultKind} onChange={(event) => setResultKind(event.target.value as ResultKindFilter)}><option value="all">全部画面</option><option value="replace">基础图</option><option value="front">正面</option><option value="side">侧面</option><option value="close">近景</option><option value="wide">远景</option></select></label><label>结果状态<select aria-label="结果状态" value={resultStatus} onChange={(event) => setResultStatus(event.target.value as ResultStatusFilter)}><option value="all">全部状态</option><option value="succeeded">成功</option><option value="failed">失败</option></select></label>{selectedReview && api.updateSceneReview && api.regenerateSceneReview ? <button type="button" aria-expanded={reviewOpen} onClick={() => setReviewOpen((current) => !current)}>买家秀文案</button> : null}</section>
           <div className="task-live-layout">
             <div className={`task-result-pane${reviewOpen && selectedReview ? " has-review" : ""}`}>
               {api.fetchResult ? <TaskResultGallery api={api as TaskCenterApi & { fetchResult(jobId: string, stepId: string, signal?: AbortSignal): Promise<Blob> }} jobId={detail.id} taskName={selectedSummary?.displayName ?? detail.displayName} steps={visibleSteps} downloadSteps={detail.steps} sceneReviews={detail.sceneReviews} selectedResultId={selectedResultId} onSelectResult={setSelectedResultId} onNavigateResult={navigateResult} emptyMessage="筛选结果中没有可预览图片" /> : <section className="task-result-gallery"><div className="task-result-stage"><div className="task-gallery-state"><b>成功结果会在这里自动出现</b><span>当前任务仍在排队或生成中。</span></div></div></section>}
               {reviewOpen && selectedReview && api.updateSceneReview && api.regenerateSceneReview ? <SceneReviewDrawer review={selectedReview} onClose={() => setReviewOpen(false)} onSaveManual={saveSceneReview} onRegenerate={regenerateSceneReview} onReviewChange={updateLocalReview} /> : null}
             </div>
-            <aside className="task-activity-panel" aria-label="任务动态">
+            <section className="task-activity-panel task-activity-inline" aria-label="任务动态">
               <div className="task-controls">
                 {["queued", "running"].includes(detail.status) ? <button type="button" disabled={mutationBusy} onClick={() => control("pause")}>暂停</button> : null}
                 {detail.status === "paused" ? <button type="button" disabled={mutationBusy} onClick={() => control("resume")}>继续</button> : null}
@@ -420,7 +420,7 @@ export function TaskCenter({ api, initialTaskId, onSelectTask, onViewResults: _o
                 return <article ref={(node) => { if (node) activityResultRefs.current.set(step.id, node); else activityResultRefs.current.delete(step.id); }} key={step.id} role={selectable ? "button" : undefined} tabIndex={selectable ? 0 : undefined} aria-current={step.id === selectedResultId ? "true" : undefined} onClick={() => { if (selectable) setSelectedResultId(step.id); }} onKeyDown={(event) => { if (selectable && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); setSelectedResultId(step.id); } }}><span className={`task-dot task-${step.status}`} /><span><b>{step.outputName}</b><small>{resultKindLabel(step.kind)} · {step.status}{step.error ? ` · ${step.error}` : ""}</small></span>{step.status === "failed" ? <button type="button" aria-label={`重试 ${step.outputName}`} disabled={mutationBusy} onClick={() => retry(step.id)}>重试</button> : null}</article>;
               })}</section>
               <p className="task-retention-note"><b>到期彻底删除</b><span>结果保留 24 小时，随后删除图片、任务、日志和关联信息。</span></p>
-            </aside>
+            </section>
           </div>
         </>}
       </section>
@@ -434,3 +434,4 @@ function mutationError(label: string, error: unknown) {
   return `${label}失败，请稍后重试`;
 }
 const formatTime = (value: string) => new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(value));
+

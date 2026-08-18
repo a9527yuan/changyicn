@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import "./ui-refresh.css";
 import { WorkbenchApi } from "../lib/workbench-api";
 import { AuthProvider, useAuth } from "./AuthProvider";
 import { InfiniteCanvasPage } from "./InfiniteCanvasPage";
@@ -52,6 +53,7 @@ export function WorkbenchApp() {
 function WorkbenchShell({ api }: { api: WorkbenchApi }) {
   const { session, logout } = useAuth();
   const canOpenCanvas = session?.kind === "admin";
+  const [theme, setTheme] = useState<"light" | "dark">(() => window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   const [route, setRoute] = useState<WorkbenchRoute>(() => {
     const initialRoute = routeFromHash();
     return !canOpenCanvas && initialRoute.page === "infinite-canvas"
@@ -78,17 +80,28 @@ function WorkbenchShell({ api }: { api: WorkbenchApi }) {
     return () => window.removeEventListener("hashchange", syncHash);
   }, []);
 
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
   const openTask = (taskId: string) => commitRoute({ page: "results", taskId });
   const canvasUrl = import.meta.env.VITE_INFINITE_CANVAS_URL || "https://canvas.changyicn.com/";
 
   return <div className={`workbench-shell two-page-shell${route.page === "infinite-canvas" ? " canvas-route" : ""}`}>
     <header className="v2-appbar compact-appbar">
+      <div className="refresh-brand" aria-label="CHANGYI Visual Lab">
+        <strong>CHANGYI</strong>
+        <small>VISUAL LAB</small>
+      </div>
       <nav className="primary-nav two-tab-nav" aria-label="主导航">
         <button type="button" aria-current={route.page === "upload" ? "page" : undefined} onClick={() => commitRoute({ page: "upload" })}>上传</button>
         <button type="button" aria-current={route.page === "results" ? "page" : undefined} onClick={() => commitRoute({ page: "results" })}>结果</button>
         {canOpenCanvas && <button type="button" aria-current={route.page === "infinite-canvas" ? "page" : undefined} onClick={() => commitRoute({ page: "infinite-canvas" })}>无限画布</button>}
       </nav>
-      <button className="quiet-action" type="button" onClick={() => void logout()}>退出登录</button>
+      <div className="refresh-app-actions">
+        <button className="theme-action" type="button" aria-label={theme === "dark" ? "切换到浅色模式" : "切换到暗黑模式"} title={theme === "dark" ? "切换到浅色模式" : "切换到暗黑模式"} onClick={() => setTheme((value) => value === "dark" ? "light" : "dark")}>{theme === "dark" ? "☀" : "☾"}</button>
+        <button className="quiet-action" type="button" onClick={() => void logout()}>退出登录</button>
+      </div>
     </header>
     <section className="workbench-frame">
       <main className="workbench-main" tabIndex={-1}>
@@ -101,3 +114,5 @@ function WorkbenchShell({ api }: { api: WorkbenchApi }) {
     </section>
   </div>;
 }
+
+

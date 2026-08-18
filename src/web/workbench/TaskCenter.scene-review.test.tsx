@@ -50,6 +50,7 @@ describe("TaskCenter scene filtering and review txt", () => {
   it("filters the gallery and activity list and selects the first remaining success", async () => {
     setup();
     expect(await screen.findByRole("img", { name: "001_04_远景.png" })).toBeInTheDocument();
+    expect(screen.queryByRole("complementary", { name: "任务动态" })).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("画面类型"), { target: { value: "front" } });
     expect(await screen.findByRole("img", { name: "001_01_正面.png" })).toBeInTheDocument();
@@ -65,10 +66,10 @@ describe("TaskCenter scene filtering and review txt", () => {
   it("keeps the drawer closed by default, follows the selected scene, and wires save and regenerate", async () => {
     const api = setup();
     await screen.findByRole("img", { name: "001_04_远景.png" });
-    expect(screen.queryByRole("complementary", { name: "场景评价" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("complementary", { name: "买家秀文案" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "评价 TXT" }));
-    expect(screen.getByRole("complementary", { name: "场景评价" })).toHaveTextContent("奶油风客厅");
+    fireEvent.click(screen.getByRole("button", { name: "买家秀文案" }));
+    expect(screen.getByRole("complementary", { name: "买家秀文案" })).toHaveTextContent("奶油风客厅");
     const manual = screen.getByLabelText("手动补充");
     fireEvent.change(manual, { target: { value: "颜色很耐看" } });
     fireEvent.keyDown(manual, { key: "ArrowLeft" });
@@ -78,7 +79,8 @@ describe("TaskCenter scene filtering and review txt", () => {
     fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
     await waitFor(() => expect(api.regenerateSceneReview).toHaveBeenCalledWith("job-1", "scene-1"));
     expect(await screen.findByText("AI 润色后的评价")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "关闭评价 TXT" }));
-    expect(screen.queryByRole("complementary", { name: "场景评价" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "关闭买家秀文案" }));
+    expect(screen.queryByRole("complementary", { name: "买家秀文案" })).not.toBeInTheDocument();
   });
 });
+

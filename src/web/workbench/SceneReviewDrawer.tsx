@@ -42,12 +42,13 @@ export function SceneReviewDrawer({ review, onClose, onSaveManual, onRegenerate,
     finally { setRegenerating(false); }
   };
 
-  return <aside className="scene-review-drawer" aria-label="场景评价">
-    <header><div><small>评价 TXT</small><h3>{review.groupName || review.sourceName}</h3></div><button type="button" aria-label="关闭评价 TXT" onClick={onClose}>×</button></header>
-    <section><div className="scene-review-label"><b>自动买家评价</b><span>{review.automaticSource === "ai" ? "AI 润色" : "本地生成"}</span></div><p>{review.automaticText}</p><button type="button" disabled={regenerating} onClick={() => void regenerate()}>{regenerating ? "正在生成…" : "重新生成"}</button>{regenerateError ? <p className="scene-review-error" role="alert">重新生成失败，已保留原评价。可稍后重试。</p> : null}</section>
+  return <aside className="scene-review-drawer" aria-label="买家秀文案">
+    <header><div><small>买家秀文案</small><h3>{review.groupName || review.sourceName}</h3></div><button type="button" aria-label="关闭买家秀文案" onClick={onClose}>×</button></header>
+    <section><div className="scene-review-label"><b>自动买家秀文案</b><span>{review.automaticSource === "ai" ? "AI 润色" : "本地生成"}</span></div><p>{review.automaticText}</p><button type="button" disabled={regenerating} onClick={() => void regenerate()}>{regenerating ? "正在生成…" : "重新生成"}</button>{regenerateError ? <p className="scene-review-error" role="alert">重新生成失败，已保留原评价。可稍后重试。</p> : null}</section>
     <section><b>任务说明 / 提示词</b><p>{review.promptSnapshot || "无"}</p></section>
     <section><label htmlFor={`scene-review-${review.sceneId}`}>手动补充</label><textarea id={`scene-review-${review.sceneId}`} value={manualText} maxLength={4000} onChange={(event) => setManualText(event.target.value)} placeholder="补充材质、物流或个性化说明" />
       <small aria-live="polite">{saveState === "saving" ? "正在保存…" : saveState === "saved" ? "已保存" : saveState === "error" ? "保存失败，文字已保留；继续编辑或稍后重试。" : `${manualText.length} / 4000`}</small>
     </section>
   </aside>;
 }
+
