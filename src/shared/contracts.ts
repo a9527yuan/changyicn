@@ -75,6 +75,7 @@ export type WatermarkRemovalClaim = {
   claimToken: string;
   leaseUntil: string;
   taskType: "watermark_removal";
+  logoAssetKey: string;
   sourceAssetKey: string;
   sourceName: string;
   sourceType: "image/jpeg" | "image/png" | "image/webp";

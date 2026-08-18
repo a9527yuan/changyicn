@@ -216,12 +216,28 @@ class WatermarkRemovalMigrationTests(unittest.TestCase):
         )
         job_columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
         self.assertIn("workflow_type", job_columns)
+        self.assertIn("watermark_logo_asset_key", job_columns)
         self.assertEqual(
             "watermark_removal",
             db.execute("SELECT workflow_type FROM jobs WHERE id='job-3'").fetchone()[0],
         )
         scene_columns = {row[1] for row in db.execute("PRAGMA table_info(scenes)")}
         self.assertTrue({"source_type", "source_width", "source_height"} <= scene_columns)
+        step_columns = {row[1] for row in db.execute("PRAGMA table_info(steps)")}
+        self.assertIn("watermark_outcome", step_columns)
+        db.execute(
+            "INSERT INTO scenes(id,job_id,position,source_name,group_name) "
+            "VALUES('watermark-scene','job-3',0,'source.png','watermark')"
+        )
+        db.execute(
+            "INSERT INTO steps(id,job_id,scene_id,step_index,kind,output_name) "
+            "VALUES('watermark-step','job-3','watermark-scene',0,'replace','output.png')"
+        )
+        db.execute("UPDATE steps SET watermark_outcome=NULL")
+        db.execute("UPDATE steps SET watermark_outcome='removed'")
+        db.execute("UPDATE steps SET watermark_outcome='not_found'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("UPDATE steps SET watermark_outcome='invalid'")
         self.assertEqual([], db.execute("PRAGMA foreign_key_check").fetchall())
 if __name__ == "__main__":
     unittest.main()

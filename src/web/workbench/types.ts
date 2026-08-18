@@ -67,6 +67,7 @@ export type TaskStep = {
   sceneId?: string;
   position?: number;
   sourceName?: string;
+  watermarkOutcome?: "removed" | "not_found" | null;
   expiresAt?: string | null;
   expired?: boolean;
   downloadable?: boolean;
