@@ -8,9 +8,11 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const [authFailed, setAuthFailed] = useState(false);
+  const [authTimedOut, setAuthTimedOut] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const authDisabledRef = useRef(false);
+  const autoAuthReloadedRef = useRef(false);
   const canvasOrigin = new URL(src).origin;
 
   useEffect(() => {
@@ -25,6 +27,7 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
     let generation = 0;
     let inFlight: Promise<void> | null = null;
     let refreshTimer: number | undefined;
+    let authWatchdog: number | undefined;
 
     const clearRefreshTimer = () => {
       if (refreshTimer === undefined) return;
@@ -32,6 +35,26 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
       refreshTimer = undefined;
     };
 
+    const clearAuthWatchdog = () => {
+      if (authWatchdog === undefined) return;
+      window.clearTimeout(authWatchdog);
+      authWatchdog = undefined;
+    };
+
+    const startAuthWatchdog = () => {
+      clearAuthWatchdog();
+      authWatchdog = window.setTimeout(() => {
+        authWatchdog = undefined;
+        if (disposed || authDisabledRef.current) return;
+        if (!autoAuthReloadedRef.current) {
+          autoAuthReloadedRef.current = true;
+          setReloadKey((value) => value + 1);
+          return;
+        }
+        setFailed(false);
+        setAuthTimedOut(true);
+      }, 15_000);
+    };
     const requestTicket = (): Promise<void> => {
       if (disposed || authDisabledRef.current) return Promise.resolve();
       if (inFlight) return inFlight;
@@ -62,7 +85,14 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
     const handleMessage = (event: MessageEvent) => {
       const target = iframeRef.current?.contentWindow;
       if (!target || event.origin !== canvasOrigin || event.source !== target) return;
+      if (event.data?.type === "canvas:sso-authenticated") {
+        clearAuthWatchdog();
+        autoAuthReloadedRef.current = false;
+        setAuthTimedOut(false);
+        return;
+      }
       if (event.data?.type === "canvas:sso-ready" || event.data?.type === "canvas:sso-required") {
+        startAuthWatchdog();
         void requestTicket();
       }
     };
@@ -85,6 +115,12 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
     };
   }, [api, canvasOrigin, reloadKey]);
 
+  const retryAuthentication = () => {
+    autoAuthReloadedRef.current = false;
+    setAuthTimedOut(false);
+    setAuthFailed(false);
+    setReloadKey((value) => value + 1);
+  };
   return <section className="infinite-canvas-host" aria-label="无限画布工作台">
     {!loaded && !failed && <div className="canvas-host-status">正在连接无限画布…</div>}
     {failed && <div className="canvas-host-status canvas-host-error">
@@ -92,7 +128,10 @@ export function InfiniteCanvasPage({ src, api }: { src: string; api: Pick<Workbe
       <button type="button" onClick={() => setReloadKey((value) => value + 1)}>重新加载</button>
     </div>}
     {authFailed && <div className="canvas-host-status canvas-host-error" role="alert">{"\u7ba1\u7406\u5458\u8eab\u4efd\u9a8c\u8bc1\u5931\u8d25\uff0c\u8bf7\u91cd\u65b0\u8fdb\u5165"}</div>}
-    <iframe
+    {authTimedOut && <div className="canvas-host-status canvas-host-error" role="alert">
+      <strong>{"\u7ba1\u7406\u5458\u8eab\u4efd\u9a8c\u8bc1\u8d85\u65f6"}</strong>
+      <button type="button" onClick={retryAuthentication}>{"\u91cd\u65b0\u9a8c\u8bc1"}</button>
+    </div>}    <iframe
       ref={iframeRef}
       key={reloadKey}
       title="无限画布"

@@ -15,7 +15,7 @@ function createApi() {
   };
 }
 
-function dispatchCanvasMessage(frame: HTMLIFrameElement, type: "canvas:sso-ready" | "canvas:sso-required") {
+function dispatchCanvasMessage(frame: HTMLIFrameElement, type: "canvas:sso-ready" | "canvas:sso-required" | "canvas:sso-authenticated") {
   window.dispatchEvent(new MessageEvent("message", {
     data: { type },
     origin: "https://canvas.changyicn.com",
@@ -230,11 +230,13 @@ describe("InfiniteCanvasPage", () => {
     await flushAsyncWork();
     expect(canvasSSOTicket).toHaveBeenCalledTimes(1);
     expect(postMessage).toHaveBeenCalledTimes(1);
+    act(() => dispatchCanvasMessage(frame, "canvas:sso-authenticated"));
 
     act(() => dispatchCanvasMessage(frame, "canvas:sso-required"));
     await flushAsyncWork();
     expect(canvasSSOTicket).toHaveBeenCalledTimes(2);
     expect(postMessage).toHaveBeenCalledTimes(2);
+    act(() => dispatchCanvasMessage(frame, "canvas:sso-authenticated"));
 
     act(() => vi.advanceTimersByTime(10 * 60_000));
     await flushAsyncWork();
@@ -269,5 +271,52 @@ describe("InfiniteCanvasPage", () => {
     });
 
     expect(postMessage).not.toHaveBeenCalled();
+  });
+  it("automatically reloads once when authentication is not acknowledged", async () => {
+    vi.useFakeTimers();
+    const { api } = createApi();
+    render(<InfiniteCanvasPage src="https://canvas.changyicn.com/" api={api} />);
+    const firstFrame = document.querySelector("iframe") as HTMLIFrameElement;
+    act(() => dispatchCanvasMessage(firstFrame, "canvas:sso-ready"));
+    await flushAsyncWork();
+    act(() => vi.advanceTimersByTime(15_000));
+    const secondFrame = document.querySelector("iframe") as HTMLIFrameElement;
+    expect(secondFrame).not.toBe(firstFrame);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    act(() => dispatchCanvasMessage(secondFrame, "canvas:sso-ready"));
+    await flushAsyncWork();
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(screen.getByRole("alert")).toHaveTextContent("\u7ba1\u7406\u5458\u8eab\u4efd\u9a8c\u8bc1\u8d85\u65f6");
+    expect(screen.getByRole("button", { name: "\u91cd\u65b0\u9a8c\u8bc1" })).toBeInTheDocument();
+  });
+
+  it("manual authentication retry replaces the iframe and clears the timeout alert", async () => {
+    vi.useFakeTimers();
+    const { api } = createApi();
+    render(<InfiniteCanvasPage src="https://canvas.changyicn.com/" api={api} />);
+    const firstFrame = document.querySelector("iframe") as HTMLIFrameElement;
+    act(() => dispatchCanvasMessage(firstFrame, "canvas:sso-ready"));
+    await flushAsyncWork();
+    act(() => vi.advanceTimersByTime(15_000));
+    const secondFrame = document.querySelector("iframe") as HTMLIFrameElement;
+    act(() => dispatchCanvasMessage(secondFrame, "canvas:sso-ready"));
+    await flushAsyncWork();
+    act(() => vi.advanceTimersByTime(15_000));
+    fireEvent.click(screen.getByRole("button", { name: "\u91cd\u65b0\u9a8c\u8bc1" }));
+    expect(document.querySelector("iframe")).not.toBe(secondFrame);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("authenticated acknowledgement cancels the authentication watchdog", async () => {
+    vi.useFakeTimers();
+    const { api } = createApi();
+    render(<InfiniteCanvasPage src="https://canvas.changyicn.com/" api={api} />);
+    const frame = document.querySelector("iframe") as HTMLIFrameElement;
+    act(() => dispatchCanvasMessage(frame, "canvas:sso-ready"));
+    await flushAsyncWork();
+    act(() => dispatchCanvasMessage(frame, "canvas:sso-authenticated"));
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(document.querySelector("iframe")).toBe(frame);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });
