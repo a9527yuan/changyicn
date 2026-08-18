@@ -41,6 +41,9 @@ const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map((value) => va
 const sha256 = async (value: string) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
 const sha256Bytes = async (value: ArrayBuffer) => hex(await crypto.subtle.digest("SHA-256", value));
 const normalizeCode = (value: string) => value.trim().replace(/[\s-]/g, "").toUpperCase();
+const WATERMARK_MAX_FILES = 200;
+const WATERMARK_MAX_BYTES = 25 * 1024 * 1024;
+const WATERMARK_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 export function createApp() {
   const app = new Hono<{ Bindings: Env; Variables: Variables }>();
@@ -190,14 +193,14 @@ export function createApp() {
     if (!requireOwner(c)) return unauthorized();
     const status = c.req.query("status") ?? "all", taskType = c.req.query("type") ?? "all";
     const allowedStatuses = ["all", "draft", "queued", "running", "paused", "stopped", "completed"];
-    const allowedTypes = ["all", "sofa_pipeline", "image_generation", "image_reference_edit"];
+    const allowedTypes = ["all", "sofa_pipeline", "image_generation", "image_reference_edit", "watermark_removal"];
     if (!allowedStatuses.includes(status) || !allowedTypes.includes(taskType)) return c.json({ error: "bad-filter" }, 400);
     const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? 100) || 100));
     const clauses: string[] = [], args: unknown[] = [];
     if (status !== "all") { clauses.push("jobs.status=?"); args.push(status); }
-    if (taskType !== "all") { clauses.push("jobs.task_type=?"); args.push(taskType); }
+    if (taskType !== "all") { clauses.push(taskType === "watermark_removal" ? "jobs.workflow_type=?" : "jobs.task_type=?"); args.push(taskType); }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = await c.env.DB.prepare(`SELECT jobs.id,jobs.owner_id,jobs.access_code_id,jobs.task_type,jobs.status,jobs.priority,jobs.created_at,jobs.updated_at,jobs.expires_at,principals.display_name,COUNT(steps.id) AS total_steps,SUM(CASE WHEN steps.status='succeeded' THEN 1 ELSE 0 END) AS succeeded_steps,SUM(CASE WHEN steps.status='failed' THEN 1 ELSE 0 END) AS failed_steps FROM jobs LEFT JOIN principals ON principals.id=jobs.owner_id LEFT JOIN steps ON steps.job_id=jobs.id ${where} GROUP BY jobs.id ORDER BY CASE WHEN jobs.status='running' THEN 0 WHEN jobs.status='queued' THEN 1 ELSE 2 END,jobs.priority DESC,jobs.created_at DESC LIMIT ?`).bind(...args, limit).all<Record<string, unknown>>();
+    const rows = await c.env.DB.prepare(`SELECT jobs.id,jobs.owner_id,jobs.access_code_id,jobs.task_type,jobs.workflow_type,jobs.status,jobs.priority,jobs.created_at,jobs.updated_at,jobs.expires_at,principals.display_name,COUNT(steps.id) AS total_steps,SUM(CASE WHEN steps.status='succeeded' THEN 1 ELSE 0 END) AS succeeded_steps,SUM(CASE WHEN steps.status='failed' THEN 1 ELSE 0 END) AS failed_steps FROM jobs LEFT JOIN principals ON principals.id=jobs.owner_id LEFT JOIN steps ON steps.job_id=jobs.id ${where} GROUP BY jobs.id ORDER BY CASE WHEN jobs.status='running' THEN 0 WHEN jobs.status='queued' THEN 1 ELSE 2 END,jobs.priority DESC,jobs.created_at DESC LIMIT ?`).bind(...args, limit).all<Record<string, unknown>>();
     const queue = await c.env.DB.prepare("SELECT id,ROW_NUMBER() OVER (ORDER BY priority DESC,COALESCE(last_claimed_at,created_at),created_at) AS queue_position FROM jobs WHERE status='queued'").all<{ id: string; queue_position: number }>();
     const positions = new Map(queue.results.map((item) => [item.id, Number(item.queue_position)]));
     const bridge = await c.env.DB.prepare("SELECT heartbeat_at FROM bridge_status WHERE singleton=1").first<{ heartbeat_at: string }>();
@@ -417,7 +420,7 @@ export function createApp() {
     const taskType = c.req.query("type") ?? "all";
     const rawLimit = c.req.query("limit") ?? "200";
     const allowedStatuses = ["all", "draft", "queued", "running", "paused", "stopped", "completed", "failed"];
-    const allowedTypes = ["all", "sofa_pipeline", "image_generation", "image_reference_edit"];
+    const allowedTypes = ["all", "sofa_pipeline", "image_generation", "image_reference_edit", "watermark_removal"];
     if (!allowedStatuses.includes(status) || !allowedTypes.includes(taskType)) return c.json({ error: "bad-filter" }, 400);
     if (!/^\d+$/.test(rawLimit)) return c.json({ error: "bad-limit" }, 400);
     const limit = Number(rawLimit);
@@ -435,10 +438,10 @@ export function createApp() {
     };
     const candidateStatusPredicate = candidateStatusPredicates[status];
     const rows = await c.env.DB.prepare(`WITH candidate_jobs AS (
-      SELECT j.id,j.task_type,j.status,j.created_at,j.updated_at,j.expires_at,j.priority,j.last_claimed_at,
+      SELECT j.id,j.task_type,j.workflow_type,j.status,j.created_at,j.updated_at,j.expires_at,j.priority,j.last_claimed_at,
         COALESCE(NULLIF(TRIM(j.display_name),''),NULLIF(TRIM(j.prompt),''),(SELECT scenes.source_name FROM scenes WHERE scenes.job_id=j.id ORDER BY scenes.position LIMIT 1),j.id) AS display_name
       FROM jobs AS j
-      WHERE j.owner_id=? AND (?='all' OR j.task_type=?)${candidateStatusPredicate}
+      WHERE j.owner_id=? AND (?='all' OR COALESCE(j.workflow_type,j.task_type)=?)${candidateStatusPredicate}
       ORDER BY j.updated_at DESC,j.created_at DESC,j.id DESC
       LIMIT ?
     ), step_counts AS (
@@ -467,7 +470,7 @@ export function createApp() {
     ), filtered AS (
       SELECT * FROM summaries WHERE (?='all' OR summary_status=?)
     )
-    SELECT filtered.id,filtered.display_name,filtered.task_type,filtered.status,filtered.summary_status,
+    SELECT filtered.id,filtered.display_name,filtered.task_type,filtered.workflow_type,filtered.status,filtered.summary_status,
       filtered.total_steps,filtered.succeeded_steps,filtered.failed_steps,filtered.pending_steps,filtered.claimed_steps,
       filtered.created_at,filtered.updated_at,filtered.expires_at,
       (SELECT json_group_array(claimed.output_name)
@@ -510,7 +513,7 @@ export function createApp() {
       return {
         id: String(row.id),
         displayName: String(row.display_name),
-        taskType: row.task_type,
+        taskType: row.workflow_type ?? row.task_type,
         status: row.summary_status,
         total: Number(row.total_steps ?? 0),
         succeeded: Number(row.succeeded_steps ?? 0),
@@ -528,6 +531,78 @@ export function createApp() {
     return c.json({ tasks });
   });
 
+  app.use("/api/watermark-jobs", async (c, next) => {
+    const denied = await authenticate(c); if (denied) return denied;
+    await next();
+  });
+  app.use("/api/watermark-jobs/*", async (c, next) => {
+    const denied = await authenticate(c); if (denied) return denied;
+    await next();
+  });
+
+  app.post("/api/watermark-jobs", async (c) => {
+    let raw: unknown;
+    try { raw = await c.req.json(); } catch { return c.json({ error: "invalid-json" }, 400); }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return c.json({ error: "invalid-json-object" }, 400);
+    const input = raw as { displayName?: unknown; sources?: unknown };
+    if (!Array.isArray(input.sources) || input.sources.length < 1) return c.json({ error: "sources-required" }, 400);
+    if (input.sources.length > WATERMARK_MAX_FILES) return c.json({ error: "too-many-sources", limit: WATERMARK_MAX_FILES }, 400);
+    const sources = input.sources as Array<{ name?: unknown; type?: unknown; width?: unknown; height?: unknown }>;
+    if (sources.some((source) => !source || typeof source.name !== "string" || !source.name.trim() || source.name.length > 255 || typeof source.type !== "string" || !WATERMARK_TYPES.has(source.type) || !Number.isInteger(source.width) || Number(source.width) < 1 || !Number.isInteger(source.height) || Number(source.height) < 1)) {
+      return c.json({ error: "invalid-source" }, 400);
+    }
+    const id = crypto.randomUUID(), now = new Date().toISOString();
+    const accessCodeId = c.get("accessCodeId"), accessExpiresAt = c.get("accessExpiresAt");
+    if (c.get("actorKind") === "customer" && (!accessExpiresAt || Date.parse(accessExpiresAt) <= Date.now())) return c.json({ error: "access-code-expired" }, 401);
+    const displayName = typeof input.displayName === "string" && input.displayName.trim() ? input.displayName.trim().slice(0, 255) : "自动去水印";
+    const statements: D1PreparedStatement[] = [accessCodeId
+      ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,task_type,workflow_type,prompt,model,image_ratio,messages_json,display_name,access_code_id,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(id,"draft",c.get("owner"),"image_reference_edit","watermark_removal","automatic-watermark-removal","gpt-image-2","source","[]",displayName,accessCodeId,accessExpiresAt,now,now)
+      : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,task_type,workflow_type,prompt,model,image_ratio,messages_json,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").bind(id,"draft",c.get("owner"),"image_reference_edit","watermark_removal","automatic-watermark-removal","gpt-image-2","source","[]",displayName,now,now)];
+    const created: Array<{ id: string; position: number; sourceName: string; outputName: string }> = [];
+    const used = new Map<string, number>();
+    sources.forEach((source, position) => {
+      const sceneId = crypto.randomUUID(), stepId = crypto.randomUUID();
+      const clean = String(source.name).replace(/[\\/]/g, "_");
+      const seen = used.get(clean) ?? 0; used.set(clean, seen + 1);
+      const dot = clean.lastIndexOf(".");
+      const outputName = seen === 0 ? clean : `${dot > 0 ? clean.slice(0,dot) : clean}_${seen + 1}${dot > 0 ? clean.slice(dot) : ""}`;
+      statements.push(c.env.DB.prepare("INSERT INTO scenes(id,job_id,position,source_name,group_name,source_type,source_width,source_height) VALUES(?,?,?,?,?,?,?,?)").bind(sceneId,id,position,clean,"watermark-results",source.type,source.width,source.height));
+      statements.push(c.env.DB.prepare("INSERT INTO steps(id,job_id,scene_id,step_index,kind,output_name) VALUES(?,?,?,?,?,?)").bind(stepId,id,sceneId,0,"replace",outputName));
+      created.push({ id: sceneId, position, sourceName: clean, outputName });
+    });
+    await c.env.DB.batch(statements);
+    return c.json({ id, status: "draft", taskType: "watermark_removal", sources: created, expiresAt: new Date(Date.parse(now)+86_400_000).toISOString() }, 201);
+  });
+
+  app.put("/api/watermark-jobs/:id/sources/:sceneId", async (c) => {
+    const { id, sceneId } = c.req.param();
+    const scene = await c.env.DB.prepare("SELECT scenes.id,scenes.position,scenes.source_name FROM scenes JOIN jobs ON jobs.id=scenes.job_id WHERE scenes.id=? AND scenes.job_id=? AND jobs.owner_id=? AND jobs.status='draft' AND jobs.workflow_type='watermark_removal'").bind(sceneId,id,c.get("owner")).first<{ position:number; source_name:string }>();
+    if (!scene) return c.json({ error: "not-found-or-not-draft" }, 404);
+    const contentType = c.req.header("content-type")?.split(";")[0].trim().toLowerCase();
+    if (!contentType || !WATERMARK_TYPES.has(contentType)) return c.json({ error: "unsupported-image-type" }, 415);
+    const declared = Number(c.req.header("content-length") ?? 0);
+    if (declared > WATERMARK_MAX_BYTES) return c.json({ error: "image-too-large", limit: "25 MiB" }, 413);
+    const bytes = await c.req.arrayBuffer();
+    if (bytes.byteLength > WATERMARK_MAX_BYTES) return c.json({ error: "image-too-large", limit: "25 MiB" }, 413);
+    const key = `jobs/${id}/inputs/watermark/${sceneId}`;
+    await c.env.ASSETS_KV.put(key,bytes,{expirationTtl:86400,metadata:{contentType}});
+    const updated = await c.env.DB.prepare("UPDATE scenes SET source_asset_key=? WHERE id=? AND job_id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND owner_id=? AND status='draft' AND workflow_type='watermark_removal')").bind(key,sceneId,id,id,c.get("owner")).run();
+    if ((updated.meta?.changes ?? 0) !== 1) { await c.env.ASSETS_KV.delete(key); return c.json({ error: "job-not-draft" }, 409); }
+    return c.json({ uploaded: true });
+  });
+
+  app.post("/api/watermark-jobs/:id/confirm", async (c) => {
+    const id = c.req.param("id");
+    const job = await c.env.DB.prepare("SELECT id,status,expires_at FROM jobs WHERE id=? AND owner_id=? AND workflow_type='watermark_removal'").bind(id,c.get("owner")).first<{status:string;expires_at:string|null}>();
+    if (!job) return c.json({ error: "not-found" }, 404);
+    if (job.status !== "draft") return c.json({ id, status: job.status });
+    if (job.expires_at && Date.parse(job.expires_at) <= Date.now()) return c.json({ error: "access-code-expired" }, 410);
+    const missing = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM scenes WHERE job_id=? AND source_asset_key IS NULL").bind(id).first<{count:number}>();
+    if (!missing || Number(missing.count) > 0) return c.json({ error: "assets-not-ready", missing: Number(missing?.count ?? 0) }, 409);
+    const now = new Date().toISOString();
+    await c.env.DB.prepare("UPDATE jobs SET status='queued',confirmed_at=?,updated_at=? WHERE id=? AND owner_id=? AND status='draft'").bind(now,now,id,c.get("owner")).run();
+    return c.json({ id, status: "queued" });
+  });
   app.use("/api/image-jobs", async (c, next) => {
     const denied = await authenticate(c); if (denied) return denied;
     await next();
@@ -602,7 +677,7 @@ export function createApp() {
     if (!Number.isInteger(requestedLimit)) return c.json({ error: "bad-limit" }, 400);
     const limit = Math.min(100, Math.max(1, requestedLimit));
     const taskFilter = type === "image" ? " AND task_type IN ('image_generation','image_reference_edit')" : type === "sofa" ? " AND task_type='sofa_pipeline'" : "";
-    const jobs = await c.env.DB.prepare(`SELECT id,task_type,status,created_at FROM jobs WHERE owner_id=?${taskFilter} ORDER BY created_at DESC LIMIT ?`).bind(c.get("owner"), limit).all<Record<string, unknown>>();
+    const jobs = await c.env.DB.prepare(`SELECT id,task_type,workflow_type,status,created_at FROM jobs WHERE owner_id=?${taskFilter} ORDER BY created_at DESC LIMIT ?`).bind(c.get("owner"), limit).all<Record<string, unknown>>();
     const groups = [];
     for (const job of jobs.results) {
       const steps = await c.env.DB.prepare("SELECT steps.*,scenes.position FROM steps JOIN scenes ON scenes.id=steps.scene_id WHERE steps.job_id=? ORDER BY scenes.position,steps.step_index").bind(job.id).all<Record<string, unknown>>();
@@ -610,7 +685,7 @@ export function createApp() {
       const expiresAt = expiries.sort()[0] ?? null;
       const expired = !!expiresAt && Date.now() >= Date.parse(expiresAt);
       groups.push({
-        id: String(job.id), taskType: job.task_type, createdAt: job.created_at, expiresAt, expired, status: job.status,
+        id: String(job.id), taskType: job.workflow_type ?? job.task_type, createdAt: job.created_at, expiresAt, expired, status: job.status,
         outputs: steps.results.map((step) => { const outputExpiresAt = step.result_expires_at ? String(step.result_expires_at) : null; const outputExpired = !!outputExpiresAt && Date.now() >= Date.parse(outputExpiresAt); return { id: String(step.id), position: Number(step.position), outputName: String(step.output_name), status: step.status, reviewStatus: step.review_status ?? "unreviewed", expiresAt: outputExpiresAt, expired: outputExpired, downloadable: !outputExpired && step.status === "succeeded" && !!step.result_asset_key }; }),
       });
     }
@@ -1101,10 +1176,18 @@ export function createApp() {
     const now = new Date(); const nowIso = now.toISOString(); const leaseUntil = new Date(now.getTime() + 60_000).toISOString(); const claimToken = crypto.randomUUID();
     const claimed = await c.env.DB.prepare("UPDATE steps SET status='claimed',started_at=COALESCE(started_at,?),claimed_at=?,lease_until=?,claim_token=?,terminal_token=NULL,terminal_outcome=NULL,next_attempt_at=NULL WHERE id=(SELECT steps.id FROM steps JOIN scenes ON scenes.id=steps.scene_id JOIN jobs ON jobs.id=steps.job_id WHERE (steps.status='pending' OR (steps.status='claimed' AND steps.lease_until<?)) AND (steps.next_attempt_at IS NULL OR steps.next_attempt_at<=?) AND jobs.status IN ('queued','running') AND (jobs.expires_at IS NULL OR jobs.expires_at>?) AND (jobs.task_type IN ('image_generation','image_reference_edit') OR steps.kind='replace' OR EXISTS(SELECT 1 FROM steps replacement WHERE replacement.scene_id=steps.scene_id AND replacement.kind='replace' AND replacement.status='succeeded')) ORDER BY jobs.priority DESC,COALESCE(jobs.last_claimed_at,jobs.created_at),jobs.created_at,scenes.position,steps.step_index LIMIT 1) AND (status='pending' OR (status='claimed' AND lease_until<?)) RETURNING id,job_id").bind(nowIso,nowIso,leaseUntil,claimToken,nowIso,nowIso,nowIso,nowIso).first<{ id: string; job_id: string }>();
     if (!claimed) return c.json({ step: null });
-    const step = await c.env.DB.prepare("SELECT steps.*,scenes.position AS output_position,scenes.source_asset_key,jobs.main_asset_key,jobs.task_type,jobs.prompt,jobs.model,jobs.image_ratio,jobs.messages_json,jobs.custom_instructions,(SELECT result_asset_key FROM steps replacement WHERE replacement.scene_id=steps.scene_id AND replacement.kind='replace' AND replacement.status='succeeded') AS replacement_asset_key FROM steps JOIN scenes ON scenes.id=steps.scene_id JOIN jobs ON jobs.id=steps.job_id WHERE steps.id=?").bind(claimed.id).first<Record<string, unknown>>();
+    const step = await c.env.DB.prepare("SELECT steps.*,scenes.position AS output_position,scenes.source_asset_key,scenes.source_name,scenes.source_type,scenes.source_width,scenes.source_height,jobs.main_asset_key,jobs.task_type,jobs.workflow_type,jobs.prompt,jobs.model,jobs.image_ratio,jobs.messages_json,jobs.custom_instructions,(SELECT result_asset_key FROM steps replacement WHERE replacement.scene_id=steps.scene_id AND replacement.kind='replace' AND replacement.status='succeeded') AS replacement_asset_key FROM steps JOIN scenes ON scenes.id=steps.scene_id JOIN jobs ON jobs.id=steps.job_id WHERE steps.id=?").bind(claimed.id).first<Record<string, unknown>>();
     if (!step) return c.json({ step: null });
     await c.env.DB.prepare("UPDATE jobs SET status='running',last_claimed_at=?,updated_at=? WHERE id=? AND status IN ('queued','running')").bind(nowIso, nowIso, claimed.job_id).run();
-    if (step.task_type === "image_generation" || step.task_type === "image_reference_edit") {
+    if (step.workflow_type === "watermark_removal") {
+      return c.json({ step: {
+        id: step.id, jobId: step.job_id, claimToken: step.claim_token, leaseUntil: step.lease_until,
+        taskType: "watermark_removal", sourceAssetKey: step.source_asset_key,
+        sourceName: step.source_name, sourceType: step.source_type,
+        sourceWidth: Number(step.source_width), sourceHeight: Number(step.source_height),
+        outputName: step.output_name,
+      } });
+    }    if (step.task_type === "image_generation" || step.task_type === "image_reference_edit") {
       const payload: Record<string, unknown> = { id: step.id, jobId: step.job_id, claimToken: step.claim_token, leaseUntil: step.lease_until, taskType: step.task_type, prompt: step.prompt, model: step.model, ratio: step.image_ratio ?? "auto", messages: safeContextMessages(step.messages_json), outputPosition: Number(step.output_position), outputName: step.output_name };
       if (step.task_type === "image_reference_edit") { const refs = await c.env.DB.prepare("SELECT asset_key FROM image_references WHERE job_id=? ORDER BY position").bind(step.job_id).all<{ asset_key: string }>(); payload.referenceAssetKeys = refs.results.map((reference) => reference.asset_key); }
       return c.json({ step: payload });
@@ -1129,7 +1212,7 @@ export function createApp() {
     if (!step || step.status!=='claimed' || step.claim_token!==token) return c.json({error:"stale-or-conflicting-claim"},409);
     const bytes=await c.req.arrayBuffer(); if(bytes.byteLength>25*1024*1024)return c.json({error:"image-too-large",limit:"25 MiB"},413);
     const key=`jobs/${step.job_id}/results/${step.scene_id}/${token}-${step.output_name}`;
-    await c.env.ASSETS_KV.put(key,bytes,{expirationTtl:86400,metadata:{contentType:"image/png"}});
+    await c.env.ASSETS_KV.put(key,bytes,{expirationTtl:86400,metadata:{contentType:c.req.header("content-type")?.split(";")[0] || "image/png"}});
     const finishedAt=new Date().toISOString(),resultExpiresAt=new Date(Date.now()+86_400_000).toISOString();
     const update=await c.env.DB.prepare("UPDATE steps SET status='succeeded',result_asset_key=?,result_expires_at=?,error=NULL,finished_at=?,terminal_token=?,terminal_outcome='succeeded',lease_until=NULL,next_attempt_at=NULL WHERE id=? AND status='claimed' AND claim_token=?").bind(key,resultExpiresAt,finishedAt,token,id,token).run();
     if((update.meta?.changes??0)!==1){const stored=await c.env.DB.prepare("SELECT job_id,terminal_token,terminal_outcome,result_asset_key FROM steps WHERE id=?").bind(id).first<{job_id:string;terminal_token:string|null;terminal_outcome:string|null;result_asset_key:string|null}>();if(stored?.terminal_token===token&&stored.terminal_outcome==="succeeded"){await reconcileJob(c.env,stored.job_id);return c.json({key:stored.result_asset_key,duplicate:true})}if(stored?.result_asset_key!==key)await c.env.ASSETS_KV.delete(key);return c.json({error:"stale-or-conflicting-claim"},409)}
@@ -1154,3 +1237,8 @@ export function createApp() {
     if((update.meta?.changes??0)!==1)return c.json({error:"stale-or-conflicting-claim"},409);if(!retryable&&current.kind==="replace")await skipBlockedSceneSteps(c.env,current.scene_id,now);await reconcileJob(c.env,current.job_id,retryable);return c.json({accepted:true,retryable});
   });  return app;
 }
+
+
+
+
+
