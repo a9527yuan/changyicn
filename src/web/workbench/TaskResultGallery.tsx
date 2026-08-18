@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { formatSceneReviewTxt } from "../../shared/scene-review";
 import { createResultDownloadQueue, type DownloadEnvironment } from "../lib/stream-download";
 import { createDownloadController } from "../lib/download-controller";
@@ -77,6 +78,7 @@ export function TaskResultGallery({
   const stripRef = useRef<HTMLDivElement>(null);
   const resultRefs = useRef(new Map<string, HTMLElement>());
   const [preview, setPreview] = useState<PreviewState>({ state: "idle" });
+  const [expanded, setExpanded] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [downloadState, setDownloadState] = useState<"idle" | "downloading" | "success" | "error">("idle");
   const activeSelectedId = selectedResultId ?? localSelectedId;
@@ -139,6 +141,7 @@ export function TaskResultGallery({
   useEffect(() => {
     if (!selected) {
       setPreview({ state: "idle" });
+      setExpanded(false);
       return;
     }
     const controller = new AbortController();
@@ -150,6 +153,7 @@ export function TaskResultGallery({
       setPreview({ state: "ready", url: objectUrl, alt: selected.outputName });
     }).catch((error) => {
       if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) return;
+      setExpanded(false);
       setPreview({ state: "error" });
     });
     return () => {
@@ -157,6 +161,20 @@ export function TaskResultGallery({
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [api, jobId, reloadKey, selected?.id, selected?.outputName]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const previousOverflow = document.body.style.overflow;
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setExpanded(false);
+    };
+    document.body.style.overflow = "hidden";
+    window.addEventListener("keydown", closeOnEscape);
+    return () => {
+      window.removeEventListener("keydown", closeOnEscape);
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [expanded]);
 
   useEffect(() => {
     const strip = stripRef.current;
@@ -180,7 +198,8 @@ export function TaskResultGallery({
         ? `再次下载 ${selectedCount} 张`
         : `打包下载 ${selectedCount} 张`;
 
-  return <section className="task-result-gallery" aria-label="实时结果画廊">
+  return <>
+  <section className="task-result-gallery" aria-label="实时结果画廊">
     {downloadOutputs.length > 0 ? <div className="task-result-actions">
       {selectedIndex >= 0 ? <span className="task-result-position" aria-live="polite">{selectedIndex + 1} / {outputs.length}</span> : null}
       {preview.state === "ready" && selected
@@ -196,7 +215,12 @@ export function TaskResultGallery({
     </div> : null}
     <div className={`task-result-stage is-${preview.state}`}>
       {preview.state === "ready" ? <>
-        <img src={preview.url} alt={preview.alt} />
+        <img
+          src={preview.url}
+          alt={preview.alt}
+          title="双击放大"
+          onDoubleClick={() => setExpanded(true)}
+        />
         {controlledSelection && selected ? <label className="task-result-stage-check">
           <input
             type="checkbox"
@@ -252,5 +276,17 @@ export function TaskResultGallery({
         </button>
       </article>)}
     </div> : null}
-  </section>;
+  </section>
+  {expanded && preview.state === "ready" ? createPortal(
+    <div className="result-lightbox" role="dialog" aria-modal="true" aria-label={`放大查看 ${preview.alt}`}>
+      <button type="button" className="result-lightbox-close" aria-label="关闭放大图片" onClick={() => setExpanded(false)}>×</button>
+      <img
+        src={preview.url}
+        alt={`放大查看：${preview.alt}`}
+        onDoubleClick={() => setExpanded(false)}
+      />
+    </div>,
+    document.body,
+  ) : null}
+  </>;
 }

@@ -37,6 +37,35 @@ describe("TaskResultGallery", () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:front");
   });
 
+  it("opens the current image immediately on double-click and closes with Escape", async () => {
+    const api = { fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })) };
+    render(<TaskResultGallery api={api} jobId="job-zoom" steps={[succeeded("front", "front.png")]} />);
+
+    const image = await screen.findByRole("img", { name: "front.png" });
+    fireEvent.doubleClick(image);
+
+    expect(screen.getByRole("dialog", { name: "放大查看 front.png" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "放大查看：front.png" })).toHaveAttribute("src", "blob:front");
+    expect(api.fetchResult).toHaveBeenCalledTimes(1);
+    expect(document.body.style.overflow).toBe("hidden");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "放大查看 front.png" })).not.toBeInTheDocument());
+    expect(document.body.style.overflow).toBe("");
+  });
+
+  it("closes the enlarged image on a second double-click", async () => {
+    const api = { fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })) };
+    render(<TaskResultGallery api={api} jobId="job-zoom-toggle" steps={[succeeded("front", "front.png")]} />);
+
+    const image = await screen.findByRole("img", { name: "front.png" });
+    fireEvent.doubleClick(image);
+    const enlarged = screen.getByRole("img", { name: "放大查看：front.png" });
+    expect(screen.getByRole("dialog", { name: "放大查看 front.png" })).toBeInTheDocument();
+    fireEvent.doubleClick(enlarged);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "放大查看 front.png" })).not.toBeInTheDocument());
+  });
+
   it("centers the selected thumbnail inside the horizontal result strip", async () => {
     const api = { fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })) };
     const steps = Array.from({ length: 10 }, (_, index) => succeeded(`step-${index}`, `result-${index}.png`));

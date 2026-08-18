@@ -3285,3 +3285,70 @@ button:disabled {
     grid-template-columns: 1fr;
   }
 }
+
+/* Instant result-image lightbox. */
+.task-result-stage.is-ready > img {
+  cursor: zoom-in;
+}
+
+.result-lightbox {
+  position: fixed;
+  z-index: 2000;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 34px;
+  background: rgba(10, 16, 14, .94);
+  backdrop-filter: blur(10px);
+  animation: result-lightbox-fade-in 140ms ease-out both;
+}
+
+.result-lightbox img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: min(96vw, 1800px);
+  max-height: calc(100vh - 68px);
+  object-fit: contain;
+  cursor: zoom-out;
+  filter: drop-shadow(0 24px 54px rgba(0, 0, 0, .38));
+  animation: result-lightbox-image-in 160ms ease-out both;
+}
+
+.result-lightbox-close {
+  position: fixed;
+  z-index: 1;
+  top: 18px;
+  right: 20px;
+  display: grid;
+  width: 42px;
+  height: 42px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, .28);
+  border-radius: 50%;
+  color: #fff;
+  background: rgba(255, 255, 255, .12);
+  cursor: pointer;
+  font-size: 28px;
+  line-height: 1;
+}
+
+.result-lightbox-close:hover {
+  background: rgba(255, 255, 255, .22);
+}
+
+@keyframes result-lightbox-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes result-lightbox-image-in {
+  from { opacity: 0; transform: scale(.985); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .result-lightbox,
+  .result-lightbox img { animation: none; }
+}
