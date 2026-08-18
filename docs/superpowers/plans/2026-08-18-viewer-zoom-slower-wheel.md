@@ -233,4 +233,3 @@ git diff --stat origin/release/public-result-selection..HEAD
 ```
 
 Expected: only the design/plan and the five intended result-viewer files are changed; diff checks clean.
-
