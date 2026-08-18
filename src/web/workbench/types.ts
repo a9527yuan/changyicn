@@ -1,3 +1,5 @@
+import type { ReviewTemplateType } from "../../shared/buyer-review";
+
 export type Permission = "batch" | "free" | "results" | "admin";
 
 export type Session = {
@@ -70,12 +72,28 @@ export type TaskStep = {
   downloadable?: boolean;
 };
 
+export type SceneReview = {
+  sceneId: string;
+  position: number;
+  sourceName: string;
+  groupName: string;
+  templateType: ReviewTemplateType;
+  finalText: string;
+  source: "template" | "ai" | "manual";
+  automaticText: string;
+  automaticSource: "local" | "ai";
+  promptSnapshot: string;
+  manualText: string;
+  updatedAt: string;
+};
+
 export type TaskDetail = {
   id: string;
   displayName: string;
   taskType: TaskType;
   status: TaskStatus;
   steps: TaskStep[];
+  sceneReviews?: SceneReview[];
 };
 export type HashedSceneInput = { name: string; hash: string };
 type CreateBatchJobBase = {
@@ -83,6 +101,7 @@ type CreateBatchJobBase = {
   submitKey: string;
   displayName: string;
   model: string;
+  reviewTemplateType?: ReviewTemplateType;
   customInstructions?: string;
   supportReferences: string[];
   conflictStrategy: "resume";

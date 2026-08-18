@@ -1,0 +1,161 @@
+import { describe, expect, it, vi } from "vitest";
+import { createApp } from "./router";
+
+type ReviewRow = {
+  automatic_text: string;
+  automatic_source: "local" | "ai";
+  prompt_snapshot: string;
+  manual_text: string;
+  updated_at: string;
+  final_source: "manual" | "automatic";
+};
+
+class SceneReviewDb {
+  readonly job: Record<string, unknown> = {
+    id: "job-1", owner_id: "owner", status: "completed", task_type: "sofa_pipeline",
+    display_name: "客厅批次", custom_instructions: "保持沙发颜色不变", prompt: null,
+    review_template_type: "fabric",
+    updated_at: "2026-08-13T00:00:00.000Z", created_at: "2026-08-13T00:00:00.000Z",
+  };
+  readonly scene = { id: "scene-1", job_id: "job-1", position: 1, source_name: "e9ebdff1cdd27ff93171aa1eb791dbf0.png", group_name: "奶油风客厅" };
+  review: ReviewRow | null = null;
+  generalTemplate: { body: string; updated_at: string } | null = null;
+
+  prepare(sql: string) {
+    const statement = {
+      args: [] as unknown[],
+      bind: (...args: unknown[]) => { statement.args = args; return statement; },
+      first: async () => {
+        if (sql.startsWith("SELECT body,updated_at FROM buyer_review_templates")) return this.generalTemplate;
+        if (sql.startsWith("SELECT * FROM jobs WHERE id=? AND owner_id=?")) {
+          return statement.args[0] === this.job.id && statement.args[1] === this.job.owner_id ? this.job : null;
+        }
+        if (sql.includes("FROM scenes JOIN jobs") && sql.includes("LEFT JOIN scene_reviews")) {
+          if (statement.args[0] !== this.scene.id || statement.args[1] !== this.job.id || statement.args[2] !== this.job.owner_id) return null;
+          return { ...this.scene, ...this.review };
+        }
+        return null;
+      },
+      all: async () => {
+        if (sql.includes("FROM steps JOIN scenes")) return { results: [] };
+        if (sql.includes("FROM scenes LEFT JOIN scene_reviews")) return { results: [{ ...this.scene, ...this.review }] };
+        return { results: [] };
+      },
+      run: async () => {
+        if (sql.startsWith("INSERT INTO buyer_review_templates")) {
+          this.generalTemplate = { body: String(statement.args[1]), updated_at: String(statement.args[2]) };
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("INSERT INTO scene_reviews")) {
+          const [, , automaticText, automaticSource, promptSnapshot, manualText, updatedAt] = statement.args;
+          if (sql.includes("DO UPDATE SET manual_text")) {
+            this.review = {
+              automatic_text: this.review?.automatic_text ?? String(automaticText),
+              automatic_source: this.review?.automatic_source ?? automaticSource as "local" | "ai",
+              prompt_snapshot: this.review?.prompt_snapshot ?? String(promptSnapshot),
+              manual_text: String(manualText), final_source: "manual", updated_at: String(updatedAt),
+            };
+          } else if (!this.review) {
+            this.review = { automatic_text: String(automaticText), automatic_source: automaticSource as "local" | "ai", prompt_snapshot: String(promptSnapshot), manual_text: String(manualText), final_source: "manual", updated_at: String(updatedAt) };
+          }
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("UPDATE scene_reviews SET automatic_text")) {
+          if (!this.review) return { meta: { changes: 0 } };
+          this.review = { ...this.review, automatic_text: String(statement.args[0]), automatic_source: "ai", final_source: "automatic", updated_at: String(statement.args[1]) };
+          return { meta: { changes: 1 } };
+        }
+        return { meta: { changes: 0 } };
+      },
+    };
+    return statement;
+  }
+
+  async batch(statements: Array<{ run(): Promise<unknown> }>) {
+    for (const statement of statements) await statement.run();
+    return [];
+  }
+}
+
+const request = (path: string, init: RequestInit = {}, DB = new SceneReviewDb(), AI?: { run: ReturnType<typeof vi.fn> }) => createApp().request(path, {
+  ...init,
+  headers: { Authorization: "Bearer owner", ...(init.headers ?? {}) },
+}, { OWNER_KEY: "owner", BRIDGE_KEY: "bridge", DB, AI } as never);
+
+describe("scene review routes", () => {
+  it("returns and persists a clean category review without filename hashes", async () => {
+    const DB = new SceneReviewDb();
+    const response = await request("/api/jobs/job-1", {}, DB);
+
+    expect(response.status).toBe(200);
+    const body = await response.json() as { sceneReviews: Array<Record<string, unknown>> };
+    expect(body.sceneReviews[0]).toMatchObject({
+      sceneId: "scene-1", groupName: "奶油风客厅", templateType: "fabric",
+      source: "template", finalText: expect.stringContaining("布"),
+    });
+    expect(String(body.sceneReviews[0].finalText)).not.toContain("e9ebdff1");
+    expect(DB.review?.automatic_source).toBe("local");
+  });
+
+  it("saves final buyer-review text for an owned scene and rejects oversized text", async () => {
+    const DB = new SceneReviewDb();
+    const saved = await request("/api/jobs/job-1/scenes/scene-1/review", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ finalText: "  布料质感很好，坐着也舒服。  " }),
+    }, DB);
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ sceneId: "scene-1", finalText: "布料质感很好，坐着也舒服。", source: "manual" });
+
+    const oversized = await request("/api/jobs/job-1/scenes/scene-1/review", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ finalText: "长".repeat(4001) }),
+    }, DB);
+    expect(oversized.status).toBe(413);
+    expect(DB.review?.manual_text).toBe("布料质感很好，坐着也舒服。");
+  });
+
+  it("stores a valid reusable general TXT and never overwrites it with bad input", async () => {
+    const DB = new SceneReviewDb();
+    const text = "第一条通用买家秀评价内容完整自然\n\n第二条通用买家秀评价内容真实耐看";
+    const saved = await request("/api/review-templates/general", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }),
+    }, DB);
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ templateType: "general", candidateCount: 2 });
+
+    const loaded = await request("/api/review-templates/general", {}, DB);
+    expect(await loaded.json()).toMatchObject({ text, candidateCount: 2 });
+
+    const bad = await request("/api/review-templates/general", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "太短" }),
+    }, DB);
+    expect(bad.status).toBe(400);
+    expect(DB.generalTemplate?.body).toBe(text);
+
+    const oversized = await request("/api/review-templates/general", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "好".repeat(262145) }),
+    }, DB);
+    expect(oversized.status).toBe(413);
+    expect(DB.generalTemplate?.body).toBe(text);
+  });
+
+  it("makes valid AI regeneration the new final text and keeps it when a later generation fails", async () => {
+    const DB = new SceneReviewDb();
+    await request("/api/jobs/job-1", {}, DB);
+    await request("/api/jobs/job-1/scenes/scene-1/review", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ finalText: "我自己的买家秀评价" }),
+    }, DB);
+    const AI = { run: vi.fn().mockResolvedValueOnce({ response: "这张客厅图的光线柔和，沙发融入空间很自然。" }).mockResolvedValueOnce({ response: "   " }) };
+
+    const success = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", { method: "POST" }, DB, AI);
+    expect(success.status).toBe(200);
+    expect(await success.json()).toMatchObject({ source: "ai", finalText: "这张客厅图的光线柔和，沙发融入空间很自然。" });
+    expect(DB.review?.manual_text).toBe("我自己的买家秀评价");
+    expect(DB.review?.final_source).toBe("automatic");
+    const aiText = DB.review?.automatic_text;
+
+    const empty = await request("/api/jobs/job-1/scenes/scene-1/review/regenerate", { method: "POST" }, DB, AI);
+    expect(empty.status).toBe(503);
+    expect(DB.review?.automatic_text).toBe(aiText);
+    expect(DB.review?.manual_text).toBe("我自己的买家秀评价");
+    expect(DB.review?.final_source).toBe("automatic");
+  });
+});

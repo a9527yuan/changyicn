@@ -65,7 +65,7 @@ describe("TaskCenter", () => {
     expect(status).toHaveValue("running");
     expect(screen.getByRole("button", { name: /客厅批次/ })).toBeInTheDocument();
   });
-  it("renders real succeeded outputs in the image-first gallery and keeps failures in the activity list", async () => {
+  it("renders real succeeded outputs in the image-first gallery without exposing failed activity details", async () => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:task-result");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
     const liveDetail: TaskDetail = {
@@ -88,9 +88,9 @@ describe("TaskCenter", () => {
 
     expect(await screen.findByRole("img", { name: "001_01_正面.png" })).toHaveAttribute("src", "blob:task-result");
     expect(api.fetchResult).toHaveBeenCalledWith("job-1", "step-front", expect.any(AbortSignal));
-    expect(screen.getByText(/上游连接中断/)).toBeInTheDocument();
+    expect(screen.queryByText(/上游连接中断/)).not.toBeInTheDocument();
   });
-  it("cycles successful result images with global arrow keys and keeps both result lists selected", async () => {
+  it("cycles successful result images with global arrow keys and keeps the thumbnail selected", async () => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:keyboard-result");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
     const keyboardDetail: TaskDetail = {
@@ -116,21 +116,14 @@ describe("TaskCenter", () => {
     const expectSelected = async (name: string) => {
       expect(await screen.findByRole("img", { name })).toBeInTheDocument();
       expect(within(screen.getByLabelText("已完成结果")).getByRole("listitem", { name })).toHaveAttribute("aria-pressed", "true");
-      expect(within(screen.getByLabelText("处理步骤")).getByText(name).closest("article")).toHaveAttribute("aria-current", "true");
     };
 
     await expectSelected("001_04_远景.png");
-    const activityList = screen.getByLabelText("处理步骤");
-    const replaceRow = within(activityList).getByText("001_00_替换基础图.png").closest("article")!;
-    const scrollTo = vi.fn();
-    Object.defineProperties(activityList, { clientHeight: { configurable: true, value: 300 }, scrollTo: { configurable: true, value: scrollTo } });
-    Object.defineProperties(replaceRow, { offsetTop: { configurable: true, value: 600 }, offsetHeight: { configurable: true, value: 60 } });
     fireEvent.keyDown(window, { key: "ArrowRight" });
     await expectSelected("001_00_替换基础图.png");
-    expect(scrollTo).toHaveBeenCalledWith({ top: 480, behavior: "smooth" });
-    fireEvent.keyDown(window, { key: "ArrowDown" });
+    fireEvent.keyDown(window, { key: "ArrowRight" });
     await expectSelected("001_02_侧面.png");
-    fireEvent.keyDown(window, { key: "ArrowDown" });
+    fireEvent.keyDown(window, { key: "ArrowRight" });
     await expectSelected("001_04_远景.png");
     fireEvent.keyDown(window, { key: "ArrowRight" });
     await expectSelected("001_00_替换基础图.png");
@@ -151,7 +144,7 @@ describe("TaskCenter", () => {
     });
     await expectSelected("001_02_侧面.png");
   });
-  it("selects all 146 successful images with horizontal and vertical wheel controls", async () => {
+  it("selects all 146 successful images with throttled thumbnail wheel controls", async () => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:production-scale");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
     const steps: TaskDetail["steps"] = Array.from({ length: 150 }, (_, index) => ({
@@ -174,15 +167,18 @@ describe("TaskCenter", () => {
     render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
 
     const strip = await screen.findByRole("list", { name: "已完成结果" });
-    const activity = screen.getByLabelText("处理步骤");
     expect(within(strip).getAllByRole("listitem")).toHaveLength(146);
     expect(screen.getByText("146 / 146")).toBeInTheDocument();
 
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
     fireEvent.wheel(strip, { deltaX: -120 });
     expect(await screen.findByRole("img", { name: "result-144.png" })).toBeInTheDocument();
-    fireEvent.wheel(activity, { deltaY: -120 });
+    fireEvent.wheel(strip, { deltaX: -120 });
+    expect(screen.getByRole("img", { name: "result-144.png" })).toBeInTheDocument();
+    now.mockReturnValue(1_300);
+    fireEvent.wheel(strip, { deltaX: -120 });
     expect(await screen.findByRole("img", { name: "result-143.png" })).toBeInTheDocument();
-    fireEvent.click(within(activity).getByText("result-99.png").closest("article")!);
+    fireEvent.click(within(strip).getByRole("button", { name: "result-99.png" }));
     expect(await screen.findByRole("img", { name: "result-99.png" })).toBeInTheDocument();
     expect(screen.getByText("100 / 146")).toBeInTheDocument();
   });
@@ -221,36 +217,41 @@ describe("TaskCenter", () => {
     expect(api.listTasks).toHaveBeenCalledTimes(3);
   });
 
-  it("uses real task and step ids for controls and retry, refreshes immediately, and blocks double clicks", async () => {
-    const operation = deferred<unknown>();
-    const api = {
-      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
-      listTasks: vi.fn().mockResolvedValue([summary()]), getTask: vi.fn().mockResolvedValue(detail()),
-      controlJob: vi.fn().mockReturnValue(operation.promise), retryStep: vi.fn().mockResolvedValue({ id: "step-failed", status: "pending" }),
-    };
-    render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
-    const panel = await screen.findByLabelText("任务详情");
-    const pause = await within(panel).findByRole("button", { name: "暂停" });
-    fireEvent.click(pause); fireEvent.click(pause);
-    expect(api.controlJob).toHaveBeenCalledTimes(1);
-    expect(api.controlJob).toHaveBeenCalledWith("job-1", "pause");
-    expect(pause).toBeDisabled();
-    await act(async () => { operation.resolve({ status: "paused" }); await operation.promise; });
-    await waitFor(() => expect(api.listTasks).toHaveBeenCalledTimes(2));
-    fireEvent.click(within(panel).getByRole("button", { name: /重试 front.png/ }));
-    await waitFor(() => expect(api.retryStep).toHaveBeenCalledWith("job-1", "step-failed", "sofa_pipeline"));
-    expect(api.getTask.mock.calls.length).toBeGreaterThanOrEqual(3);
-  });
-
   it.each([
     ["queued", "暂停", "pause"], ["paused", "继续", "resume"], ["running", "停止", "stop"],
-  ] as const)("sends %s controls through the live API", async (status, label, action) => {
+  ] as const)("keeps the %s task control at the top without restoring activity details", async (status, label, action) => {
     const row = summary({ status });
     const api = { getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus), listTasks: vi.fn().mockResolvedValue([row]), getTask: vi.fn().mockResolvedValue(detail(status)), controlJob: vi.fn().mockResolvedValue({ status }), retryStep: vi.fn() };
     render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
-    fireEvent.click(await screen.findByRole("button", { name: label }));
+    const controls = await screen.findByRole("group", { name: "任务控制" });
+    fireEvent.click(within(controls).getByRole("button", { name: label }));
     await waitFor(() => expect(api.controlJob).toHaveBeenCalledWith("job-1", action));
+    expect(screen.queryByRole("region", { name: "处理步骤" })).not.toBeInTheDocument();
     cleanup();
+  });
+
+  it("serializes top task controls and reports action errors", async () => {
+    const pause = deferred<unknown>();
+    const api = {
+      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
+      listTasks: vi.fn().mockResolvedValue([summary()]), getTask: vi.fn().mockResolvedValue(detail()),
+      controlJob: vi.fn().mockReturnValueOnce(pause.promise).mockResolvedValue({ status: "running" }), retryStep: vi.fn(),
+    };
+    render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
+    const pauseButton = await screen.findByRole("button", { name: "暂停" });
+    const stopButton = screen.getByRole("button", { name: "停止" });
+    fireEvent.click(pauseButton);
+    fireEvent.click(pauseButton);
+    fireEvent.click(stopButton);
+    expect(api.controlJob).toHaveBeenCalledTimes(1);
+    expect(pauseButton).toBeDisabled();
+    expect(stopButton).toBeDisabled();
+
+    await act(async () => { pause.reject(new Error("socket closed")); await pause.promise.catch(() => undefined); });
+    expect(await screen.findByText("暂停失败，请稍后重试")).toHaveAttribute("aria-live", "polite");
+    await waitFor(() => expect(screen.getByRole("button", { name: "停止" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "停止" }));
+    await waitFor(() => expect(api.controlJob).toHaveBeenNthCalledWith(2, "job-1", "stop"));
   });
   it("aborts stale detail work and renders a newly selected task without waiting for the old promise", async () => {
     const oldDetail = deferred<TaskDetail>();
@@ -275,34 +276,6 @@ describe("TaskCenter", () => {
     expect(screen.queryByRole("heading", { name: "任务 A" })).not.toBeInTheDocument();
   });
 
-  it("serializes every write for one job, reports action errors, refreshes, and unlocks after failure or success", async () => {
-    const pause = deferred<unknown>();
-    const api = {
-      getBridgeStatus: vi.fn().mockResolvedValue(defaultBridgeStatus),
-      listTasks: vi.fn().mockResolvedValue([summary()]), getTask: vi.fn().mockResolvedValue(detail()),
-      controlJob: vi.fn().mockReturnValueOnce(pause.promise).mockResolvedValue({ status: "running" }),
-      retryStep: vi.fn().mockResolvedValue({ id: "step-failed", status: "pending" }),
-    };
-    render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
-    const panel = await screen.findByLabelText("任务详情");
-    const pauseButton = await within(panel).findByRole("button", { name: "暂停" });
-    const stopButton = within(panel).getByRole("button", { name: "停止" });
-    const retryButton = within(panel).getByRole("button", { name: /重试 front.png/ });
-
-    fireEvent.click(pauseButton);
-    expect(pauseButton).toBeDisabled(); expect(stopButton).toBeDisabled(); expect(retryButton).toBeDisabled();
-    fireEvent.click(stopButton); fireEvent.click(retryButton);
-    expect(api.controlJob).toHaveBeenCalledTimes(1); expect(api.retryStep).not.toHaveBeenCalled();
-
-    await act(async () => { pause.reject(new Error("socket closed")); await pause.promise.catch(() => undefined); });
-    expect(await screen.findByText("暂停失败，请稍后重试")).toHaveAttribute("aria-live", "polite");
-    await waitFor(() => expect(within(panel).getByRole("button", { name: "停止" })).toBeEnabled());
-    fireEvent.click(within(panel).getByRole("button", { name: "停止" }));
-    await waitFor(() => expect(api.controlJob).toHaveBeenNthCalledWith(2, "job-1", "stop"));
-    await waitFor(() => expect(within(panel).getByRole("button", { name: "暂停" })).toBeEnabled());
-    fireEvent.click(within(panel).getByRole("button", { name: "暂停" }));
-    await waitFor(() => expect(api.controlJob).toHaveBeenNthCalledWith(3, "job-1", "pause"));
-  });
 });
 
 
@@ -320,7 +293,8 @@ describe("TaskCenter permanent deletion", () => {
     render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
 
     expect(await screen.findByRole("heading", { name: "客厅批次" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "删除当前任务" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择任务 客厅批次" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除所选（1）" }));
     expect(api.deleteTask).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
 
@@ -379,7 +353,8 @@ describe("TaskCenter permanent deletion", () => {
     render(<TaskCenter api={api} initialTaskId="job-1" onSelectTask={vi.fn()} onViewResults={vi.fn()} />);
 
     await screen.findByRole("heading", { name: "客厅批次" });
-    fireEvent.click(screen.getByRole("button", { name: "删除当前任务" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择任务 客厅批次" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除所选（1）" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("1 个任务删除失败");

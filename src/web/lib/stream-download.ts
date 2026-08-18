@@ -6,6 +6,9 @@ export type DownloadOutput = {
   stepId: string;
   fileName: string;
   order: number;
+  itemKind?: "image" | "text";
+  folderPath?: string[];
+  textContent?: string;
   downloadable?: boolean;
   expired?: boolean;
 };
@@ -87,9 +90,36 @@ export function createDirectorySink(root: DirectoryHandle): DownloadSink {
     const safe = sanitizeWindowsFilename(stem(groupName), "结果"); let value = directories.get(safe);
     if (!value) { value = root.getDirectoryHandle ? root.getDirectoryHandle(safe, { create: true }) : Promise.resolve(root); directories.set(safe, value); } return value;
   };
+  const nestedDirectories = new Map<string, Promise<DirectoryHandle>>();
+  const directoryForItem = async (item: DownloadQueueItem) => {
+    let directory = await directoryFor(item.groupName);
+    const safeParts = (item.folderPath ?? [])
+      .map((part) => sanitizeWindowsFilename(part, "scene"))
+      .filter(Boolean);
+    let key = sanitizeWindowsFilename(stem(item.groupName), "result");
+    for (const part of safeParts) {
+      key += `/${part}`;
+      let next = nestedDirectories.get(key);
+      if (!next) {
+        next = directory.getDirectoryHandle ? directory.getDirectoryHandle(part, { create: true }) : Promise.resolve(directory);
+        nestedDirectories.set(key, next);
+      }
+      directory = await next;
+    }
+    return directory;
+  };
   return {
     async write(item, blob) {
-      const directory = await directoryFor(item.groupName); const original = sanitizeWindowsFilename(item.fileName, "result.png"); let name = original; let size = await existingSize(directory, name);
+      const directory = await directoryForItem(item);
+      const original = sanitizeWindowsFilename(item.fileName, item.itemKind === "text" ? "review.txt" : "result.png");
+      if (item.itemKind === "text") {
+        const handle = await directory.getFileHandle!(original, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return { fileName: original, size: blob.size };
+      }
+      let name = original; let size = await existingSize(directory, name);
       if (size === blob.size) return { fileName: name, size: blob.size };
       for (let suffix = 2; size !== null; suffix += 1) { name = suffixedName(original, suffix); size = await existingSize(directory, name); if (size === blob.size) return { fileName: name, size: blob.size }; }
       const handle = await directory.getFileHandle!(name, { create: true }); const writable = await handle.createWritable(); await writable.write(blob); await writable.close(); return { fileName: name, size: blob.size };
@@ -105,7 +135,7 @@ export function createZipFallbackSink(options: { groupName: string; maxArchiveBy
   const max = options.maxArchiveBytes ?? 256 * 1024 * 1024; let entries: Record<string, Uint8Array> = {}; let bytes = 0; let part = 0; let failures: string[] = []; const used = new Set<string>();
   const flush = async (final = false) => { if (!Object.keys(entries).length && !failures.length) return; if (failures.length) entries["下载失败清单.txt"] = new TextEncoder().encode(failures.join("\n")); const archive = zipSync(entries, { level: 0 }); const buffer = new ArrayBuffer(archive.byteLength); new Uint8Array(buffer).set(archive); part += 1; const base = sanitizeWindowsFilename(stem(options.groupName), "结果"); const fileName = final && part === 1 ? `${base}.zip` : `${base}_第${part}包.zip`; await options.saveBlob(new Blob([buffer], { type: "application/zip" }), fileName); entries = {}; bytes = 0; failures = []; used.clear(); };
   return {
-    async write(item, blob) { if (bytes > 0 && bytes + blob.size > max) await flush(false); const name = uniqueName(sanitizeWindowsFilename(item.fileName, "result.png"), used); entries[name] = new Uint8Array(await blob.arrayBuffer()); bytes += blob.size; return { fileName: name, size: blob.size }; },
+    async write(item, blob) { if (bytes > 0 && bytes + blob.size > max) await flush(false); const folder = (item.folderPath ?? []).map((part) => sanitizeWindowsFilename(part, "scene")).join("/"); const fileName = sanitizeWindowsFilename(item.fileName, item.itemKind === "text" ? "review.txt" : "result.png"); const name = uniqueName(folder ? `${folder}/${fileName}` : fileName, used); entries[name] = new Uint8Array(await blob.arrayBuffer()); bytes += blob.size; return { fileName: name, size: blob.size }; },
     async recordFailure(item, error) { failures.push(`${item.fileName}: ${error instanceof Error ? error.message : String(error ?? "下载失败")}`); },
     close: () => flush(true),
   };
@@ -174,7 +204,7 @@ export function createResultDownloadQueue(inputs: DownloadQueueInput[], fetchRes
     const current = await context(); if (current.directory) return current.directory;
     let sink = current.zips.get(item.groupName); if (!sink) { sink = createZipFallbackSink({ groupName: item.groupName, saveBlob: environment.saveBlob ?? saveBlobInBrowser }); current.zips.set(item.groupName, sink); } return sink;
   };
-  const queue = createDownloadQueue(inputs, async (item, signal) => { const blob = await fetchResult(item.jobId, item.stepId, signal); await (await sinkFor(item as DownloadQueueItem)).write(item as DownloadQueueItem, blob); });
+  const queue = createDownloadQueue(inputs, async (item, signal) => { const blob = item.itemKind === "text" ? new Blob([item.textContent ?? ""], { type: "text/plain;charset=utf-8" }) : await fetchResult(item.jobId, item.stepId, signal); await (await sinkFor(item as DownloadQueueItem)).write(item as DownloadQueueItem, blob); });
   const finalize = async (snapshot: DownloadQueueSnapshot) => { const current = await context(); for (const item of snapshot.items) if (item.state === "failed") await (await sinkFor(item as DownloadQueueItem)).recordFailure(item as DownloadQueueItem, item.error); if (current.directory) await current.directory.close(); else for (const sink of current.zips.values()) await sink.close(); return snapshot; };
   return { getSnapshot: () => queue.getSnapshot(), subscribe: (listener: (value: DownloadQueueSnapshot) => void) => queue.subscribe(listener), pause: () => queue.pause(), resume: () => queue.resume(), cancel: () => queue.cancel(), start: async () => finalize(await queue.start()), retryFailed: async () => finalize(await queue.retryFailed()) };
 }

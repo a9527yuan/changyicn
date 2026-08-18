@@ -6,14 +6,67 @@ import { issueCanvasSSOTicket } from "./canvas-sso";
 import { parseBridgeRuntime } from "./bridge-runtime";
 import { bridgeRetryDecision } from "./retry-policy";
 import { deleteOwnedTask } from "./task-deletion";
+import { normalizeReviewText } from "../shared/scene-review";
+import { buildBuyerReview, finalBuyerReview, parseBuyerReviewTemplate, REVIEW_TEMPLATE_TYPES, type ReviewTemplateType } from "../shared/buyer-review";
 
 export type Env = {
   DB: D1Database;
   ASSETS_KV: KVNamespace;
+  AI?: { run(model: string, input: Record<string, unknown>): Promise<unknown> };
   OWNER_KEY: string;
   CANVAS_SSO_SECRET: string;
   BRIDGE_KEY: string;
 };
+
+type SceneReviewRow = {
+  id: string;
+  position: number;
+  source_name: string;
+  group_name: string;
+  automatic_text: string | null;
+  automatic_source: "local" | "ai" | null;
+  prompt_snapshot: string | null;
+  manual_text: string | null;
+  final_source: "manual" | "automatic" | null;
+  updated_at: string | null;
+};
+
+function promptSnapshot(job: Record<string, unknown>): string {
+  const value = typeof job.custom_instructions === "string" && job.custom_instructions.trim()
+    ? job.custom_instructions
+    : typeof job.prompt === "string" ? job.prompt : "";
+  return value.trim().slice(0, 8000);
+}
+
+function normalizeTemplateType(value: unknown): ReviewTemplateType {
+  return typeof value === "string" && REVIEW_TEMPLATE_TYPES.includes(value as ReviewTemplateType)
+    ? value as ReviewTemplateType
+    : "general";
+}
+
+function sceneReviewJson(
+  row: SceneReviewRow,
+  fallback: { automaticText: string; prompt: string; updatedAt: string; templateType: ReviewTemplateType },
+) {
+  const automaticText = row.automatic_text ?? fallback.automaticText;
+  const manualText = row.manual_text ?? "";
+  const preferManual = row.final_source !== "automatic" && Boolean(manualText.trim());
+  const source = preferManual ? "manual" : (row.automatic_source === "ai" ? "ai" : "template");
+  return {
+    sceneId: String(row.id),
+    position: Number(row.position),
+    sourceName: String(row.source_name),
+    groupName: String(row.group_name),
+    templateType: fallback.templateType,
+    finalText: finalBuyerReview({ automaticText, manualText: preferManual ? manualText : "" }),
+    source,
+    updatedAt: row.updated_at ?? fallback.updatedAt,
+    automaticText,
+    automaticSource: row.automatic_source ?? "local",
+    promptSnapshot: row.prompt_snapshot ?? fallback.prompt,
+    manualText,
+  };
+}
 
 type Variables = { owner: string; actorKind: "admin" | "staff" | "customer"; accessCodeId: string | null; accessExpiresAt: string | null; isAdmin: boolean };
 
@@ -394,6 +447,47 @@ export function createApp() {
     await next();
   });
 
+  app.use("/api/review-templates/*", async (c, next) => {
+    const denied = await authenticate(c); if (denied) return denied;
+    await next();
+  });
+
+  app.get("/api/review-templates/general", async (c) => {
+    const row = await c.env.DB.prepare(
+      "SELECT body,updated_at FROM buyer_review_templates WHERE owner_id=?",
+    ).bind(c.get("owner")).first<{ body: string; updated_at: string }>();
+    let candidateCount = 0;
+    if (row?.body) {
+      try { candidateCount = parseBuyerReviewTemplate(row.body).length; } catch { candidateCount = 0; }
+    }
+    return c.json({
+      templateType: "general",
+      text: row?.body ?? "",
+      candidateCount,
+      updatedAt: row?.updated_at ?? null,
+    });
+  });
+
+  app.put("/api/review-templates/general", async (c) => {
+    let raw: unknown;
+    try { raw = await c.req.json(); } catch { return c.json({ error: "invalid-json" }, 400); }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || typeof (raw as { text?: unknown }).text !== "string") {
+      return c.json({ error: "bad-review-template" }, 400);
+    }
+    const text = (raw as { text: string }).text;
+    if (new TextEncoder().encode(text).byteLength > 262144) {
+      return c.json({ error: "review-template-too-large" }, 413);
+    }
+    let candidateCount: number;
+    try { candidateCount = parseBuyerReviewTemplate(text).length; }
+    catch { return c.json({ error: "invalid-review-template" }, 400); }
+    const updatedAt = new Date().toISOString();
+    await c.env.DB.prepare(
+      "INSERT INTO buyer_review_templates(owner_id,body,updated_at) VALUES(?,?,?) ON CONFLICT(owner_id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at",
+    ).bind(c.get("owner"), text, updatedAt).run();
+    return c.json({ templateType: "general", candidateCount, updatedAt });
+  });
+
   app.use("/api/results", async (c, next) => {
     const denied = await authenticate(c); if (denied) return denied;
     await next();
@@ -756,7 +850,7 @@ export function createApp() {
       scenes = (rawScenes as string[]).map((name) => name.trim());
     }
 
-    const isWorkbench = ["submitKey", "displayName", "model", "customInstructions", "supportReferences"].some((key) => Object.prototype.hasOwnProperty.call(raw, key));
+    const isWorkbench = ["submitKey", "displayName", "model", "reviewTemplateType", "customInstructions", "supportReferences"].some((key) => Object.prototype.hasOwnProperty.call(raw, key));
     let input: CreateBatchJobInput | null = null;
     if (isWorkbench) {
       if (raw.keepReplacement !== true) return c.json({ error: "keep-replacement-required" }, 400);
@@ -764,17 +858,30 @@ export function createApp() {
       if (typeof raw.displayName !== "string" || !raw.displayName.trim() || raw.displayName.trim().length > 120) return c.json({ error: "bad-display-name" }, 400);
       if (typeof raw.model !== "string" || !raw.model.trim()) return c.json({ error: "model-required" }, 400);
       if (raw.model.trim().length > 128) return c.json({ error: "model-too-long", limit: 128 }, 400);
+      if (raw.reviewTemplateType !== undefined && (typeof raw.reviewTemplateType !== "string" || !REVIEW_TEMPLATE_TYPES.includes(raw.reviewTemplateType as ReviewTemplateType))) return c.json({ error: "bad-review-template-type" }, 400);
       if (raw.customInstructions !== undefined && (typeof raw.customInstructions !== "string" || raw.customInstructions.length > 1200)) return c.json({ error: "bad-custom-instructions" }, 400);
       if (!Array.isArray(raw.supportReferences) || raw.supportReferences.length > 4 || raw.supportReferences.some((name) => typeof name !== "string" || !name.trim() || name.length > 255)) return c.json({ error: "bad-support-references" }, 400);
       if (raw.conflictStrategy !== "resume") return c.json({ error: "bad-conflict-strategy" }, 400);
       input = {
         scenes, keepReplacement: true, submitKey: raw.submitKey.trim(), displayName: raw.displayName.trim(), model: raw.model.trim(),
+        reviewTemplateType: normalizeTemplateType(raw.reviewTemplateType),
         customInstructions: typeof raw.customInstructions === "string" ? raw.customInstructions.trim() : undefined,
         supportReferences: (raw.supportReferences as string[]).map((name) => name.trim()), conflictStrategy: "resume",
       };
     }
 
     const submitPayloadHash = input ? await sha256(JSON.stringify({
+      displayName: input.displayName,
+      model: input.model,
+      reviewTemplateType: input.reviewTemplateType,
+      customInstructions: input.customInstructions ?? "",
+      keepReplacement: true,
+      conflictStrategy: "resume",
+      ...(usesHashedScenes ? { productHash: raw.productHash, sceneHashes } : {}),
+      scenes: input.scenes,
+      supportReferences: input.supportReferences,
+    })) : null;
+    const legacySubmitPayloadHash = input?.reviewTemplateType === "general" ? await sha256(JSON.stringify({
       displayName: input.displayName,
       model: input.model,
       customInstructions: input.customInstructions ?? "",
@@ -784,13 +891,14 @@ export function createApp() {
       scenes: input.scenes,
       supportReferences: input.supportReferences,
     })) : null;
+    const matchesSubmitPayloadHash = (stored: string) => stored === submitPayloadHash || stored === legacySubmitPayloadHash;
     const owner = c.get("owner");
     const submitKey = input?.submitKey ?? null;
-    type ExistingBatchJob = { id: string; status: string; keep_replacement: number; submit_payload_hash: string | null; conflict_strategy: string; display_name: string | null; model: string | null; custom_instructions: string | null };
+    type ExistingBatchJob = { id: string; status: string; keep_replacement: number; submit_payload_hash: string | null; conflict_strategy: string; display_name: string | null; model: string | null; review_template_type: string | null; custom_instructions: string | null };
     type ExistingScene = { id: string; position: number; source_name: string; source_asset_hash?: string | null };
     type ExistingStep = { scene_id: string; step_index: number; kind: string };
     const findExistingJob = () => submitKey
-      ? c.env.DB.prepare("SELECT id,status,keep_replacement,submit_payload_hash,conflict_strategy,display_name,model,custom_instructions FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<ExistingBatchJob>()
+      ? c.env.DB.prepare("SELECT id,status,keep_replacement,submit_payload_hash,conflict_strategy,display_name,model,review_template_type,custom_instructions FROM jobs WHERE owner_id=? AND submit_key=?").bind(owner, submitKey).first<ExistingBatchJob>()
       : Promise.resolve(null);
     const existingJob = await findExistingJob();
     const existingResponse = async (job: { id: string; status: string }) => {
@@ -813,8 +921,8 @@ export function createApp() {
     };
     const ensureExistingJob = async (job: ExistingBatchJob, desired: CreateBatchJobInput): Promise<"complete" | "conflict"> => {
       const desiredCustom = desired.customInstructions ?? "";
-      if (job.submit_payload_hash && job.submit_payload_hash !== submitPayloadHash) return "conflict";
-      if (Number(job.keep_replacement) !== 1 || job.conflict_strategy !== "resume" || (job.display_name ?? "") !== desired.displayName || (job.model ?? "") !== desired.model || (job.custom_instructions ?? "") !== desiredCustom) return "conflict";
+      if (job.submit_payload_hash && !matchesSubmitPayloadHash(job.submit_payload_hash)) return "conflict";
+      if (Number(job.keep_replacement) !== 1 || job.conflict_strategy !== "resume" || (job.display_name ?? "") !== desired.displayName || (job.model ?? "") !== desired.model || normalizeTemplateType(job.review_template_type) !== desired.reviewTemplateType || (job.custom_instructions ?? "") !== desiredCustom) return "conflict";
       for (let attempt = 0; attempt < 8; attempt += 1) {
         const [storedReferences, storedScenes, storedSteps] = await Promise.all([
           c.env.DB.prepare("SELECT id,position,original_name FROM job_support_references WHERE job_id=? ORDER BY position").bind(job.id).all<{ id: string; position: number; original_name: string }>(),
@@ -887,7 +995,7 @@ export function createApp() {
         .bind(owner, productHash, sceneHash).first<Reservation>();
     };
     if (existingJob && input && usesHashedScenes) {
-      if (!existingJob.submit_payload_hash || existingJob.submit_payload_hash !== submitPayloadHash) return c.json({ error: "idempotency-conflict" }, 409);
+      if (!existingJob.submit_payload_hash || !matchesSubmitPayloadHash(existingJob.submit_payload_hash)) return c.json({ error: "idempotency-conflict" }, 409);
       type SubmissionScene = { position: number; source_name: string; scene_hash: string; classification: "new" | "duplicate"; producer_job_id: string; producer_scene_id: string; producer_position: number; producer_job_status: string };
       let manifest: SubmissionScene[] | null = null;
       for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -929,10 +1037,10 @@ export function createApp() {
     const references = (input?.supportReferences ?? []).map((originalName, position) => ({ id: crypto.randomUUID(), position, originalName }));
     const metadata: D1PreparedStatement[] = [
       accessCodeId
-        ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,access_code_id,expires_at,main_asset_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, accessCodeId, accessExpiresAt, usesHashedScenes ? raw.productHash : null, now, now)
-        : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,main_asset_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
-          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, usesHashedScenes ? raw.productHash : null, now, now),
+        ? c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,review_template_type,access_code_id,expires_at,main_asset_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, input?.reviewTemplateType ?? "general", accessCodeId, accessExpiresAt, usesHashedScenes ? raw.productHash : null, now, now)
+        : c.env.DB.prepare("INSERT INTO jobs(id,status,owner_id,keep_replacement,conflict_strategy,submit_key,submit_payload_hash,display_name,model,custom_instructions,review_template_type,main_asset_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(id, "draft", owner, keepReplacementValue, "resume", submitKey, submitPayloadHash, input?.displayName ?? null, input?.model ?? null, input?.customInstructions ?? null, input?.reviewTemplateType ?? "general", usesHashedScenes ? raw.productHash : null, now, now),
       ...references.map((reference) => c.env.DB.prepare("INSERT INTO job_support_references(id,job_id,position,original_name,asset_key) VALUES(?,?,?,?,NULL)").bind(reference.id, id, reference.position, reference.originalName)),
     ];
 
@@ -1134,10 +1242,126 @@ export function createApp() {
     return c.json({ status: transition.to });
   });
 
+  const ownedSceneReview = (c: any) => c.env.DB.prepare(
+    "SELECT scenes.id,scenes.position,scenes.source_name,scenes.group_name,scene_reviews.automatic_text,scene_reviews.automatic_source,scene_reviews.prompt_snapshot,scene_reviews.manual_text,scene_reviews.final_source,scene_reviews.updated_at FROM scenes JOIN jobs ON jobs.id=scenes.job_id LEFT JOIN scene_reviews ON scene_reviews.job_id=jobs.id AND scene_reviews.scene_id=scenes.id WHERE scenes.id=? AND jobs.id=? AND jobs.owner_id=?",
+  ).bind(c.req.param("sceneId"), c.req.param("jobId"), c.get("owner")).first() as Promise<SceneReviewRow | null>;
+
+  const reviewFallback = async (c: any, job: Record<string, unknown>, row: SceneReviewRow) => {
+    const templateType = normalizeTemplateType(job.review_template_type);
+    let customCandidates: string[] | undefined;
+    if (templateType === "general") {
+      const template = (await c.env.DB.prepare("SELECT body,updated_at FROM buyer_review_templates WHERE owner_id=?")
+        .bind(c.get("owner")).first()) as { body: string; updated_at: string } | null;
+      if (template?.body) {
+        try { customCandidates = parseBuyerReviewTemplate(template.body); } catch { customCandidates = undefined; }
+      }
+    }
+    return {
+      templateType,
+      automaticText: buildBuyerReview({
+        templateType,
+        position: Number(row.position),
+        sceneName: row.group_name || row.source_name,
+        customCandidates,
+      }),
+    };
+  };
+
+  app.patch("/api/jobs/:jobId/scenes/:sceneId/review", async (c) => {
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ error: "invalid-json" }, 400); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "final-text-required" }, 400);
+    const rawText = typeof (body as { finalText?: unknown }).finalText === "string"
+      ? (body as { finalText: string }).finalText
+      : typeof (body as { manualText?: unknown }).manualText === "string"
+        ? (body as { manualText: string }).manualText
+        : null;
+    if (rawText === null) return c.json({ error: "final-text-required" }, 400);
+    let manualText: string;
+    try { manualText = normalizeReviewText(rawText, 4000); }
+    catch { return c.json({ error: "final-text-too-large", limit: 4000 }, 413); }
+    const row = await ownedSceneReview(c);
+    if (!row) return c.json({ error: "not-found" }, 404);
+    const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("jobId"), c.get("owner")).first<Record<string, unknown>>();
+    if (!job) return c.json({ error: "not-found" }, 404);
+    const now = new Date().toISOString();
+    const prompt = promptSnapshot(job);
+    const fallback = await reviewFallback(c, job, row);
+    await c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO UPDATE SET manual_text=excluded.manual_text,final_source='manual',updated_at=excluded.updated_at")
+      .bind(c.req.param("jobId"), c.req.param("sceneId"), fallback.automaticText, "local", prompt, manualText, now).run();
+    return c.json(sceneReviewJson(
+      { ...row, manual_text: manualText, final_source: "manual", updated_at: now },
+      { ...fallback, prompt, updatedAt: now },
+    ));
+  });
+
+  app.post("/api/jobs/:jobId/scenes/:sceneId/review/regenerate", async (c) => {
+    const row = await ownedSceneReview(c);
+    if (!row) return c.json({ error: "not-found" }, 404);
+    const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("jobId"), c.get("owner")).first<Record<string, unknown>>();
+    if (!job) return c.json({ error: "not-found" }, 404);
+    const now = new Date().toISOString();
+    const prompt = promptSnapshot(job);
+    const fallback = await reviewFallback(c, job, row);
+    await c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO NOTHING")
+      .bind(c.req.param("jobId"), c.req.param("sceneId"), fallback.automaticText, "local", prompt, "", now).run();
+    if (!c.env.AI) return c.json({ error: "review-generation-unavailable" }, 503);
+    try {
+      const generation = c.env.AI.run("@cf/zai-org/glm-4.7-flash", {
+        messages: [
+          { role: "system", content: "只输出一段80字以内的中文家居买家秀评价。只描述画面、沙发、空间搭配和真实使用观感；不得编造物流、安装、售后、材质参数或商品事实。" },
+          { role: "user", content: `场景：${row.group_name || row.source_name}\n任务说明：${prompt || "无"}\n请润色评价。` },
+        ],
+        max_tokens: 160,
+      });
+      const result = await Promise.race([generation, new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("review-generation-timeout")), 12_000))]) as Record<string, unknown>;
+      const candidate = typeof result.response === "string" ? result.response : "";
+      const automaticText = normalizeReviewText(candidate, 2000);
+      if (!automaticText) throw new Error("review-generation-empty");
+      const updatedAt = new Date().toISOString();
+      const update = await c.env.DB.prepare("UPDATE scene_reviews SET automatic_text=?,automatic_source='ai',final_source='automatic',updated_at=? WHERE job_id=? AND scene_id=?")
+        .bind(automaticText, updatedAt, c.req.param("jobId"), c.req.param("sceneId")).run();
+      if ((update.meta?.changes ?? 0) !== 1) throw new Error("review-update-failed");
+      return c.json(sceneReviewJson(
+        { ...row, automatic_text: automaticText, automatic_source: "ai", final_source: "automatic", updated_at: updatedAt },
+        { ...fallback, prompt, updatedAt },
+      ));
+    } catch {
+      return c.json({ error: "review-generation-unavailable" }, 503);
+    }
+  });
+
   app.get("/api/jobs/:id", async (c) => {
     const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=? AND owner_id=?").bind(c.req.param("id"), c.get("owner")).first<Record<string, unknown>>();
     if (!job) return c.json({ error: "not-found" }, 404);
     const steps = await c.env.DB.prepare("SELECT steps.*,scenes.position,scenes.source_name,scenes.group_name FROM steps JOIN scenes ON scenes.id=steps.scene_id WHERE steps.job_id=? ORDER BY scenes.position,steps.step_index").bind(c.req.param("id")).all<Record<string, unknown>>();
+    const scenes = await c.env.DB.prepare("SELECT scenes.id,scenes.position,scenes.source_name,scenes.group_name,scene_reviews.automatic_text,scene_reviews.automatic_source,scene_reviews.prompt_snapshot,scene_reviews.manual_text,scene_reviews.final_source,scene_reviews.updated_at FROM scenes LEFT JOIN scene_reviews ON scene_reviews.job_id=scenes.job_id AND scene_reviews.scene_id=scenes.id WHERE scenes.job_id=? ORDER BY scenes.position").bind(c.req.param("id")).all<SceneReviewRow>();
+    const reviewPrompt = promptSnapshot(job);
+    const reviewUpdatedAt = String(job.updated_at ?? job.created_at ?? new Date().toISOString());
+    const templateType = normalizeTemplateType(job.review_template_type);
+    let customCandidates: string[] | undefined;
+    if (templateType === "general") {
+      const template = (await c.env.DB.prepare("SELECT body,updated_at FROM buyer_review_templates WHERE owner_id=?")
+        .bind(c.get("owner")).first()) as { body: string; updated_at: string } | null;
+      if (template?.body) {
+        try { customCandidates = parseBuyerReviewTemplate(template.body); } catch { customCandidates = undefined; }
+      }
+    }
+    const localReview = (scene: SceneReviewRow) => buildBuyerReview({
+      templateType,
+      position: Number(scene.position),
+      sceneName: scene.group_name || scene.source_name,
+      customCandidates,
+    });
+    const missingReviews = scenes.results.filter((scene) => !scene.automatic_text);
+    if (missingReviews.length) await c.env.DB.batch(missingReviews.map((scene) => c.env.DB.prepare("INSERT INTO scene_reviews(job_id,scene_id,automatic_text,automatic_source,prompt_snapshot,manual_text,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,scene_id) DO NOTHING")
+      .bind(c.req.param("id"), scene.id, localReview(scene), "local", reviewPrompt, "", reviewUpdatedAt)));
+    const sceneReviews = scenes.results.map((scene) => sceneReviewJson(scene, {
+      templateType,
+      automaticText: localReview(scene),
+      prompt: reviewPrompt,
+      updatedAt: reviewUpdatedAt,
+    }));
     const queue = job.status === "queued" ? await c.env.DB.prepare("SELECT queue_position FROM (SELECT id,ROW_NUMBER() OVER (ORDER BY priority DESC,COALESCE(last_claimed_at,created_at),created_at) AS queue_position FROM jobs WHERE status='queued') WHERE id=?").bind(c.req.param("id")).first<{ queue_position: number }>() : null;
     const queueInfo = { position: queue?.queue_position ?? null, outputsAhead: queue ? Math.max(0, Number(queue.queue_position)-1) : 0, estimatedWaitSeconds: queue ? Math.max(0, Number(queue.queue_position)-1)*75 : 0 };
     if (job.task_type === "image_generation" || job.task_type === "image_reference_edit") {
@@ -1147,9 +1371,9 @@ export function createApp() {
         resultAvailable: (!step.result_expires_at || Date.now() < Date.parse(String(step.result_expires_at))) && step.status === "succeeded" && !!step.result_asset_key,
         expiresAt: step.result_expires_at ?? null, expired: !!step.result_expires_at && Date.now() >= Date.parse(String(step.result_expires_at)), reviewStatus: step.review_status ?? "unreviewed",
       }));
-      return c.json({ job, steps: steps.results, outputs, queue: queueInfo });
+      return c.json({ job, steps: steps.results, outputs, queue: queueInfo, sceneReviews });
     }
-    return c.json({ job, steps: steps.results, queue: queueInfo });
+    return c.json({ job, steps: steps.results, queue: queueInfo, sceneReviews });
   });
 
   app.post("/api/image-jobs/:jobId/steps/:stepId/retry", async (c) => {

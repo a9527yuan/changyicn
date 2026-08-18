@@ -797,15 +797,16 @@ class Task3Db {
       const display_name = hasPayloadHash ? args[7] : args[6];
       const model = hasPayloadHash ? args[8] : args[7];
       const custom_instructions = hasPayloadHash ? args[9] : args[8];
+      const review_template_type = hasPayloadHash ? args[10] : args[9];
       const key = `${owner_id}|${submit_key}`;
       if (this.raceOnInsert) {
         this.raceOnInsert = false;
-        this.concurrentWinner = { id: 'concurrent-winner', status: 'draft', owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, model, custom_instructions };
+        this.concurrentWinner = { id: 'concurrent-winner', status: 'draft', owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, model, custom_instructions, review_template_type };
         throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
       }
       if (this.jobs.has(key) && submit_key) throw new Error('UNIQUE constraint failed: jobs.owner_id, jobs.submit_key');
-      const main_asset_hash = sql.includes('main_asset_hash') ? args[sql.includes('access_code_id') ? 12 : 10] : null;
-      const job = { id, status, owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, model, custom_instructions, main_asset_hash, main_asset_key: null };
+      const main_asset_hash = sql.includes('main_asset_hash') ? args[sql.includes('access_code_id') ? 13 : 11] : null;
+      const job = { id, status, owner_id, keep_replacement, conflict_strategy, submit_key, submit_payload_hash, display_name, model, custom_instructions, review_template_type, main_asset_hash, main_asset_key: null };
       this.jobs.set(key, job); this.jobs.set(String(id), job);
     } else if (sql.startsWith('INSERT INTO job_support_references')) {
       const [id, job_id, position, original_name] = args;
@@ -886,11 +887,56 @@ class Task3Kv {
 }
 const task3Input = (overrides: Record<string, unknown> = {}) => ({
   scenes: ['001.png'], keepReplacement: true, submitKey: 'submit-1', displayName: ' 客厅批次 ',
-  model: 'gpt-image-2', customInstructions: '保持窗帘颜色', supportReferences: ['structure-b.png', 'structure-a.png'], conflictStrategy: 'resume', ...overrides,
+  model: 'gpt-image-2', reviewTemplateType: 'general', customInstructions: '保持窗帘颜色', supportReferences: ['structure-b.png', 'structure-a.png'], conflictStrategy: 'resume', ...overrides,
 });
 const task3Request = (body: object, headers: Record<string, string> = { Authorization: 'Bearer owner' }) => ({ method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
 describe('full workbench batch extensions', () => {
+  it('validates and persists the buyer-review category in idempotent batch jobs', async () => {
+    const invalidDb = new Task3Db();
+    const invalid = await createApp().request('/api/jobs', task3Request(task3Input({ reviewTemplateType: 'unknown' })), {
+      OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB: invalidDb, ASSETS_KV: new Task3Kv(),
+    } as never);
+    expect(invalid.status).toBe(400);
+
+    const DB = new Task3Db();
+    const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const first = await createApp().request('/api/jobs', task3Request(task3Input({ reviewTemplateType: 'fabric' })), env);
+    expect(first.status).toBe(201);
+    expect([...DB.jobs.values()].some((job) => job.review_template_type === 'fabric')).toBe(true);
+
+    const same = await createApp().request('/api/jobs', task3Request(task3Input({ reviewTemplateType: 'fabric' })), env);
+    expect(same.status).toBe(200);
+    const changed = await createApp().request('/api/jobs', task3Request(task3Input({ reviewTemplateType: 'leather' })), env);
+    expect(changed.status).toBe(409);
+  });
+
+  it('resumes pre-template jobs whose non-empty payload hash omitted reviewTemplateType', async () => {
+    const DB = new Task3Db();
+    const env = { OWNER_KEY: 'owner', BRIDGE_KEY: 'bridge', DB, ASSETS_KV: new Task3Kv() } as never;
+    const legacyHash = async (raw: any) => digest(JSON.stringify({
+      displayName: raw.displayName.trim(),
+      model: raw.model.trim(),
+      customInstructions: raw.customInstructions.trim(),
+      keepReplacement: true,
+      conflictStrategy: 'resume',
+      ...(raw.productHash ? { productHash: raw.productHash, sceneHashes: raw.scenes.map((scene: any) => scene.hash) } : {}),
+      scenes: raw.scenes.map((scene: any) => typeof scene === 'string' ? scene.trim() : scene.name.trim()),
+      supportReferences: raw.supportReferences,
+    }));
+
+    const plain = task3Input({ submitKey: 'legacy-plain' });
+    expect((await createApp().request('/api/jobs', task3Request(plain), env)).status).toBe(201);
+    DB.jobs.get('owner|legacy-plain')!.submit_payload_hash = await legacyHash(plain);
+    expect((await createApp().request('/api/jobs', task3Request(plain), env)).status).toBe(200);
+
+    const hashed = task3Input({ submitKey: 'legacy-hashed', productHash: 'a'.repeat(64), scenes: [{ name: 'one.png', hash: '1'.repeat(64) }], supportReferences: [] });
+    expect((await createApp().request('/api/jobs', task3Request(hashed), env)).status).toBe(201);
+    DB.jobs.get('owner|legacy-hashed')!.submit_payload_hash = await legacyHash(hashed);
+    expect((await createApp().request('/api/jobs', task3Request(hashed), env)).status).toBe(200);
+    expect((await createApp().request('/api/jobs', task3Request({ ...hashed, reviewTemplateType: 'fabric' }), env)).status).toBe(409);
+  });
+
   it.each([
     ['invalid product hash', { productHash: 'A'.repeat(64), scenes: [{ name: '20.png', hash: 'b'.repeat(64) }] }, 'bad-image-hash'],
     ['invalid scene hash', { productHash: 'a'.repeat(64), scenes: [{ name: '20.png', hash: 'not-a-hash' }] }, 'bad-image-hash'],
