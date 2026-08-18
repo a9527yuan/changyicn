@@ -10,10 +10,10 @@ export type CanvasSSOTicket = {
   expiresAt: string;
 };
 
-export type NavPage = "upload" | "results" | "infinite-canvas";
+export type NavPage = "upload" | "watermark" | "results" | "infinite-canvas";
 export type UploadMode = "batch";
 export type CreateMode = "batch" | "generate" | "prompt" | "reference";
-export type TaskType = "sofa_pipeline" | "image_generation" | "image_reference_edit";
+export type TaskType = "sofa_pipeline" | "image_generation" | "image_reference_edit" | "watermark_removal";
 export type TaskStatus = "draft" | "queued" | "running" | "paused" | "stopped" | "completed" | "failed";
 export type TaskListFilters = { status?: TaskStatus | "all"; type?: TaskType | "all"; limit?: number };
 
@@ -162,3 +162,18 @@ export type ImageJobStatus = {
   taskType: "image_generation" | "image_reference_edit";
   outputs: ImageJobOutput[];
 };
+export type WatermarkSourceInput = {
+  name: string;
+  type: "image/jpeg" | "image/png" | "image/webp";
+  width: number;
+  height: number;
+};
+export type CreateWatermarkJobInput = { displayName: string; sources: WatermarkSourceInput[] };
+export type CreatedWatermarkJob = {
+  id: string;
+  status: "draft";
+  taskType: "watermark_removal";
+  sources: Array<{ id: string; position: number; sourceName: string; outputName: string }>;
+  expiresAt: string;
+};
+

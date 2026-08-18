@@ -1,4 +1,4 @@
-import type { CanvasSSOTicket, CreateBatchJobInput, CreatedBatchJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, ResultFilter, ResultSummaryGroup, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
+import type { CanvasSSOTicket, CreateBatchJobInput, CreatedBatchJob, CreateWatermarkJobInput, CreatedWatermarkJob, CreateImageJobInput, CreatedImageJob, ImageJobStatus, ResultFilter, ResultSummaryGroup, Session, TaskDetail, TaskListFilters, TaskSummary, TaskType } from "../workbench/types";
 import { parseBridgeStatus, type BridgeStatus } from "../workbench/service-status";
 
 export class WorkbenchApiError extends Error {
@@ -162,6 +162,24 @@ export class WorkbenchApi {
     return Array.isArray(body.models) ? body.models.filter((model): model is string => typeof model === "string") : [];
   }
 
+  async createWatermarkJob(input: CreateWatermarkJobInput, signal?: AbortSignal): Promise<CreatedWatermarkJob> {
+    const response = await this.request("/watermark-jobs", { ...this.jsonInit("POST", input), signal });
+    return response.json() as Promise<CreatedWatermarkJob>;
+  }
+
+  async uploadWatermarkSource(jobId: string, sceneId: string, body: Blob, signal?: AbortSignal): Promise<void> {
+    await this.request(`/watermark-jobs/${encodeURIComponent(jobId)}/sources/${encodeURIComponent(sceneId)}`, {
+      body,
+      headers: body.type ? { "Content-Type": body.type } : undefined,
+      method: "PUT",
+      signal,
+    });
+  }
+
+  async confirmWatermarkJob(jobId: string, signal?: AbortSignal): Promise<{ id: string; status: "queued" }> {
+    const response = await this.request(`/watermark-jobs/${encodeURIComponent(jobId)}/confirm`, { method: "POST", signal });
+    return response.json() as Promise<{ id: string; status: "queued" }>;
+  }
   async createImageJob(input: CreateImageJobInput, signal?: AbortSignal): Promise<CreatedImageJob> {
     const response = await this.request("/image-jobs", { ...this.jsonInit("POST", input), signal });
     return response.json() as Promise<CreatedImageJob>;
@@ -303,3 +321,4 @@ export class WorkbenchApi {
     );
   }
 }
+
