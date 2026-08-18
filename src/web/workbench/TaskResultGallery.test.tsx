@@ -66,6 +66,55 @@ describe("TaskResultGallery", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "放大查看 front.png" })).not.toBeInTheDocument());
   });
 
+  it("reuses a viewed result and releases cached object URLs on unmount", async () => {
+    let urlIndex = 0;
+    const createdUrls: string[] = [];
+    vi.mocked(URL.createObjectURL).mockImplementation(() => {
+      const url = `blob:cache-${++urlIndex}`;
+      createdUrls.push(url);
+      return url;
+    });
+    const api = { fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })) };
+    const steps = [succeeded("a", "a.png"), succeeded("b", "b.png"), succeeded("c", "c.png")];
+    const view = render(<TaskResultGallery api={api} jobId="job-cache" steps={steps} selectedResultId="a" />);
+
+    expect(await screen.findByRole("img", { name: "a.png" })).toBeInTheDocument();
+    view.rerender(<TaskResultGallery api={api} jobId="job-cache" steps={steps} selectedResultId="b" />);
+    expect(await screen.findByRole("img", { name: "b.png" })).toBeInTheDocument();
+    view.rerender(<TaskResultGallery api={api} jobId="job-cache" steps={steps} selectedResultId="a" />);
+    expect(await screen.findByRole("img", { name: "a.png" })).toBeInTheDocument();
+
+    expect(api.fetchResult.mock.calls.filter(([, stepId]) => stepId === "a")).toHaveLength(1);
+    view.unmount();
+    for (const url of createdUrls) expect(URL.revokeObjectURL).toHaveBeenCalledWith(url);
+  });
+
+  it("keeps only three previews and releases the least recently viewed", async () => {
+    let urlIndex = 0;
+    vi.mocked(URL.createObjectURL).mockImplementation(() => `blob:lru-${++urlIndex}`);
+    const api = { fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })) };
+    const steps = [
+      succeeded("a", "a.png"),
+      succeeded("b", "b.png"),
+      succeeded("c", "c.png"),
+      succeeded("d", "d.png"),
+    ];
+    const view = render(<TaskResultGallery api={api} jobId="job-lru" steps={steps} selectedResultId="a" />);
+
+    expect(await screen.findByRole("img", { name: "a.png" })).toBeInTheDocument();
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+    view.rerender(<TaskResultGallery api={api} jobId="job-lru" steps={steps} selectedResultId="b" />);
+    expect(await screen.findByRole("img", { name: "b.png" })).toBeInTheDocument();
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+    view.rerender(<TaskResultGallery api={api} jobId="job-lru" steps={steps} selectedResultId="c" />);
+    expect(await screen.findByRole("img", { name: "c.png" })).toBeInTheDocument();
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+    view.rerender(<TaskResultGallery api={api} jobId="job-lru" steps={steps} selectedResultId="d" />);
+    expect(await screen.findByRole("img", { name: "d.png" })).toBeInTheDocument();
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:lru-1");
+  });
+
   it("centers the selected thumbnail inside the horizontal result strip", async () => {
     const api = { fetchResult: vi.fn().mockResolvedValue(new Blob(["image"], { type: "image/png" })) };
     const steps = Array.from({ length: 10 }, (_, index) => succeeded(`step-${index}`, `result-${index}.png`));

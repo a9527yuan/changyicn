@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { formatSceneReviewTxt } from "../../shared/scene-review";
 import { createResultDownloadQueue, type DownloadEnvironment } from "../lib/stream-download";
@@ -13,6 +13,14 @@ type GalleryApi = {
 type PreviewState =
   | { state: "idle" | "loading" | "error" }
   | { state: "ready"; url: string; alt: string };
+type ReadyPreview = Extract<PreviewState, { state: "ready" }>;
+type LoadingPreview = {
+  state: "loading";
+  controller: AbortController;
+  promise: Promise<ReadyPreview>;
+};
+type PreviewCacheEntry = ReadyPreview | LoadingPreview;
+const PREVIEW_CACHE_LIMIT = 3;
 
 const KIND_LABELS: Record<string, string> = {
   replace: "替换基础图",
@@ -26,6 +34,21 @@ const KIND_LABELS: Record<string, string> = {
 
 export function resultKindLabel(kind: string): string {
   return KIND_LABELS[kind] ?? kind;
+}
+
+function releasePreviewEntry(entry: PreviewCacheEntry) {
+  if (entry.state === "loading") entry.controller.abort();
+  else URL.revokeObjectURL(entry.url);
+}
+
+function trimPreviewCache(cache: Map<string, PreviewCacheEntry>, keepId: string) {
+  while (cache.size > PREVIEW_CACHE_LIMIT) {
+    const disposable = [...cache.entries()].find(([id]) => id !== keepId);
+    if (!disposable) return;
+    const [id, entry] = disposable;
+    cache.delete(id);
+    releasePreviewEntry(entry);
+  }
 }
 
 export function TaskResultGallery({
@@ -77,14 +100,60 @@ export function TaskResultGallery({
   const [localSelectedId, setLocalSelectedId] = useState("");
   const stripRef = useRef<HTMLDivElement>(null);
   const resultRefs = useRef(new Map<string, HTMLElement>());
+  const previewCacheRef = useRef(new Map<string, PreviewCacheEntry>());
   const [preview, setPreview] = useState<PreviewState>({ state: "idle" });
   const [expanded, setExpanded] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [downloadState, setDownloadState] = useState<"idle" | "downloading" | "success" | "error">("idle");
   const activeSelectedId = selectedResultId ?? localSelectedId;
   const selected = outputs.find((step) => step.id === activeSelectedId) ?? outputs.at(-1);
+  const selectedIdRef = useRef(""); selectedIdRef.current = selected?.id ?? "";
   const selectedIndex = selected ? outputs.findIndex((step) => step.id === selected.id) : -1;
   const selectResult = (id: string) => onSelectResult ? onSelectResult(id) : setLocalSelectedId(id);
+  const loadPreview = useCallback((step: TaskStep): Promise<ReadyPreview> => {
+    const cache = previewCacheRef.current;
+    const existing = cache.get(step.id);
+    if (existing) {
+      cache.delete(step.id);
+      cache.set(step.id, existing);
+      return existing.state === "ready" ? Promise.resolve(existing) : existing.promise;
+    }
+
+    const controller = new AbortController();
+    let promise!: Promise<ReadyPreview>;
+    promise = api.fetchResult(jobId, step.id, controller.signal).then((blob) => {
+      if (controller.signal.aborted) throw new DOMException("Preview request aborted", "AbortError");
+      const ready: ReadyPreview = {
+        state: "ready",
+        url: URL.createObjectURL(blob),
+        alt: step.outputName,
+      };
+      const current = cache.get(step.id);
+      if (current?.state !== "loading" || current.promise !== promise) {
+        URL.revokeObjectURL(ready.url);
+        throw new DOMException("Preview request superseded", "AbortError");
+      }
+      cache.delete(step.id);
+      cache.set(step.id, ready);
+      trimPreviewCache(cache, selectedIdRef.current);
+      return ready;
+    }).catch((error) => {
+      const current = cache.get(step.id);
+      if (current?.state === "loading" && current.promise === promise) cache.delete(step.id);
+      throw error;
+    });
+    cache.set(step.id, { state: "loading", controller, promise });
+    return promise;
+  }, [api, jobId]);
+
+  useEffect(() => {
+    const cache = previewCacheRef.current;
+    return () => {
+      for (const entry of cache.values()) releasePreviewEntry(entry);
+      cache.clear();
+    };
+  }, [api, jobId]);
+
   const downloadController = useMemo(() => createDownloadController({
     name: `${taskName?.trim() || jobId} 下载`,
     createQueue: (inputs) => createResultDownloadQueue(
@@ -144,23 +213,26 @@ export function TaskResultGallery({
       setExpanded(false);
       return;
     }
-    const controller = new AbortController();
-    let objectUrl = "";
+    const cached = previewCacheRef.current.get(selected.id);
+    if (cached?.state === "ready") {
+      previewCacheRef.current.delete(selected.id);
+      previewCacheRef.current.set(selected.id, cached);
+      setPreview(cached);
+      return;
+    }
+    let cancelled = false;
     setPreview({ state: "loading" });
-    void api.fetchResult(jobId, selected.id, controller.signal).then((blob) => {
-      if (controller.signal.aborted) return;
-      objectUrl = URL.createObjectURL(blob);
-      setPreview({ state: "ready", url: objectUrl, alt: selected.outputName });
+    void loadPreview(selected).then((ready) => {
+      if (!cancelled) setPreview(ready);
     }).catch((error) => {
-      if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) return;
+      if (cancelled || (error instanceof DOMException && error.name === "AbortError")) return;
       setExpanded(false);
       setPreview({ state: "error" });
     });
     return () => {
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      cancelled = true;
     };
-  }, [api, jobId, reloadKey, selected?.id, selected?.outputName]);
+  }, [loadPreview, reloadKey, selected?.id, selected?.outputName]);
 
   useEffect(() => {
     if (!expanded) return;

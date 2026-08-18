@@ -146,7 +146,7 @@ git add -- src/web/workbench/TaskResultGallery.tsx src/web/workbench/TaskResultG
 git commit -m "feat: enlarge result images on double click"
 ```
 
-### Task 3: Reuse current and adjacent result previews
+### Task 3: Reuse the three most recently viewed result previews
 
 **Files:**
 - Modify: `src/web/workbench/TaskResultGallery.tsx`
@@ -176,7 +176,7 @@ Expected: FAIL because the current effect refetches a result after navigation an
 
 Keep a component-local `Map<string, PreviewReady | PreviewLoading>` in a ref. A selected ready entry is moved to the end and used synchronously. A missing entry starts one abortable fetch; successful blobs become object URLs, failed entries are removed, and duplicate requests share the loading promise. When the ready map exceeds three entries, revoke and remove the least recently used ready entry that is not the current selected result.
 
-After the selected preview becomes ready, request the previous and next output as silent prefetches. Ignore prefetch failures. On `api` or `jobId` change and on unmount, abort loading entries, revoke all ready URLs, clear the map, and close the lightbox.
+Do not prefetch images the user has not opened, because `fetchResult` is also used by batch download. On `api` or `jobId` change and on unmount, abort loading entries, revoke all ready URLs, clear the map, and close the lightbox.
 
 - [ ] **Step 4: Run focused tests and verify GREEN**
 
