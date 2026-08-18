@@ -620,7 +620,7 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
     <section className="wash-panel">
       <header><span>02</span><div><h2>场景清单</h2><p>首次选择按文件名自然排序；调整与删除只改变本地清单，不会操作原文件。</p></div><strong>{selectedScenes.length} / {draft.scenes.length}</strong></header>
       <div className="wash-list-tools"><button type="button" disabled={contractLocked} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: true })) }))}>全选</button><button type="button" disabled={contractLocked} onClick={() => edit((current) => ({ ...current, scenes: current.scenes.map((asset) => ({ ...asset, selected: false })) }))}>取消全选</button><button type="button" disabled={contractLocked || !selectedScenes.length} onClick={removeSelectedScenes}>删除选中</button><button type="button" disabled={contractLocked || !removedScenes} onClick={undoRemovedScenes}>撤销删除</button></div>
-      <div className="wash-scene-list" aria-label="场景清单">{draft.scenes.map((asset, index) => <article key={asset.localId} className={asset.selected === false ? "is-muted" : ""}>
+      <div className="wash-scene-list" aria-label="场景清单">{draft.scenes.length === 0 ? <div className="wash-scene-empty"><b>等待添加场景图片</b><span>从左侧选择场景图片后，将在这里显示清单。</span></div> : null}{draft.scenes.map((asset, index) => <article key={asset.localId} className={asset.selected === false ? "is-muted" : ""}>
         <input aria-label={`勾选 ${asset.name}`} type="checkbox" checked={asset.selected !== false} disabled={contractLocked} onChange={() => edit((current) => ({ ...current, scenes: current.scenes.map((item) => item.localId === asset.localId ? { ...item, selected: item.selected === false } : item) }))} />
         <FileThumb asset={asset} />
         <div><b data-testid="scene-name">{asset.name}</b><small>{asset.width} × {asset.height} · {(asset.size / 1048576).toFixed(2)} MiB</small><small>{asset.uploadStatus === "uploaded" ? "已上传" : asset.uploadStatus === "failed" ? "上传失败，待重试" : "仅本机"}</small></div>
@@ -649,3 +649,4 @@ export function WashStudio({ api, onOpenTask, draftStore, inspectImage = inspect
 function AssetCard({ asset, label, disabled, onRemove }: { asset: DraftImageAsset; label: string; disabled?: boolean; onRemove: () => void }) {
   return <article className="wash-asset-card"><FileThumb asset={asset} /><div><small>{label}</small><b>{asset.name}</b><span>{asset.width} × {asset.height} · {(asset.size / 1048576).toFixed(2)} MiB</span></div><button type="button" aria-label={`删除${label} ${asset.name}`} disabled={disabled} onClick={onRemove}>删除</button></article>;
 }
+

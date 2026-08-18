@@ -78,6 +78,12 @@ describe("upload worker settlement", () => {
 });
 
 describe("WashStudio", () => {
+  it("shows a compact empty guide before scene images are selected", async () => {
+    render(<WashStudio api={apiMock()} draftStore={memoryStore()} inspectImage={inspectImage} embedded />);
+    expect(await screen.findByText("等待添加场景图片")).toBeInTheDocument();
+    expect(screen.getByText("从左侧选择场景图片后，将在这里显示清单。")).toBeInTheDocument();
+  });
+
   it("scans locally without API calls, sorts scenes naturally, and previews replacement, front, side, and wide outputs", async () => {
     const api = apiMock();
     render(<WashStudio api={api} draftStore={memoryStore()} inspectImage={inspectImage} />);
@@ -734,3 +740,4 @@ describe("WashStudio", () => {
     expect(screen.getByRole("button", { name: "继续上传缺失文件" })).toBeInTheDocument();
   });
 });
+
