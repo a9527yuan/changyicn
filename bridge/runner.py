@@ -9,6 +9,11 @@ from .proxy_route import ImageRouteFailover,MihomoController
 from .scheduler import BridgeScheduler
 from .throughput import ThroughputTracker
 RATIOS={'auto','square','landscape','wide','portrait','source'}
+SOURCE_TYPE_ALIASES={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','jpg':'jpg','png':'png','webp':'webp'}
+def normalize_source_type(value):
+    normalized=SOURCE_TYPE_ALIASES.get(value)
+    if normalized is None:raise ValueError('invalid sourceType')
+    return normalized
 def required(name):
     value=os.environ.get(name,'').strip()
     if not value:raise SystemExit(f'missing environment variable: {name}')
@@ -43,7 +48,7 @@ def validate_step(step):
             if not isinstance(refs,list) or not 1<=len(refs)<=10 or any(not isinstance(x,str) or not x for x in refs):raise ValueError('referenceAssetKeys must contain 1 to 10 strings')
     elif task=='watermark_removal':
         _nonempty(step,'sourceAssetKey'); source_type=_nonempty(step,'sourceType')
-        if source_type not in ('jpg','png','webp'):raise ValueError('invalid sourceType')
+        normalize_source_type(source_type)
         for key in ('sourceWidth','sourceHeight'):
             value=step.get(key)
             if not isinstance(value,int) or isinstance(value,bool) or value<=0:raise ValueError(f'invalid {key}')
@@ -87,7 +92,7 @@ def process_step(client,step,sofa_model):
         elif task=='watermark_removal':
             source=client.download_asset(step['sourceAssetKey'])
             edited=render_image(client,[source],WATERMARK_REMOVAL_PROMPT,'source',sofa_model)
-            result=restore_image_output(edited,step['sourceType'],step['sourceWidth'],step['sourceHeight'])
+            result=restore_image_output(edited,normalize_source_type(step['sourceType']),step['sourceWidth'],step['sourceHeight'])
         elif task=='image_reference_edit':
             references=[]; remaining=MAX_REFERENCE_BYTES
             for key in step['referenceAssetKeys']:
@@ -111,7 +116,7 @@ def process_step(client,step,sofa_model):
         else:client.fail(step_id,str(processing_error),step.get('claimToken')) if step.get('claimToken') else client.fail(step_id,str(processing_error))
         raise processing_error
     if task=='watermark_removal':
-        content_type={'jpg':'image/jpeg','png':'image/png','webp':'image/webp'}[step['sourceType']]
+        content_type={'jpg':'image/jpeg','png':'image/png','webp':'image/webp'}[normalize_source_type(step['sourceType'])]
         client.complete(step_id,result,step.get('claimToken'),content_type=content_type) if step.get('claimToken') else client.complete(step_id,result,content_type=content_type)
     else:
         client.complete(step_id,result,step.get('claimToken')) if step.get('claimToken') else client.complete(step_id,result)

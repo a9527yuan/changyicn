@@ -53,7 +53,7 @@ class WatermarkRemovalTests(unittest.TestCase):
     @patch("bridge.runner.render_image", return_value=encoded(size=(18, 12)))
     def test_process_uses_fixed_prompt_and_reports_original_content_type(self, render):
         client = FakeClient(encoded("JPEG", (7, 5)))
-        step = {"id": "s", "taskType": "watermark_removal", "sourceAssetKey": "private/source", "sourceType": "jpg", "sourceWidth": 7, "sourceHeight": 5, "outputName": "photo.jpg"}
+        step = {"id": "s", "taskType": "watermark_removal", "sourceAssetKey": "private/source", "sourceType": "image/jpeg", "sourceWidth": 7, "sourceHeight": 5, "outputName": "photo.jpg"}
         self.assertTrue(process_step(client, step, "gpt-image-2"))
         render.assert_called_once_with(client, [client.source], WATERMARK_REMOVAL_PROMPT, "source", "gpt-image-2")
         self.assertEqual(client.completed[0][2], "image/jpeg")
